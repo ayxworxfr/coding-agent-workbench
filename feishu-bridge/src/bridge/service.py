@@ -114,7 +114,7 @@ class BridgeService:
                 log,
                 logging.WARNING,
                 "message.unauthorized",
-                "拒绝未授权用户",
+                f"拒绝未授权用户 open_id={open_id}",
                 session=_session_key(chat_id, message.thread_id),
                 chat=chat_id,
                 outcome="rejected",

@@ -22,6 +22,7 @@ make ps / make down
 make test          # bridge pytest
 make lint / make fmt
 make speedtest     # HTTP + registry throughput (scripts/speedtest.py)
+make terminal-image  # build Open Terminal slim locally when GHCR blobs stall
 
 # Bridge development (from feishu-bridge/)
 uv sync --extra dev
@@ -134,5 +135,5 @@ timestamp level logger message event=... session=... chat=... run=... tool=... o
 - `scripts/bootstrap.py` assumes the host can reach Open WebUI at `http://127.0.0.1:3000` and the first-admin signup is allowed even with `ENABLE_SIGNUP=false`.
 - Claude Code auth uses `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`; Codex is independent: either `OPENAI_API_KEY` (passed into the Terminal container) or `docker compose exec -it open-terminal codex login --device-auth`, persisted in the `open-terminal-home` volume. The DeepSeek Anthropic gateway is not a Codex backend. These only apply after switching `OPEN_TERMINAL_IMAGE` to `0.18.9-agents` and enabling `OPEN_TERMINAL_ENABLE_AGENTS`; slim images have no CLIs.
 - Direct mode is configured in the `open-webui` container: `ENABLE_OPENAI_API`, `OPENAI_API_BASE_URL` (from `OPENWEBUI_OPENAI_BASE_URL`) and `OPENAI_API_KEY` (from `OPENWEBUI_OPENAI_API_KEY`, separate from the Codex key). It still needs `machine_id` to get Terminal tools, so Open Terminal must be running even when neither CLI is authenticated.
-- Image pulls from `ghcr.io` can fail late with `unexpected EOF`. The two pinned images are overridable via `OPEN_WEBUI_IMAGE` / `OPEN_TERMINAL_IMAGE` in `.env` (compose defaults stay on `ghcr.io`); `ghcr.nju.edu.cn` is a manifest-compatible mirror. The default slim variants are much smaller than the full/`agents` images; switch to `0.18.9-agents` only when native CLIs are required. Retry `docker pull` for the two pinned images before changing compose; a Docker HTTP/HTTPS proxy via Colima/Lima helps on slow networks.
+- Image pulls from `ghcr.io` can fail late with `unexpected EOF`. The two pinned images are overridable via `OPEN_WEBUI_IMAGE` / `OPEN_TERMINAL_IMAGE` in `.env` (compose defaults stay on `ghcr.io`); `ghcr.nju.edu.cn` is a manifest-compatible mirror. The default slim variants are much smaller than the full/`agents` images; switch to `0.18.9-agents` only when native CLIs are required. Retry `docker pull` for the two pinned images before changing compose; a Docker HTTP/HTTPS proxy via Colima/Lima helps on slow networks. If a blob stays at `Waiting` with zero bytes, `make terminal-image` builds the same slim image locally from `scripts/open-terminal-slim/` (pinned PyPI deps + upstream entrypoint) and tags the `OPEN_TERMINAL_IMAGE` value from `.env`; it is a local fallback, not an official image.
 - The editor setup assumes the repo root is opened in VS Code and `feishu-bridge/.venv` exists (`uv sync --extra dev`). If the workspace is opened at `feishu-bridge/`, the root `.vscode` settings and `extraPaths` do not apply.

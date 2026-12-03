@@ -38,6 +38,7 @@ Makefile                 init / up / bootstrap / logs / test / lint / speedtest
 scripts/init_env.py      创建 .env，生成随机密钥
 scripts/bootstrap.py     自动建管理员、API Key，并检查模型
 scripts/speedtest.py     HTTP / Docker Registry 测速（仅标准库）
+scripts/open-terminal-slim/  ghcr 拉不动时本地构建 Open Terminal slim
 feishu-bridge/           飞书薄桥（Python，src 布局）
 .vscode/                 Python 解释器、Pylance、pytest、ruff 配置
 workspace/               默认挂载给 Agent 的项目目录
@@ -233,6 +234,7 @@ make test        # 飞书桥单元测试
 make lint        # ruff 检查
 make fmt         # ruff 格式化
 make speedtest   # HTTP / 镜像仓库测速
+make terminal-image  # 本地构建 Open Terminal slim（ghcr 拉不动时）
 make down        # 停止（保留数据卷）
 ```
 
@@ -297,6 +299,12 @@ python3 scripts/speedtest.py all --json
   make up
   ```
   镜像源的大层速度仍可能受源站影响；条件允许时也可以给 Colima/Lima 配置 HTTP/HTTPS 代理后重试。删除这两个变量即回退到官方 `ghcr.io` 地址。
+  如果进程在但日志长时间停在 `Waiting`、完全没有下载数据，可以直接在本地构建同版本镜像（官方 PyPI 包 + 上游 entrypoint）：
+  ```bash
+  make terminal-image
+  make up
+  ```
+  `make terminal-image` 会读取 `.env` 里的 `OPEN_TERMINAL_IMAGE` 作为 tag，不需要改配置。构建细节见 `scripts/open-terminal-slim/README.md`。
 - **看不到 Agent 模型 / `/agent` 只有 direct**：默认 `slim` 镜像没有 `claude`/`codex`，这是预期。要用原生 Agent，把 `OPEN_TERMINAL_IMAGE` 换成 `0.18.9-agents`，再确认 CLI 已认证：Claude Code 检查 `DEEPSEEK_API_KEY` / `ANTHROPIC_BASE_URL`；Codex 在容器内执行 `codex login --device-auth` 或配置 `OPENAI_API_KEY`。同时确认 `open-terminal` 在运行、`OPENWEBUI_WORKDIR` 目录存在。
 - **`/agent codex` 报没有可用模型**（使用 agents 镜像时）：Codex 未登录或 `codex` 不在 PATH。进入容器执行 `codex login --device-auth`，再 `make doctor`。
 - **两个 CLI 都用不了**：默认就是 `direct`，配置 `OPENWEBUI_OPENAI_BASE_URL` / `OPENWEBUI_OPENAI_API_KEY` 后即可用普通模型 + Terminal 工具；`make doctor` 会列出直连模型。
