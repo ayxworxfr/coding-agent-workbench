@@ -2,7 +2,7 @@ name: coding-agent-workbench
 
 # 一套栈同时跑通「浏览器 + 飞书」两个入口：
 #   open-webui      —— 唯一后端，会话 / 文件树 / diff / 审批都在这里
-#   open-terminal   —— 隔离容器里的 claude/codex CLI，通过 Open Terminal 接入
+#   open-terminal   —— 隔离容器里的 Terminal 工具；默认 direct 模式，需要 claude/codex 时换 agents 镜像
 #   feishu-bridge   —— 薄桥，只做飞书消息与卡片，不自己维护 Agent 会话
 #
 # 所有端口只绑定 127.0.0.1。公网访问请走 Cloudflare Tunnel 或 Nginx 反代。
@@ -15,7 +15,7 @@ x-logging: &default-logging
 
 services:
   open-terminal:
-    image: "${OPEN_TERMINAL_IMAGE:-ghcr.io/open-webui/open-terminal:0.18.9-agents}"
+    image: "${OPEN_TERMINAL_IMAGE:-ghcr.io/open-webui/open-terminal:0.18.9-slim}"
     container_name: caw-open-terminal
     restart: unless-stopped
     logging: *default-logging
@@ -24,7 +24,9 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       OPEN_TERMINAL_API_KEY: ${OPEN_TERMINAL_API_KEY}
-      OPEN_TERMINAL_ENABLE_AGENTS: "true"
+      # slim/alpine 镜像不带 claude/codex；direct 模式不需要 Agent 发现
+      OPEN_TERMINAL_ENABLE_AGENTS: "false"
+      # 以下 CLI 变量只在换成 agents 镜像时生效
       # Claude Code 走 DeepSeek 的 Anthropic 兼容网关
       ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-https://api.deepseek.com/anthropic}
       ANTHROPIC_AUTH_TOKEN: ${DEEPSEEK_API_KEY}
@@ -39,7 +41,7 @@ services:
       - ${WORKSPACE_PATH:-./workspace}:/home/user/workspace
 
   open-webui:
-    image: "${OPEN_WEBUI_IMAGE:-ghcr.io/open-webui/open-webui:v0.13.5}"
+    image: "${OPEN_WEBUI_IMAGE:-ghcr.io/open-webui/open-webui:v0.13.5-slim}"
     container_name: caw-open-webui
     restart: unless-stopped
     logging: *default-logging
@@ -51,7 +53,7 @@ services:
       WEBUI_AUTH: "true"
       ENABLE_SIGNUP: "false"
       ENABLE_API_KEYS: "true"
-      # Agent 工具审批。auto 让 Claude 自己审常规操作，只把高风险操作抛给人。
+      # Agent 工具审批。auto 由后端按工具策略判断，只把高风险操作抛给人。
       ENABLE_TOOL_PERMISSIONS: "true"
       ENABLE_TOOL_PERMISSIONS_AUTO: "true"
       # 单管理员部署，允许管理员直接访问自己配置的 Terminal。
@@ -89,7 +91,7 @@ services:
       OPENWEBUI_API_KEY: ${OPENWEBUI_API_KEY:-}
       OPENWEBUI_MACHINE_ID: ${OPENWEBUI_MACHINE_ID:-open-terminal}
       OPENWEBUI_AGENT_MODEL: ${OPENWEBUI_AGENT_MODEL:-}
-      OPENWEBUI_AGENT_PROVIDER: ${OPENWEBUI_AGENT_PROVIDER:-claude-code}
+      OPENWEBUI_AGENT_PROVIDER: ${OPENWEBUI_AGENT_PROVIDER:-direct}
       OPENWEBUI_DIRECT_MODEL: ${OPENWEBUI_DIRECT_MODEL:-}
       OPENWEBUI_WORKDIR: ${OPENWEBUI_WORKDIR:-/home/user/workspace}
       BRIDGE_TOOL_APPROVAL_MODE: ${BRIDGE_TOOL_APPROVAL_MODE:-auto}

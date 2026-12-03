@@ -13,7 +13,7 @@ Examples:
     python3 scripts/speedtest.py all
     python3 scripts/speedtest.py http --url https://speed.cloudflare.com/__down?bytes=50000000
     python3 scripts/speedtest.py http --url https://example.com/file.bin --duration 20 --bytes 50MB
-    python3 scripts/speedtest.py registry --image ghcr.io/open-webui/open-terminal:0.18.9-agents
+    python3 scripts/speedtest.py registry --image ghcr.io/open-webui/open-terminal:0.18.9-slim
     python3 scripts/speedtest.py registry --image ubuntu:24.04 --platform linux/amd64 --json
 """
 
@@ -41,7 +41,7 @@ DEFAULT_HTTP_URLS = (
     "https://mirrors.aliyun.com/ubuntu/ls-lR.gz",
     "https://speed.cloudflare.com/__down?bytes=100000000",
 )
-DEFAULT_IMAGE = "ghcr.io/open-webui/open-terminal:0.18.9-agents"
+DEFAULT_IMAGE = "ghcr.io/open-webui/open-terminal:0.18.9-slim"
 DEFAULT_REGISTRY_BYTES = 20 * 1024 * 1024
 MANIFEST_TYPES = (
     "application/vnd.oci.image.index.v1+json",

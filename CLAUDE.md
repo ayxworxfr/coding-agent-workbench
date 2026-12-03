@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-A self-hosted coding workbench: Open WebUI is the only backend, Open Terminal runs `claude`, `codex`, or a normal OpenAI-compatible model (direct mode) in an isolated container, and `feishu-bridge` is a thin Feishu client over Open WebUI's REST API. Browser and Feishu share the same Open WebUI chat, workspace, file tree and diffs.
+A self-hosted coding workbench: Open WebUI is the only backend, Open Terminal provides command/file tools in an isolated container, and `feishu-bridge` is a thin Feishu client over Open WebUI's REST API. The default is direct mode (a normal OpenAI-compatible model plus Terminal tools); the `agents` image adds the native `claude`/`codex` CLIs. Browser and Feishu share the same Open WebUI chat, workspace, file tree and diffs.
 
 `docs/方案设计.md` describes the architecture, data flow and provider fallback; `README.md` is the operator-facing setup guide.
 
@@ -48,7 +48,7 @@ flowchart LR
     E["Feishu event"] --> B["bridge<br/>whitelist / dedupe"]
     B -->|"POST /api/chat/completions"| W["Open WebUI"]
     W --> T["Open Terminal"]
-    T --> P["claude-code / codex / direct"]
+    T --> P["direct（默认）/ claude-code / codex<br/>后两者需 agents 镜像"]
     B -.->|"poll GET /api/v1/chats/{id}"| W
     W -.->|"content / output"| B
     B --> C["Feishu card"]
@@ -66,7 +66,7 @@ flowchart LR
 
 ## Open WebUI API contracts the bridge depends on
 
-Pinned image: `ghcr.io/open-webui/open-webui:v0.13.5`; Open Terminal: `ghcr.io/open-webui/open-terminal:0.18.9-agents`.
+Pinned images: `ghcr.io/open-webui/open-webui:v0.13.5-slim`; `ghcr.io/open-webui/open-terminal:0.18.9-slim`. The Open Terminal `agents` variant (`0.18.9-agents`) is only needed for native `claude`/`codex`; slim has no agent CLIs and sets `OPEN_TERMINAL_ENABLE_AGENTS=false`.
 
 - Agent model IDs are `agent:<urlencoded machine_id>:<provider>:<model>` (display name is `<provider>/<model>`). Discover machines via `GET /api/v1/machines/`, then models via `GET /api/v1/models?machine_id=...&cwd=...`; filter models with an `agent` object. `catalog.py` caches discovery and resolves one target per provider, so Claude Code and Codex can be selected independently.
 - Start a turn with `POST /api/chat/completions`:
@@ -132,7 +132,7 @@ timestamp level logger message event=... session=... chat=... run=... tool=... o
 - `open-webui` data lives in `/app/backend/data`; the Terminal home is `/home/user`; bridge state is `/data`.
 - `WORKSPACE_PATH` (host) is mounted at `/home/user/workspace`; container paths (not host paths) are used by `/cwd` and `OPENWEBUI_WORKDIR`.
 - `scripts/bootstrap.py` assumes the host can reach Open WebUI at `http://127.0.0.1:3000` and the first-admin signup is allowed even with `ENABLE_SIGNUP=false`.
-- Claude Code auth uses `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`; Codex is independent: either `OPENAI_API_KEY` (passed into the Terminal container) or `docker compose exec -it open-terminal codex login --device-auth`, persisted in the `open-terminal-home` volume. The DeepSeek Anthropic gateway is not a Codex backend.
+- Claude Code auth uses `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`; Codex is independent: either `OPENAI_API_KEY` (passed into the Terminal container) or `docker compose exec -it open-terminal codex login --device-auth`, persisted in the `open-terminal-home` volume. The DeepSeek Anthropic gateway is not a Codex backend. These only apply after switching `OPEN_TERMINAL_IMAGE` to `0.18.9-agents` and enabling `OPEN_TERMINAL_ENABLE_AGENTS`; slim images have no CLIs.
 - Direct mode is configured in the `open-webui` container: `ENABLE_OPENAI_API`, `OPENAI_API_BASE_URL` (from `OPENWEBUI_OPENAI_BASE_URL`) and `OPENAI_API_KEY` (from `OPENWEBUI_OPENAI_API_KEY`, separate from the Codex key). It still needs `machine_id` to get Terminal tools, so Open Terminal must be running even when neither CLI is authenticated.
-- Image pulls from `ghcr.io` can fail late with `unexpected EOF`. The two pinned images are overridable via `OPEN_WEBUI_IMAGE` / `OPEN_TERMINAL_IMAGE` in `.env` (compose defaults stay on `ghcr.io`); `ghcr.nju.edu.cn` is a manifest-compatible mirror verified for both tags. Retry `docker pull` for the two pinned images before changing compose; a Docker HTTP/HTTPS proxy via Colima/Lima helps on slow networks.
+- Image pulls from `ghcr.io` can fail late with `unexpected EOF`. The two pinned images are overridable via `OPEN_WEBUI_IMAGE` / `OPEN_TERMINAL_IMAGE` in `.env` (compose defaults stay on `ghcr.io`); `ghcr.nju.edu.cn` is a manifest-compatible mirror. The default slim variants are much smaller than the full/`agents` images; switch to `0.18.9-agents` only when native CLIs are required. Retry `docker pull` for the two pinned images before changing compose; a Docker HTTP/HTTPS proxy via Colima/Lima helps on slow networks.
 - The editor setup assumes the repo root is opened in VS Code and `feishu-bridge/.venv` exists (`uv sync --extra dev`). If the workspace is opened at `feishu-bridge/`, the root `.vscode` settings and `extraPaths` do not apply.

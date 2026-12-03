@@ -2,7 +2,7 @@
 
 在浏览器和飞书里使用同一个编码 Agent 工作台。
 
-Open WebUI 是唯一后端，Open Terminal 在隔离容器里运行 Claude Code 或 Codex；两个 CLI 都不可用时，Open WebUI 直接调用 OpenAI 兼容模型，同时继续使用 Terminal 工具。飞书桥只负责消息与卡片，不维护自己的 Agent 会话；浏览器和飞书看到的是同一段会话、同一个工作区。
+Open WebUI 是唯一后端，Open Terminal 在隔离容器里提供命令和文件工具；默认 direct 模式由 Open WebUI 直接调用 OpenAI 兼容模型。需要原生 Claude Code / Codex 时，把 Open Terminal 换成 `agents` 镜像即可。飞书桥只负责消息与卡片，不维护自己的 Agent 会话；浏览器和飞书看到的是同一段会话、同一个工作区。
 
 支持三种执行模式：
 
@@ -10,7 +10,9 @@ Open WebUI 是唯一后端，Open Terminal 在隔离容器里运行 Claude Code 
 | --- | --- | --- |
 | `claude-code` | Open Terminal 内的 `claude` CLI | 有 Anthropic 兼容网关或 Claude 账号 |
 | `codex` | Open Terminal 内的 `codex` CLI | 有 OpenAI 账号 / API Key，或能完成设备登录 |
-| `direct` | Open WebUI 直连 OpenAI 兼容模型 + Terminal 工具 | 云服务器无法登录 Claude Code / Codex 时的兜底 |
+| `direct` | Open WebUI 直连 OpenAI 兼容模型 + Terminal 工具 | 默认模式；不需要任何 CLI |
+
+> 默认 `slim` 镜像只带 Terminal 工具，不带 `claude`/`codex`。使用前两种模式需要把 `OPEN_TERMINAL_IMAGE` 换成 `...:0.18.9-agents`。
 
 ```mermaid
 flowchart LR
@@ -19,8 +21,8 @@ flowchart LR
     Bridge --> WebUI
 
     WebUI --> Terminal["Open Terminal 容器<br/>workspace"]
-    Terminal --> Claude["claude CLI<br/>Anthropic 兼容"]
-    Terminal --> Codex["codex CLI<br/>OpenAI"]
+    Terminal --> Claude["claude CLI<br/>agents 镜像"]
+    Terminal --> Codex["codex CLI<br/>agents 镜像"]
 
     WebUI -.->|direct 模式| Model["OpenAI 兼容模型"]
 ```
@@ -114,9 +116,17 @@ WORKSPACE_PATH=/srv/projects/my-repo
 
 ## 选择底层 Agent
 
-### Claude Code
+默认是 `direct` + `slim`。下面两种原生 CLI 模式需要先把 `OPEN_TERMINAL_IMAGE` 换成 `0.18.9-agents`；`slim`/`alpine` 镜像里没有这些命令。
 
-默认模式。Compose 会为容器注入：
+```bash
+# .env
+OPEN_TERMINAL_IMAGE=ghcr.io/open-webui/open-terminal:0.18.9-agents
+make up
+```
+
+### Claude Code（需要 agents 镜像）
+
+Compose 会为容器注入：
 
 ```bash
 ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
@@ -126,9 +136,9 @@ ANTHROPIC_MODEL=            # 留空使用 CLI 默认模型
 
 也可以把 `ANTHROPIC_BASE_URL` 换成其它 Anthropic 兼容网关。
 
-### Codex
+### Codex（需要 agents 镜像）
 
-Codex 也由 Open Terminal 内置，桥不绑定具体 CLI：
+Codex 也由 Open Terminal 的 `agents` 镜像内置，桥不绑定具体 CLI：
 
 ```bash
 # 全局默认
@@ -157,9 +167,9 @@ make up
 
 注意：`.env` 里的 `ANTHROPIC_BASE_URL` / `DEEPSEEK_API_KEY` 是给 Claude Code 用的 Anthropic 兼容网关，Codex 不会使用它。Codex 需要 OpenAI 账号或 OpenAI 兼容的 `OPENAI_API_KEY`。
 
-### direct 模式
+### direct 模式（默认）
 
-如果云服务器无法登录 Claude Code / Codex，可以让 Open WebUI 直接调用一个 OpenAI 兼容模型，同时继续使用 Open Terminal 的文件和命令工具：
+默认模式。Open WebUI 直接调用一个 OpenAI 兼容模型，同时使用 Open Terminal 的文件和命令工具：
 
 ```bash
 # .env
@@ -167,7 +177,7 @@ OPENWEBUI_OPENAI_BASE_URL=https://api.deepseek.com/v1
 OPENWEBUI_OPENAI_API_KEY=sk-你的deepseek-key
 # 可选；留空会自动优先选择 deepseek 模型
 OPENWEBUI_DIRECT_MODEL=deepseek-flash
-# 可选：全局默认改成 direct
+# 默认已是 direct；保留用于显式指定
 OPENWEBUI_AGENT_PROVIDER=direct
 ```
 
@@ -181,7 +191,7 @@ direct 模式不依赖 `claude` / `codex` 二进制，只需要模型支持 func
 
 浏览器里体验 direct：选择 Terminal（`open-terminal`）和普通模型（例如 `deepseek-flash`），直接对话即可；不需要选 `agent:` 开头的 Agent 模型。当前 DeepSeek 接口返回的模型是 `deepseek-flash` 和 `deepseek-v4-pro`。
 
-注意：direct 模式是普通模型 + 工具循环，不是原生编码 Agent；复杂任务的效果取决于模型本身，但作为云服务器上的兜底可用。
+注意：direct 模式是普通模型 + 工具循环，不是原生编码 Agent；复杂任务的效果取决于模型本身，但不需要任何 CLI，适合作为默认或兜底。
 
 ## 本地开发与 VS Code
 
@@ -250,7 +260,7 @@ python3 scripts/speedtest.py http --url https://mirrors.aliyun.com/ubuntu/ls-lR.
 
 # Docker/OCI 镜像：匿名 token + 选择平台，再下载最大层的前 20 MiB
 python3 scripts/speedtest.py registry \
-  --image ghcr.io/open-webui/open-terminal:0.18.9-agents \
+  --image ghcr.io/open-webui/open-terminal:0.18.9-slim \
   --bytes 20MB --platform linux/arm64
 
 # 机器可读
@@ -260,7 +270,7 @@ python3 scripts/speedtest.py all --json
 默认行为：
 
 - HTTP：默认测阿里云 `https://mirrors.aliyun.com/ubuntu/ls-lR.gz` 和 Cloudflare `https://speed.cloudflare.com/__down?bytes=100000000`，各最多 15 秒；任一成功即返回 0，方便区分国内带宽和国际出口。
-- Registry：`ghcr.io/open-webui/open-terminal:0.18.9-agents` 的最大层，默认最多 20 MiB；`--platform` 默认取当前机器架构。
+- Registry：`ghcr.io/open-webui/open-terminal:0.18.9-slim` 的最大层，默认最多 20 MiB；`--platform` 默认取当前机器架构。
 - 代理：读取 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；`--no-proxy` 直连，`--proxy http://127.0.0.1:7897` 显式指定。
 - `CERTIFICATE_VERIFY_FAILED`：优先安装 Python CA 证书；临时测速可加 `--insecure`（不校验证书，不要用于正式请求）。
 - `UNEXPECTED_EOF_WHILE_READING` / `SSL_ERROR_SYSCALL`：通常是目标或代理链路不可达，换 `--url`、`--no-proxy` 或代理节点；`--insecure` 一般无效。
@@ -275,21 +285,21 @@ python3 scripts/speedtest.py all --json
   ```bash
   make speedtest
   # 或只测同一个镜像仓库
-  python3 scripts/speedtest.py registry --image ghcr.io/open-webui/open-terminal:0.18.9-agents
+  python3 scripts/speedtest.py registry --image ghcr.io/open-webui/open-terminal:0.18.9-slim
   ```
   如果阿里云成功、Cloudflare/GHCR 失败，说明本机有网但国际出口或代理节点不通，不是「没连 VPN」这么简单。国内网络可改用 ghcr 镜像源（`ghcr.nju.edu.cn` 已实测 manifest 可访问，路径与 ghcr.io 一致）：
   ```dotenv
   # .env
-  OPEN_WEBUI_IMAGE=ghcr.nju.edu.cn/open-webui/open-webui:v0.13.5
-  OPEN_TERMINAL_IMAGE=ghcr.nju.edu.cn/open-webui/open-terminal:0.18.9-agents
+  OPEN_WEBUI_IMAGE=ghcr.nju.edu.cn/open-webui/open-webui:v0.13.5-slim
+  OPEN_TERMINAL_IMAGE=ghcr.nju.edu.cn/open-webui/open-terminal:0.18.9-slim
   ```
   ```bash
   make up
   ```
   镜像源的大层速度仍可能受源站影响；条件允许时也可以给 Colima/Lima 配置 HTTP/HTTPS 代理后重试。删除这两个变量即回退到官方 `ghcr.io` 地址。
-- **看不到 Agent 模型**：`make doctor`。确认对应 CLI 已认证：Claude Code 检查 `DEEPSEEK_API_KEY` / `ANTHROPIC_BASE_URL`；Codex 在容器内执行 `codex login --device-auth` 或配置 `OPENAI_API_KEY`。同时确认 `open-terminal` 在运行、`OPENWEBUI_WORKDIR` 目录存在。
-- **`/agent codex` 报没有可用模型**：Codex 未登录或 `codex` 不在 PATH。进入容器执行 `codex login --device-auth`，再 `make doctor`。
-- **两个 CLI 都用不了**：配置 `OPENWEBUI_OPENAI_BASE_URL` / `OPENWEBUI_OPENAI_API_KEY`，用 `/agent direct` 走普通模型 + Terminal 工具。`make doctor` 会列出直连模型。
+- **看不到 Agent 模型 / `/agent` 只有 direct**：默认 `slim` 镜像没有 `claude`/`codex`，这是预期。要用原生 Agent，把 `OPEN_TERMINAL_IMAGE` 换成 `0.18.9-agents`，再确认 CLI 已认证：Claude Code 检查 `DEEPSEEK_API_KEY` / `ANTHROPIC_BASE_URL`；Codex 在容器内执行 `codex login --device-auth` 或配置 `OPENAI_API_KEY`。同时确认 `open-terminal` 在运行、`OPENWEBUI_WORKDIR` 目录存在。
+- **`/agent codex` 报没有可用模型**（使用 agents 镜像时）：Codex 未登录或 `codex` 不在 PATH。进入容器执行 `codex login --device-auth`，再 `make doctor`。
+- **两个 CLI 都用不了**：默认就是 `direct`，配置 `OPENWEBUI_OPENAI_BASE_URL` / `OPENWEBUI_OPENAI_API_KEY` 后即可用普通模型 + Terminal 工具；`make doctor` 会列出直连模型。
 - **飞书没反应**：确认桥日志里出现 `feishu.connecting` / `bridge.ready`；检查 App ID/Secret、长连接事件和版本发布；确认发送者在白名单。
 - **审批卡片没出现**：确认 compose 里 `ENABLE_TOOL_PERMISSIONS=true`；`full` 模式本来就不会询问。
 - **改了 `OPEN_TERMINAL_API_KEY` 后连不上 Terminal**：这个值在 Open WebUI 首次启动时会写入数据库，后续改 `.env` 不会自动覆盖。到 **Settings → Admin → Machines** 更新，或清空 `open-webui-data` 重新初始化。
