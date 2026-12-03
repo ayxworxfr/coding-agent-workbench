@@ -40,12 +40,16 @@ docker compose --env-file .env.example config --quiet
 
 ## Architecture / data flow
 
-```
-Feishu event -> bridge (whitelist/dedupe) -> SQLite session map -> Open WebUI /api/chat/completions
-                                                                        |
-                         Open Terminal -> claude-code | codex | direct model
-                                                                        |
-Feishu card <- bridge polls GET /api/v1/chats/{id} every ~1.5s <--------+
+```mermaid
+flowchart LR
+    E["Feishu event"] --> B["bridge<br/>whitelist / dedupe"]
+    B -->|"POST /api/chat/completions"| W["Open WebUI"]
+    W --> T["Open Terminal"]
+    T --> P["claude-code / codex / direct"]
+    B -.->|"poll GET /api/v1/chats/{id}"| W
+    W -.->|"content / output"| B
+    B --> C["Feishu card"]
+    B --- S[("SQLite<br/>sessions / runs / dedupe")]
 ```
 
 - `feishu-bridge/src/bridge/service.py` — event routing, commands, whitelist, approval card callbacks, run recovery.

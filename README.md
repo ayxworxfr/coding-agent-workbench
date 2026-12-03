@@ -12,15 +12,17 @@ Open WebUI 是唯一后端，Open Terminal 在隔离容器里运行 Claude Code 
 | `codex` | Open Terminal 内的 `codex` CLI | 有 OpenAI 账号 / API Key，或能完成设备登录 |
 | `direct` | Open WebUI 直连 OpenAI 兼容模型 + Terminal 工具 | 云服务器无法登录 Claude Code / Codex 时的兜底 |
 
-```text
-浏览器  ──┐
-          ├──►  Open WebUI（会话 / 文件树 / diff / 审批 / REST API）
-飞书 App ─┘            │
-                        ├──►  Open Terminal 容器（workspace）
-                        │        ├── claude CLI（Anthropic）
-                        │        └── codex CLI（OpenAI）
-                        │
-                        └──►  OpenAI 兼容模型（direct 模式）
+```mermaid
+flowchart LR
+    Browser["浏览器"] --> WebUI["Open WebUI<br/>会话 / 文件树 / diff / 审批 / REST API"]
+    Feishu["飞书 App"] --> Bridge["feishu-bridge"]
+    Bridge --> WebUI
+
+    WebUI --> Terminal["Open Terminal 容器<br/>workspace"]
+    Terminal --> Claude["claude CLI<br/>Anthropic 兼容"]
+    Terminal --> Codex["codex CLI<br/>OpenAI"]
+
+    WebUI -.->|direct 模式| Model["OpenAI 兼容模型"]
 ```
 
 完整设计说明见 [`docs/方案设计.md`](docs/方案设计.md)。
