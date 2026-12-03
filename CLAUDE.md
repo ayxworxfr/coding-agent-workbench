@@ -73,7 +73,7 @@ Pinned images: `ghcr.io/open-webui/open-webui:v0.13.5-slim`; `ghcr.io/open-webui
 - Start a turn with `POST /api/chat/completions`:
   - new chat: no `chat_id`, `parent_id: null`, plus `user_message`, `id` (assistant msg id), `session_id`, `machine_id`, optional `machine_cwd`;
   - follow-up: `chat_id`, `parent_id` = previous assistant id, `user_message.parentId` = same;
-  - `params.tool_approval_mode` is `ask|auto|full`. The server forces `full` unless `ENABLE_TOOL_PERMISSIONS=true`; `auto` also needs `ENABLE_TOOL_PERMISSIONS_AUTO=true`.
+  - `params.tool_approval_mode` is `ask|auto|full`. The server forces `full` unless `ENABLE_TOOL_PERMISSIONS=true`; `auto` also needs `ENABLE_TOOL_PERMISSIONS_AUTO=true`. In direct mode, `auto` usually falls back to per-call approval because no decisions engine is configured; `full` disables approval cards entirely.
   - With `session_id` the request returns `{status, task_ids, chat_id}` immediately; the reply is persisted to the chat.
 - Read a turn with `GET /api/v1/chats/{chat_id}`. `chat.history.messages[assistant_id]` has `content`, `done`, `error`, and `output`. The GET overlays in-progress response streams, so polling is enough — the bridge does not use Socket.IO/SSE.
 - Pending approvals are `output[]` items with `type=function_call`, `status=pending`, no `agent_resolution`, and no matching `function_call_output`. Resolve with `POST /api/v1/chats/{chat_id}/messages/{message_id}/resolve` body `{call_id, action: approve|reject|answer, answers?}`. `answers` is keyed by question id and values are `{"label": ...}` or `{"type": "other", "text": ...}`. `ask_user` questions are capped at 1-3 questions × 2-3 options by the backend.
