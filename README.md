@@ -85,7 +85,8 @@ WORKSPACE_PATH=/srv/projects/my-repo
 | --- | --- |
 | `/new` | 清空映射，下一条消息新建 Open WebUI 会话 |
 | `/stop` | 停止当前任务 |
-| `/status` | 查看会话 ID、模型、工作目录 |
+| `/status` | 查看会话 ID、Agent、模型、工作目录 |
+| `/agent` | 列出可用的底层 Agent；`/agent codex` 切换 |
 | `/cwd <容器内绝对路径>` | 切换工作目录并新建会话 |
 | `/answer <内容>` | 回答 Agent 的追问 |
 | `/help` | 帮助 |
@@ -97,6 +98,37 @@ WORKSPACE_PATH=/srv/projects/my-repo
 - `full`：全部放行。
 
 在飞书里发起的会话会以 `飞书 · 任务摘要` 为标题出现在浏览器里，之后可以在浏览器继续查看文件树、diff 和完整输出。
+
+### 切换底层 Agent：Claude Code / Codex
+
+默认使用 Claude Code。Codex 也由 Open Terminal 内置，桥不绑定具体 CLI：
+
+```bash
+# 全局默认
+OPENWEBUI_AGENT_PROVIDER=codex
+```
+
+或在飞书里按会话切换（会清空当前会话映射）：
+
+```text
+/agent                # 查看可用 Agent
+/agent codex          # 下一条消息改用 Codex
+/agent claude-code    # 切回 Claude Code
+/agent default        # 恢复 .env 里的默认值
+```
+
+Codex 需要先认证，二选一：
+
+```bash
+# 1. 设备登录（推荐，凭据持久化在 open-terminal-home 卷）
+docker compose exec -it open-terminal codex login --device-auth
+
+# 2. API Key：在 .env 填 OPENAI_API_KEY，然后重建容器
+# OPENAI_API_KEY=sk-...
+make up
+```
+
+注意：当前 `.env` 里的 `ANTHROPIC_BASE_URL` / `DEEPSEEK_API_KEY` 是给 Claude Code 用的 Anthropic 兼容网关，Codex 不会使用它。Codex 需要 OpenAI 账号或 OpenAI 兼容的 `OPENAI_API_KEY`。
 
 ## 常用命令
 
@@ -132,7 +164,8 @@ uv run --extra dev ruff format .
 ## 排障
 
 - **页面打不开**：确认端口映射是 `3000:8080`；`make logs` 等待 `Uvicorn running`。
-- **看不到 Agent 模型**：`make doctor`。确认 `DEEPSEEK_API_KEY` 有效、`open-terminal` 容器在运行、`OPENWEBUI_WORKDIR` 目录存在。
+- **看不到 Agent 模型**：`make doctor`。确认对应 CLI 已认证：Claude Code 检查 `DEEPSEEK_API_KEY` / `ANTHROPIC_BASE_URL`；Codex 在容器内执行 `codex login --device-auth` 或配置 `OPENAI_API_KEY`。同时确认 `open-terminal` 在运行、`OPENWEBUI_WORKDIR` 目录存在。
+- **`/agent codex` 报没有可用模型**：Codex 未登录或 `codex` 不在 PATH。进入容器执行 `codex login --device-auth`，再 `make doctor`。
 - **飞书没反应**：确认桥日志里出现 `feishu.connecting`/`bridge.ready`；检查 App ID/Secret、长连接事件和版本发布；确认发送者在白名单。
 - **审批卡片没出现**：确认 compose 里 `ENABLE_TOOL_PERMISSIONS=true`；`full` 模式本来就不会询问。
 - **改了 `OPEN_TERMINAL_API_KEY` 后连不上 Terminal**：这个值在 Open WebUI 首次启动时会写入数据库，后续改 `.env` 不会自动覆盖。到 **Settings → Admin → Machines** 更新，或清空 `open-webui-data` 重新初始化。

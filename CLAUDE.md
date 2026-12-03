@@ -46,7 +46,8 @@ Feishu card <- bridge polls GET /api/v1/chats/{id} every ~1.5s <--------+
 - `feishu-bridge/src/bridge/runner.py` — one turn's poll loop; renders/patches the Feishu card, detects pending approvals, handles timeout/stop.
 - `feishu-bridge/src/bridge/view.py` — parses Open WebUI chat messages/output items into `TurnSnapshot`/`ToolRequest`.
 - `feishu-bridge/src/feishu/` — sync Lark SDK wrapped in async methods (`client.py`) and Card JSON 2.0 rendering (`cards.py`).
-- `feishu-bridge/src/openwebui/` — REST client and machine/agent-model discovery (`catalog.py`).
+- `feishu-bridge/src/openwebui/` — REST client and provider-aware machine/model discovery (`catalog.py`).
+- `feishu-bridge/src/providers.py` — provider metadata, labels, auth hints and aliases (`claude` -> `claude-code`, `gpt`/`openai` -> `codex`).
 - `feishu-bridge/src/bridge/store.py` — SQLite: `sessions` (Feishu session -> Open WebUI chat), `runs` (in-flight turns for restart recovery), `processed_messages` (dedupe).
 - `feishu-bridge/src/logging_setup.py` — shared logging (stdout + rotating `/data/logs/bridge.log`), structured fields and context.
 
@@ -54,7 +55,7 @@ Feishu card <- bridge polls GET /api/v1/chats/{id} every ~1.5s <--------+
 
 Pinned image: `ghcr.io/open-webui/open-webui:v0.13.5`; Open Terminal: `ghcr.io/open-webui/open-terminal:0.18.9-agents`.
 
-- Agent model IDs are `agent:<urlencoded machine_id>:<provider>:<model>` (display name is `claude-code/<model>`). Discover machines via `GET /api/v1/machines/`, then models via `GET /api/v1/models?machine_id=...&cwd=...`; filter models with an `agent` object.
+- Agent model IDs are `agent:<urlencoded machine_id>:<provider>:<model>` (display name is `<provider>/<model>`). Discover machines via `GET /api/v1/machines/`, then models via `GET /api/v1/models?machine_id=...&cwd=...`; filter models with an `agent` object. `catalog.py` caches discovery and resolves one target per provider, so Claude Code and Codex can be selected independently.
 - Start a turn with `POST /api/chat/completions`:
   - new chat: no `chat_id`, `parent_id: null`, plus `user_message`, `id` (assistant msg id), `session_id`, `machine_id`, optional `machine_cwd`;
   - follow-up: `chat_id`, `parent_id` = previous assistant id, `user_message.parentId` = same;
@@ -62,6 +63,8 @@ Pinned image: `ghcr.io/open-webui/open-webui:v0.13.5`; Open Terminal: `ghcr.io/o
   - With `session_id` the request returns `{status, task_ids, chat_id}` immediately; the reply is persisted to the chat.
 - Read a turn with `GET /api/v1/chats/{chat_id}`. `chat.history.messages[assistant_id]` has `content`, `done`, `error`, and `output`. The GET overlays in-progress response streams, so polling is enough — the bridge does not use Socket.IO/SSE.
 - Pending approvals are `output[]` items with `type=function_call`, `status=pending`, no `agent_resolution`, and no matching `function_call_output`. Resolve with `POST /api/v1/chats/{chat_id}/messages/{message_id}/resolve` body `{call_id, action: approve|reject|answer, answers?}`. `answers` is keyed by question id and values are `{"label": ...}` or `{"type": "other", "text": ...}`. `ask_user` questions are capped at 1-3 questions × 2-3 options by the backend.
+  - Claude Code approval calls carry the tool name (`Bash`, `Edit`, ...).
+  - Codex wraps command/file-change approvals as `name=agent_tool` with the raw app-server params as arguments; questions are still `name=ask_user`. `view.py` maps `agent_tool` to a readable label and summarizes `command`/`reason`/`changes`.
 - Stop a running turn with `POST /api/tasks/chat/{chat_id}/stop`.
 - Set chat title with `POST /api/v1/chats/{chat_id}` body `{"chat": {"title": ...}}`.
 
@@ -70,6 +73,7 @@ If Open WebUI changes these shapes, update `feishu-bridge/src/openwebui/client.p
 ## Behavioral invariants
 
 - One active turn per Feishu session (`chat_id` + optional `thread_id`). New messages while a turn is running are rejected with a hint; `/stop` first.
+- The session row stores `provider` (`claude-code`, `codex`, ...). `OPENWEBUI_AGENT_PROVIDER` is the global default; `/agent <provider>` changes it per Feishu session and clears the chat mapping because Open WebUI allows one agent per chat. `/agent default` clears the override.
 - Session mapping is persisted. On a failed/stopped turn, `bridge/service.py` clears the chat mapping so the next prompt starts a clean conversation; on success it keeps the assistant message as the next `parentId`.
 - `runs` rows are written before polling starts and deleted on finish. `BridgeService.recover()` resumes polls after a bridge restart.
 - A Feishu user must be in `FEISHU_ALLOWED_OPEN_IDS`; an empty whitelist denies everyone (the bot replies with the sender's `open_id` to make onboarding possible). Card callbacks check the operator's open id too.
@@ -91,10 +95,11 @@ timestamp level logger message event=... session=... chat=... run=... tool=... o
 
 ## Testing
 
-- `feishu-bridge/tests` uses pytest-asyncio. `test_service.py` runs the whole flow with fake Feishu/WebUI/Catalog and a real in-memory SQLite store; network is never required.
+- `feishu-bridge/tests` uses pytest-asyncio. `test_service.py` runs the whole flow with fake Feishu/WebUI/Catalog and a real in-memory SQLite store; network is never required. It covers `/agent` provider switching.
+- `test_catalog.py` covers provider selection, model selectors and auth hints with a fake Open WebUI client.
 - `test_openwebui_client.py` asserts exact request payloads via `httpx.MockTransport`.
-- `test_cards.py` asserts Card 2.0 button callback values; keep `behaviors[0].value` keys stable (`a`, `ch`, `m`, `c`, `q`, `o`, `d`).
-- When changing the Feishu event shape, update the `SimpleNamespace` helpers in `test_service.py`.
+- `test_cards.py` asserts Card 2.0 button callback values; keep `behaviors[0].value` keys stable (`a`, `ch`, `m`, `c`, `q`, `o`, `d`). It also covers Codex `agent_tool` approvals.
+- When changing the Feishu event shape, update the `SimpleNamespace` helpers in `test_service.py`; message ids default to unique values so dedupe does not swallow test events.
 
 ## Deployment gotchas
 
@@ -102,3 +107,4 @@ timestamp level logger message event=... session=... chat=... run=... tool=... o
 - `open-webui` data lives in `/app/backend/data`; the Terminal home is `/home/user`; bridge state is `/data`.
 - `WORKSPACE_PATH` (host) is mounted at `/home/user/workspace`; container paths (not host paths) are used by `/cwd` and `OPENWEBUI_WORKDIR`.
 - `scripts/bootstrap.py` assumes the host can reach Open WebUI at `http://127.0.0.1:3000` and the first-admin signup is allowed even with `ENABLE_SIGNUP=false`.
+- Claude Code auth uses `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`; Codex is independent: either `OPENAI_API_KEY` (passed into the Terminal container) or `docker compose exec -it open-terminal codex login --device-auth`, persisted in the `open-terminal-home` volume. The DeepSeek Anthropic gateway is not a Codex backend.

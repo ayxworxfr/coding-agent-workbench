@@ -21,6 +21,7 @@ from openwebui.client import (
     new_message_id,
     new_session_id,
 )
+from providers import normalize_provider, provider_label
 
 from . import view
 from .runner import RunContext, TurnRunner
@@ -33,6 +34,7 @@ HELP_TEXT = """可用命令：
 /new        开启新会话（当前映射会清空）
 /stop       停止正在执行的任务
 /status     查看当前会话与工作目录
+/agent      查看可用 Agent；/agent codex 切换底层 CLI
 /cwd <路径>  切换工作目录，并在下一条消息新建会话
 /answer 内容 回答 Agent 的追问
 /help       显示本帮助
@@ -235,11 +237,72 @@ class BridgeService:
             )
             return True
 
+        if command in {"/agent", "/agent切换"}:
+            await self._switch_agent(message, argument)
+            return True
+
         if command in {"/answer", "/回答"}:
             await self._answer_with_text(message, argument)
             return True
 
         return False
+
+    async def _switch_agent(self, message: FeishuMessage, argument: str) -> None:
+        session_key = message.session_key
+        if session_key in self._active:
+            await self._reply(message, "任务还在执行，先发送 /stop。")
+            return
+
+        session = await self.store.get_session(session_key)
+        current = normalize_provider(
+            (session.provider if session else "") or self.settings.agent_provider
+        )
+
+        wanted = argument.strip()
+        if not wanted:
+            try:
+                targets = await self.catalog.available()
+            except CatalogError as exc:
+                await self._reply(message, str(exc))
+                return
+            lines = ["可用 Agent："]
+            seen: set[str] = set()
+            for target in targets:
+                if target.provider in seen:
+                    continue
+                seen.add(target.provider)
+                mark = "（当前）" if target.provider == current else ""
+                lines.append(f"- {target.provider}{mark}：{target.name}")
+            lines.append("")
+            lines.append("用法：/agent codex 切换；/agent default 恢复默认。")
+            lines.append("切换会清空当前会话映射，下一条消息新建会话。")
+            await self._reply(message, "\n".join(lines))
+            return
+
+        if wanted.lower() in {"default", "reset", "默认"}:
+            await self.store.set_agent(session_key, "")
+            await self._reply(
+                message,
+                f"已恢复默认 Agent：{provider_label(self.settings.agent_provider)}。"
+                "下一条消息会新建会话。",
+            )
+            return
+
+        provider = normalize_provider(wanted, default="")
+        if not provider:
+            await self._reply(message, "用法：/agent codex 或 /agent claude-code")
+            return
+        try:
+            target = await self.catalog.resolve(provider)
+        except CatalogError as exc:
+            await self._reply(message, str(exc))
+            return
+
+        await self.store.set_agent(session_key, provider)
+        await self._reply(
+            message,
+            f"已切换到 {provider_label(provider)}（{target.name}）。下一条消息会新建会话。",
+        )
 
     async def _answer_with_text(self, message: FeishuMessage, text: str) -> None:
         if not text:
@@ -298,14 +361,17 @@ class BridgeService:
         card_message_id = await self._send_card(message, initial)
         reply_to = message.message_id
 
+        session = await self.store.get_session(session_key)
+        provider = normalize_provider(
+            (session.provider if session else "") or self.settings.agent_provider
+        )
         try:
-            target = await self._resolve_target()
+            target = await self._resolve_target(provider)
         except CatalogError as exc:
             await self._fail_start(message, card_message_id, str(exc))
             self._release(session_key)
             return
 
-        session = await self.store.get_session(session_key)
         workdir = (session.workdir if session else "") or self.settings.workdir
         chat_id = session.chat_id if session else None
         parent_id = session.last_message_id if session else None
@@ -366,6 +432,7 @@ class BridgeService:
             chat_id=effective_chat_id,
             last_message_id=assistant_id,
             model_id=target.model_id,
+            provider=target.provider,
             workdir=workdir,
         )
         if not chat_id:
@@ -435,7 +502,7 @@ class BridgeService:
                 detail = exc.detail.lower()
                 if "agent model" in detail or "machine" in detail:
                     self.catalog.invalidate()
-                    target = await self._resolve_target(force=True)
+                    target = await self._resolve_target(target.provider, force=True)
                     return await self.webui.start_turn(
                         model=target.model_id,
                         machine_id=target.machine_id,
@@ -450,14 +517,14 @@ class BridgeService:
                     )
             raise
 
-    async def _resolve_target(self, *, force: bool = False):
+    async def _resolve_target(self, provider: str, *, force: bool = False):
         try:
-            return await self.catalog.resolve(force=force)
+            return await self.catalog.resolve(provider, force=force)
         except CatalogError:
             if force:
                 raise
             self.catalog.invalidate()
-            return await self.catalog.resolve(force=True)
+            return await self.catalog.resolve(provider, force=True)
 
     async def _run_runner(self, runner: TurnRunner) -> None:
         context = runner.context
@@ -770,7 +837,10 @@ class BridgeService:
         runner = self._runs.get(session_key)
         if not session and not runner:
             return "当前还没有会话。直接发一条消息即可开始。"
-        lines = []
+        provider = normalize_provider(
+            (session.provider if session else "") or self.settings.agent_provider
+        )
+        lines = [f"Agent：{provider_label(provider)}（{provider}）"]
         if runner:
             lines.append("状态：执行中")
             lines.append(f"Open WebUI 会话：{runner.context.chat_id}")

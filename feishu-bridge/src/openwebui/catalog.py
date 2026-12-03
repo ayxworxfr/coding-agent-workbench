@@ -1,14 +1,20 @@
-"""Discover the Terminal and its agent models from Open WebUI."""
+"""Discover the Terminal and the agent models it exposes."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from config import Settings
 from domain import AgentTarget
+from providers import (
+    normalize_provider,
+    provider_auth_hint,
+    provider_label,
+)
 
 from .client import OpenWebUIClient, WebUIError
 
@@ -21,28 +27,53 @@ class CatalogError(RuntimeError):
     pass
 
 
+@dataclass(frozen=True)
+class _CatalogCache:
+    machine_id: str
+    targets: tuple[AgentTarget, ...]
+    expires_at: float
+
+
 class AgentCatalog:
+    """Caches machine/model discovery and resolves a target per provider.
+
+    The bridge can use Claude Code and Codex side by side. Discovery is shared;
+    only the selected model is cached per provider.
+    """
+
     def __init__(self, client: OpenWebUIClient, settings: Settings) -> None:
         self._client = client
         self._settings = settings
         self._lock = asyncio.Lock()
-        self._target: AgentTarget | None = None
-        self._expires_at = 0.0
+        self._cache: _CatalogCache | None = None
+        self._by_provider: dict[str, tuple[AgentTarget, float]] = {}
 
-    async def resolve(self, *, force: bool = False) -> AgentTarget:
+    async def resolve(self, provider: str | None = None, *, force: bool = False) -> AgentTarget:
+        provider_id = normalize_provider(provider or self._settings.agent_provider)
         async with self._lock:
-            if not force and self._target and time.monotonic() < self._expires_at:
-                return self._target
-            target = await self._discover()
-            self._target = target
-            self._expires_at = time.monotonic() + _CACHE_TTL
+            if force:
+                self._by_provider.clear()
+            now = time.monotonic()
+            cached = self._by_provider.get(provider_id)
+            if cached and cached[1] > now and not force:
+                return cached[0]
+            targets = await self._targets_locked(force=force)
+            target = self._select(targets, provider_id)
+            self._by_provider[provider_id] = (target, now + _CACHE_TTL)
             return target
 
-    def invalidate(self) -> None:
-        self._target = None
-        self._expires_at = 0.0
+    async def available(self, *, force: bool = False) -> list[AgentTarget]:
+        async with self._lock:
+            return list(await self._targets_locked(force=force))
 
-    async def _discover(self) -> AgentTarget:
+    def invalidate(self) -> None:
+        self._cache = None
+        self._by_provider.clear()
+
+    async def _targets_locked(self, *, force: bool) -> tuple[AgentTarget, ...]:
+        if not force and self._cache and self._cache.expires_at > time.monotonic():
+            return self._cache.targets
+
         try:
             machines = await self._client.list_machines()
         except WebUIError as exc:
@@ -64,18 +95,71 @@ class AgentCatalog:
         except WebUIError as exc:
             raise CatalogError(f"读取 Agent 模型失败: {exc.detail}") from exc
 
-        agents = [model for model in models if isinstance(model.get("agent"), dict)]
-        if not agents:
-            raise CatalogError(
-                "Terminal 没有发现 Agent 模型。请检查 open-terminal 的日志与 "
-                "DEEPSEEK_API_KEY；确认 Claude Code 能在容器内启动。"
-            )
+        targets = tuple(
+            target
+            for model in models
+            if isinstance(model.get("agent"), dict)
+            and (target := self._target(machine_id, model)) is not None
+        )
+        if not targets:
+            raise CatalogError(self._no_agent_message())
 
-        model = self._pick_model(agents)
+        preferred = normalize_provider(self._settings.agent_provider)
+        targets = tuple(
+            sorted(targets, key=lambda item: (item.provider != preferred, item.provider, item.name))
+        )
+        self._cache = _CatalogCache(
+            machine_id=machine_id,
+            targets=targets,
+            expires_at=time.monotonic() + _CACHE_TTL,
+        )
+        return targets
+
+    def _target(self, machine_id: str, model: dict[str, Any]) -> AgentTarget | None:
+        model_id = str(model.get("id") or "")
+        agent = model.get("agent") or {}
+        if not model_id or not isinstance(agent, dict):
+            return None
+        provider = normalize_provider(
+            str(agent.get("provider") or ""), default=""
+        ) or _provider_from_model_id(model_id)
+        if not provider:
+            return None
         return AgentTarget(
             machine_id=machine_id,
-            model_id=str(model.get("id") or ""),
-            name=str(model.get("name") or model.get("id") or ""),
+            provider=provider,
+            model_id=model_id,
+            name=str(model.get("name") or model_id),
+        )
+
+    def _select(self, targets: tuple[AgentTarget, ...], provider: str) -> AgentTarget:
+        candidates = [item for item in targets if item.provider == provider]
+        if not candidates:
+            available = sorted({item.provider for item in targets})
+            raise CatalogError(
+                f"没有可用的 {provider_label(provider)} 模型。"
+                f"当前可用: {', '.join(available) or '无'}。"
+                f"{provider_auth_hint(provider)}"
+            )
+
+        selector = self._settings.agent_model.strip()
+        if not selector:
+            return candidates[0]
+
+        for target in candidates:
+            if selector in {target.model_id, target.name}:
+                return target
+        prefix = selector.rstrip("/") + "/"
+        matches = [
+            target
+            for target in candidates
+            if target.name.startswith(prefix) or target.provider == selector
+        ]
+        if matches:
+            return matches[0]
+        names = ", ".join(target.name for target in candidates)
+        raise CatalogError(
+            f"找不到 OPENWEBUI_AGENT_MODEL={selector}（provider={provider}），当前可用: {names}"
         )
 
     def _pick_machine(self, machines: list[dict[str, Any]]) -> dict[str, Any]:
@@ -88,34 +172,15 @@ class AgentCatalog:
             raise CatalogError(f"找不到 OPENWEBUI_MACHINE_ID={wanted}，当前可用: {available}")
         return machines[0]
 
-    def _pick_model(self, agents: list[dict[str, Any]]) -> dict[str, Any]:
-        selector = self._settings.agent_model.strip()
-        preferred = self._settings.agent_provider.strip()
+    def _no_agent_message(self) -> str:
+        hints = "\n".join(
+            f"- {provider_label(provider)}: {provider_auth_hint(provider)}"
+            for provider in ("claude-code", "codex")
+        )
+        return f"Terminal 没有发现 Agent 模型。\n{hints}"
 
-        def provider_of(model: dict[str, Any]) -> str:
-            return str((model.get("agent") or {}).get("provider") or "")
 
-        if selector:
-            if selector.startswith("agent:"):
-                matches = [m for m in agents if m.get("id") == selector]
-                if matches:
-                    return matches[0]
-            matches = [m for m in agents if m.get("name") == selector]
-            if matches:
-                return matches[0]
-            matches = [
-                m
-                for m in agents
-                if str(m.get("name") or "").startswith(selector.rstrip("/") + "/")
-                or provider_of(m) == selector
-            ]
-            if matches:
-                return matches[0]
-            names = ", ".join(str(m.get("name")) for m in agents)
-            raise CatalogError(f"找不到 OPENWEBUI_AGENT_MODEL={selector}，当前可用: {names}")
-
-        if preferred:
-            matches = [m for m in agents if provider_of(m) == preferred]
-            if matches:
-                return matches[0]
-        return agents[0]
+def _provider_from_model_id(model_id: str) -> str:
+    # agent:<encoded machine>:<provider>:<model>
+    parts = model_id.split(":", 3)
+    return parts[2] if len(parts) == 4 and parts[0] == "agent" else ""

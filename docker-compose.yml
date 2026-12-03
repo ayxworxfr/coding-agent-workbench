@@ -30,6 +30,9 @@ services:
       ANTHROPIC_AUTH_TOKEN: ${DEEPSEEK_API_KEY}
       # 留空则使用 CLI 自己的默认模型
       ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
+      # Codex 可选：API Key 或进容器执行 codex login --device-auth
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      CODEX_HOME: /home/user/.codex
     volumes:
       - open-terminal-home:/home/user
       # 宿主机上的项目目录。默认 ./workspace，可改成任意已有仓库路径。

@@ -231,9 +231,10 @@ def main() -> int:
     else:
         print(
             "  暂未发现 Agent 模型。常见原因：\n"
-            "    1. open-terminal 里的 claude 没有认证成功（检查 DEEPSEEK_API_KEY）\n"
-            "    2. 工作目录不存在（OPENWEBUI_WORKDIR）\n"
-            "    3. open-terminal 还在启动，稍后执行 make bootstrap 重试"
+            "    1. Claude Code 未认证（检查 DEEPSEEK_API_KEY / ANTHROPIC_BASE_URL）\n"
+            "    2. Codex 未登录（docker compose exec -it open-terminal codex login --device-auth）\n"
+            "    3. 工作目录不存在（OPENWEBUI_WORKDIR）\n"
+            "    4. open-terminal 还在启动，稍后执行 make bootstrap 重试"
         )
 
     if check_only:

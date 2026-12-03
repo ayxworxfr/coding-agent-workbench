@@ -93,6 +93,7 @@ def test_tool_descriptions_prefer_known_fields() -> None:
     assert describe_tool("Edit", {"file_path": "src/main.py"}) == "src/main.py"
     assert describe_tool("WebFetch", {"url": "https://example.com"}) == "https://example.com"
     assert describe_tool("ask_user", {}) == "需要你的回答"
+    assert describe_tool("agent_tool", {"command": "pytest -q"}) == "pytest -q"
 
 
 def test_tool_lines_deduplicate_call_ids() -> None:

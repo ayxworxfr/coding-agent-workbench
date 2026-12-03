@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from bridge.view import describe_tool, tool_lines
+from bridge.view import describe_tool, tool_label, tool_lines
 from domain import Question, ToolRequest, TurnSnapshot
 
 _COLOR = {
@@ -124,7 +124,7 @@ def _pending_elements(
 
 def _approval_elements(request: ToolRequest, chat_id: str, message_id: str) -> list[dict[str, Any]]:
     summary = describe_tool(request.name, request.arguments)
-    text = f"⏳ **等待确认：{request.name}**"
+    text = f"⏳ **等待确认：{tool_label(request.name)}**"
     if summary:
         text += f"\n`{_escape_code(summary)}`"
     row = {

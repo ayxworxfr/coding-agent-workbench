@@ -8,6 +8,7 @@ from typing import Any
 @dataclass(frozen=True)
 class AgentTarget:
     machine_id: str
+    provider: str
     model_id: str
     name: str
 

@@ -42,13 +42,23 @@ class FakeFeishu:
 class FakeCatalog:
     def __init__(self) -> None:
         self.invalidated = 0
+        self.resolved: list[str | None] = []
 
-    async def resolve(self, *, force=False):
+    def _target(self, provider: str) -> AgentTarget:
+        model = "opus" if provider == "claude-code" else "gpt-5"
         return AgentTarget(
             machine_id="m1",
-            model_id="agent:m1:claude-code:opus",
-            name="claude-code/opus",
+            provider=provider,
+            model_id=f"agent:m1:{provider}:{model}",
+            name=f"{provider}/{model}",
         )
+
+    async def resolve(self, provider=None, *, force=False):
+        self.resolved.append(provider)
+        return self._target(provider or "claude-code")
+
+    async def available(self, *, force=False):
+        return [self._target("claude-code"), self._target("codex")]
 
     def invalidate(self) -> None:
         self.invalidated += 1
@@ -162,15 +172,20 @@ def make_settings(**overrides) -> Settings:
     return Settings(**values)
 
 
+_message_seq = 0
+
+
 def message_event(
     text: str,
     *,
-    message_id: str = "om_in",
+    message_id: str | None = None,
     open_id: str = "ou_1",
     chat_type: str = "p2p",
 ) -> SimpleNamespace:
+    global _message_seq
+    _message_seq += 1
     message = SimpleNamespace(
-        message_id=message_id,
+        message_id=message_id or f"om_in_{_message_seq}",
         chat_id="oc_1",
         chat_type=chat_type,
         thread_id=None,
@@ -250,6 +265,35 @@ async def test_message_starts_turn_and_approval_resolves() -> None:
         assert session is not None
         assert session.chat_id == "chat_1"
         assert session.last_message_id == webui.assistant_id
+        assert session.provider == "claude-code"
+    finally:
+        await service.shutdown()
+        store.close()
+
+
+async def test_agent_command_lists_and_switches_provider() -> None:
+    service, store, feishu, webui, _ = await _stack()
+    try:
+        await service.handle_message_event(message_event("/agent"))
+        assert any("可用 Agent" in text and "codex" in text for text in feishu.texts)
+
+        await service.handle_message_event(message_event("/agent codex"))
+        session = await store.get_session("oc_1")
+        assert session is not None
+        assert session.provider == "codex"
+        assert any("已切换到 Codex" in text for text in feishu.texts)
+
+        await service.handle_message_event(message_event("/agent default"))
+        session = await store.get_session("oc_1")
+        assert session is not None
+        assert session.provider == ""
+
+        await service.handle_message_event(message_event("/agent codex"))
+        await service.handle_message_event(message_event("写个脚本"))
+        assert webui.started[-1]["model"] == "agent:m1:codex:gpt-5"
+        session = await store.get_session("oc_1")
+        assert session is not None
+        assert session.provider == "codex"
     finally:
         await service.shutdown()
         store.close()
@@ -299,6 +343,7 @@ async def test_new_command_clears_mapping() -> None:
             chat_id="chat_1",
             last_message_id="msg_1",
             model_id="agent:x",
+            provider="claude-code",
             workdir="/w",
         )
         await service.handle_message_event(message_event("/new"))

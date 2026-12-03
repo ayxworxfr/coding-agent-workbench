@@ -49,6 +49,25 @@ def test_approval_card_has_approve_and_reject_callbacks() -> None:
     }
 
 
+def test_codex_agent_tool_approval_uses_readable_label() -> None:
+    pending = ToolRequest(
+        call_id="call_codex",
+        name="agent_tool",
+        arguments={"command": "pytest -q", "reason": "run tests"},
+        status="pending",
+        has_provider_data=True,
+    )
+    card = render_turn_card(
+        TurnSnapshot(pending=[pending]),
+        chat_id="chat_1",
+        message_id="msg_1",
+    )
+
+    text = json.dumps(card, ensure_ascii=False)
+    assert "Agent 工具" in text
+    assert "pytest -q" in text
+
+
 def test_question_card_lists_options_with_indices() -> None:
     request = ToolRequest(
         call_id="call_q",

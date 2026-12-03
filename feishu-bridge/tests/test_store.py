@@ -9,11 +9,13 @@ async def test_session_mapping_survives_clear() -> None:
             chat_id="chat_1",
             last_message_id="msg_1",
             model_id="agent:x",
+            provider="claude-code",
             workdir="/workspace",
         )
         session = await store.get_session("oc_1")
         assert session is not None
         assert session.chat_id == "chat_1"
+        assert session.provider == "claude-code"
         assert session.workdir == "/workspace"
 
         await store.clear_chat("oc_1")
@@ -27,6 +29,14 @@ async def test_session_mapping_survives_clear() -> None:
         session = await store.get_session("oc_1")
         assert session is not None
         assert session.chat_id is None
+        assert session.provider == "claude-code"
+        assert session.workdir == "/other"
+
+        await store.set_agent("oc_1", "codex")
+        session = await store.get_session("oc_1")
+        assert session is not None
+        assert session.chat_id is None
+        assert session.provider == "codex"
         assert session.workdir == "/other"
     finally:
         store.close()

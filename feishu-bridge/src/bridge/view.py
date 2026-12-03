@@ -22,6 +22,13 @@ _SUMMARY_FIELDS = {
     "WebSearch": ("query",),
     "Task": ("description",),
     "TodoWrite": ("todos",),
+    # Codex sends command/file-change approvals as one synthetic tool call.
+    "agent_tool": ("command", "reason", "changes", "item"),
+}
+
+_TOOL_LABELS = {
+    "agent_tool": "Agent 工具",
+    "ask_user": "提问",
 }
 
 _ICONS = {
@@ -128,7 +135,7 @@ def tool_lines(output: list[dict[str, Any]], limit: int = 8) -> list[ToolLine]:
     lines = [
         ToolLine(
             icon=_ICONS.get(str(item.get("status") or ""), "•"),
-            name=str(item.get("name") or "tool"),
+            name=tool_label(str(item.get("name") or "tool")),
             summary=describe_tool(
                 str(item.get("name") or "tool"),
                 parse_arguments(item.get("arguments")),
@@ -137,6 +144,10 @@ def tool_lines(output: list[dict[str, Any]], limit: int = 8) -> list[ToolLine]:
         for item in calls
     ]
     return lines[-limit:]
+
+
+def tool_label(name: str) -> str:
+    return _TOOL_LABELS.get(name, name)
 
 
 def describe_tool(name: str, arguments: dict[str, Any]) -> str:

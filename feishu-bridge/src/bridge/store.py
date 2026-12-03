@@ -21,6 +21,7 @@ class SessionRecord:
     chat_id: str | None
     last_message_id: str | None
     model_id: str
+    provider: str
     workdir: str
     updated_at: int
 
@@ -52,6 +53,7 @@ class BridgeStore:
                 chat_id         TEXT,
                 last_message_id TEXT,
                 model_id        TEXT NOT NULL DEFAULT '',
+                provider        TEXT NOT NULL DEFAULT '',
                 workdir         TEXT NOT NULL DEFAULT '',
                 updated_at      INTEGER NOT NULL
             );
@@ -72,13 +74,16 @@ class BridgeStore:
             """
         )
         # Small forward migrations for databases created by earlier versions.
-        columns = {row[1] for row in self._db.execute("PRAGMA table_info(runs)")}
+        run_columns = {row[1] for row in self._db.execute("PRAGMA table_info(runs)")}
         for name, definition in (
             ("feishu_chat_id", "TEXT NOT NULL DEFAULT ''"),
             ("reply_to_message_id", "TEXT NOT NULL DEFAULT ''"),
         ):
-            if name not in columns:
+            if name not in run_columns:
                 self._db.execute(f"ALTER TABLE runs ADD COLUMN {name} {definition}")
+        session_columns = {row[1] for row in self._db.execute("PRAGMA table_info(sessions)")}
+        if "provider" not in session_columns:
+            self._db.execute("ALTER TABLE sessions ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
         self._db.commit()
         self._lock = asyncio.Lock()
         self._dedupe_inserts = 0
@@ -102,22 +107,33 @@ class BridgeStore:
         chat_id: str,
         last_message_id: str,
         model_id: str,
+        provider: str,
         workdir: str,
     ) -> None:
         async with self._lock:
             self._db.execute(
                 """
                 INSERT INTO sessions
-                    (session_key, chat_id, last_message_id, model_id, workdir, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (session_key, chat_id, last_message_id, model_id, provider, workdir,
+                     updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_key) DO UPDATE SET
                     chat_id = excluded.chat_id,
                     last_message_id = excluded.last_message_id,
                     model_id = excluded.model_id,
+                    provider = excluded.provider,
                     workdir = excluded.workdir,
                     updated_at = excluded.updated_at
                 """,
-                (session_key, chat_id, last_message_id, model_id, workdir, int(time.time())),
+                (
+                    session_key,
+                    chat_id,
+                    last_message_id,
+                    model_id,
+                    provider,
+                    workdir,
+                    int(time.time()),
+                ),
             )
             self._db.commit()
 
@@ -150,6 +166,26 @@ class BridgeStore:
                     updated_at = excluded.updated_at
                 """,
                 (session_key, workdir, int(time.time())),
+            )
+            self._db.commit()
+
+    async def set_agent(self, session_key: str, provider: str) -> None:
+        """Select an agent provider for the next conversation, keeping the workdir."""
+        async with self._lock:
+            self._db.execute(
+                """
+                INSERT INTO sessions
+                    (session_key, chat_id, last_message_id, model_id, provider, workdir,
+                     updated_at)
+                VALUES (?, NULL, NULL, '', ?, '', ?)
+                ON CONFLICT(session_key) DO UPDATE SET
+                    chat_id = NULL,
+                    last_message_id = NULL,
+                    model_id = '',
+                    provider = excluded.provider,
+                    updated_at = excluded.updated_at
+                """,
+                (session_key, provider, int(time.time())),
             )
             self._db.commit()
 
@@ -233,6 +269,7 @@ def _session(row: sqlite3.Row) -> SessionRecord:
         chat_id=row["chat_id"],
         last_message_id=row["last_message_id"],
         model_id=row["model_id"],
+        provider=row["provider"],
         workdir=row["workdir"],
         updated_at=int(row["updated_at"]),
     )
