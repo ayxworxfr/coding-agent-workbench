@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 
 from config import Settings
@@ -42,7 +44,7 @@ def models():
 
 
 def settings(**overrides):
-    values = {
+    values: dict[str, Any] = {
         "machine_id": "m1",
         "agent_provider": "claude-code",
         "workdir": "/workspace",

@@ -9,16 +9,23 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Literal, overload
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
     CreateMessageRequest,
+    CreateMessageRequestBody,
+    CreateMessageResponse,
     PatchMessageRequest,
     PatchMessageRequestBody,
+    PatchMessageResponse,
     ReplyMessageRequest,
     ReplyMessageRequestBody,
+    ReplyMessageResponse,
 )
+from lark_oapi.api.im.v1.resource import Message
+from lark_oapi.core.model import BaseResponse
 
 from logging_setup import log_event
 
@@ -37,6 +44,10 @@ class FeishuClient:
             .log_level(lark.LogLevel.WARNING)
             .build()
         )
+        im = self._client.im
+        if im is None:
+            raise RuntimeError("Lark IM service is unavailable")
+        self._messages: Message = im.v1.message
         self._lock = asyncio.Lock()
 
     async def send_card(self, chat_id: str, card: dict[str, Any]) -> str | None:
@@ -68,7 +79,13 @@ class FeishuClient:
         request = (
             CreateMessageRequest.builder()
             .receive_id_type("chat_id")
-            .request_body({"receive_id": chat_id, "msg_type": msg_type, "content": content})
+            .request_body(
+                CreateMessageRequestBody.builder()
+                .receive_id(chat_id)
+                .msg_type(msg_type)
+                .content(content)
+                .build()
+            )
             .build()
         )
         return await self._run(
@@ -94,7 +111,37 @@ class FeishuClient:
             self._reply_message, request, action="回复消息", target=message_id, want_id=True
         )
 
-    async def _run(self, func, request, *, action: str, target: str, want_id: bool = False):
+    @overload
+    async def _run(
+        self,
+        func: Callable[[Any], BaseResponse],
+        request: Any,
+        *,
+        action: str,
+        target: str,
+        want_id: Literal[True],
+    ) -> str | None: ...
+
+    @overload
+    async def _run(
+        self,
+        func: Callable[[Any], BaseResponse],
+        request: Any,
+        *,
+        action: str,
+        target: str,
+        want_id: Literal[False] = False,
+    ) -> bool: ...
+
+    async def _run(
+        self,
+        func: Callable[[Any], BaseResponse],
+        request: Any,
+        *,
+        action: str,
+        target: str,
+        want_id: bool = False,
+    ) -> str | bool | None:
         async with self._lock:
             try:
                 response = await asyncio.to_thread(func, request)
@@ -112,10 +159,11 @@ class FeishuClient:
         if response.code == 0:
             if not want_id:
                 return True
-            message_id = getattr(response.data, "message_id", None)
+            message_id = getattr(getattr(response, "data", None), "message_id", None)
             if not message_id:
                 log.error("%s成功但未返回 message_id: %s", action, target)
-            return message_id
+                return None
+            return str(message_id)
         log_event(
             log,
             logging.ERROR,
@@ -127,14 +175,14 @@ class FeishuClient:
         )
         return None if want_id else False
 
-    def _create_message(self, request: CreateMessageRequest):
-        return self._client.im.v1.message.create(request)
+    def _create_message(self, request: CreateMessageRequest) -> CreateMessageResponse:
+        return self._messages.create(request)
 
-    def _reply_message(self, request: ReplyMessageRequest):
-        return self._client.im.v1.message.reply(request)
+    def _reply_message(self, request: ReplyMessageRequest) -> ReplyMessageResponse:
+        return self._messages.reply(request)
 
-    def _patch(self, request: PatchMessageRequest):
-        return self._client.im.v1.message.patch(request)
+    def _patch(self, request: PatchMessageRequest) -> PatchMessageResponse:
+        return self._messages.patch(request)
 
 
 def _card_json(card: dict[str, Any]) -> str:

@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from config import Settings
 from domain import AgentTarget
@@ -16,7 +16,7 @@ from providers import (
     provider_label,
 )
 
-from .client import OpenWebUIClient, WebUIError
+from .client import WebUIError
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +25,16 @@ _CACHE_TTL = 300.0
 
 class CatalogError(RuntimeError):
     pass
+
+
+class ModelSource(Protocol):
+    """The discovery calls the catalog needs from Open WebUI."""
+
+    async def list_machines(self) -> list[dict[str, Any]]: ...
+
+    async def list_models(
+        self, machine_id: str, *, cwd: str | None = None
+    ) -> list[dict[str, Any]]: ...
 
 
 @dataclass(frozen=True)
@@ -41,7 +51,7 @@ class AgentCatalog:
     only the selected model is cached per provider.
     """
 
-    def __init__(self, client: OpenWebUIClient, settings: Settings) -> None:
+    def __init__(self, client: ModelSource, settings: Settings) -> None:
         self._client = client
         self._settings = settings
         self._lock = asyncio.Lock()

@@ -1,19 +1,26 @@
 # coding-agent-workbench
 
-在浏览器和飞书里使用同一个 Claude Code 工作台。
+在浏览器和飞书里使用同一个编码 Agent 工作台。
 
-Open WebUI 是唯一后端，Open Terminal 在隔离容器里运行 `claude`，飞书桥只负责消息与卡片。浏览器和飞书看到的是同一段会话、同一个工作区。
+Open WebUI 是唯一后端，Open Terminal 在隔离容器里运行 Claude Code 或 Codex；两个 CLI 都不可用时，Open WebUI 直接调用 OpenAI 兼容模型，同时继续使用 Terminal 工具。飞书桥只负责消息与卡片，不维护自己的 Agent 会话；浏览器和飞书看到的是同一段会话、同一个工作区。
+
+支持三种执行模式：
+
+| 模式 | 底层 | 适用场景 |
+| --- | --- | --- |
+| `claude-code` | Open Terminal 内的 `claude` CLI | 有 Anthropic 兼容网关或 Claude 账号 |
+| `codex` | Open Terminal 内的 `codex` CLI | 有 OpenAI 账号 / API Key，或能完成设备登录 |
+| `direct` | Open WebUI 直连 OpenAI 兼容模型 + Terminal 工具 | 云服务器无法登录 Claude Code / Codex 时的兜底 |
 
 ```text
 浏览器  ──┐
           ├──►  Open WebUI（会话 / 文件树 / diff / 审批 / REST API）
 飞书 App ─┘            │
-                        │  Open Terminal 连接（Bearer）
-                        ▼
-              Open Terminal 容器（claude CLI / workspace）
-                        │  ANTHROPIC_BASE_URL = DeepSeek 兼容网关
-                        ▼
-                  DeepSeek 模型接口
+                        ├──►  Open Terminal 容器（workspace）
+                        │        ├── claude CLI（Anthropic）
+                        │        └── codex CLI（OpenAI）
+                        │
+                        └──►  OpenAI 兼容模型（direct 模式）
 ```
 
 完整设计说明见 [`docs/方案设计.md`](docs/方案设计.md)。
@@ -23,10 +30,11 @@ Open WebUI 是唯一后端，Open Terminal 在隔离容器里运行 `claude`，�
 ```text
 docker-compose.yml       Open WebUI + Open Terminal + 飞书桥
 .env.example             所有配置项
-Makefile                 init / up / bootstrap / logs / test
+Makefile                 init / up / bootstrap / logs / test / lint
 scripts/init_env.py      创建 .env，生成随机密钥
-scripts/bootstrap.py     自动建管理员、API Key，并检查 Agent 模型
-feishu-bridge/           飞书薄桥（Python）
+scripts/bootstrap.py     自动建管理员、API Key，并检查模型
+feishu-bridge/           飞书薄桥（Python，src 布局）
+.vscode/                 Python 解释器、Pylance、pytest、ruff 配置
 workspace/               默认挂载给 Agent 的项目目录
 ```
 
@@ -38,14 +46,16 @@ workspace/               默认挂载给 Agent 的项目目录
 # 1. 生成 .env 和随机密钥（WEBUI_SECRET_KEY / OPEN_TERMINAL_API_KEY / 管理员密码）
 make init
 
-# 2. 编辑 .env，至少填写 DEEPSEEK_API_KEY；用飞书再填 FEISHU_APP_ID / SECRET
+# 2. 编辑 .env：
+#    Claude Code 填 DEEPSEEK_API_KEY；Codex 填 OPENAI_API_KEY；
+#    direct 模式填 OPENWEBUI_OPENAI_API_KEY；用飞书再填 FEISHU_APP_ID / SECRET
 $EDITOR .env
 
 # 3. 启动并自动初始化
 make up
 ```
 
-`make up` 会做三件事：启动容器、创建 Open WebUI 管理员并写入 API Key、重启飞书桥读取新配置。
+`make up` 会做三件事：拉取/启动容器、创建 Open WebUI 管理员并写入 API Key、重启飞书桥读取新配置。首次启动后可以执行 `make doctor` 再确认一遍。
 
 访问：
 
@@ -93,15 +103,29 @@ WORKSPACE_PATH=/srv/projects/my-repo
 
 工具审批会以卡片按钮出现。审批模式由 `BRIDGE_TOOL_APPROVAL_MODE` 控制：
 
-- `auto`（默认）：Claude 自己审常规操作，只把高风险操作抛给人。
+- `auto`（默认）：由后端按工具策略自动判断，能自动放行的直接执行，其余弹卡片；不同 provider 的判定能力可能不同。
 - `ask`：每个工具调用都要确认。
-- `full`：全部放行。
+- `full`：全部放行，仅建议在完全可信的任务里临时使用。
 
 在飞书里发起的会话会以 `飞书 · 任务摘要` 为标题出现在浏览器里，之后可以在浏览器继续查看文件树、diff 和完整输出。
 
-### 切换底层 Agent：Claude Code / Codex
+## 选择底层 Agent
 
-默认使用 Claude Code。Codex 也由 Open Terminal 内置，桥不绑定具体 CLI：
+### Claude Code
+
+默认模式。Compose 会为容器注入：
+
+```bash
+ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
+ANTHROPIC_AUTH_TOKEN=<DEEPSEEK_API_KEY>
+ANTHROPIC_MODEL=            # 留空使用 CLI 默认模型
+```
+
+也可以把 `ANTHROPIC_BASE_URL` 换成其它 Anthropic 兼容网关。
+
+### Codex
+
+Codex 也由 Open Terminal 内置，桥不绑定具体 CLI：
 
 ```bash
 # 全局默认
@@ -128,9 +152,9 @@ docker compose exec -it open-terminal codex login --device-auth
 make up
 ```
 
-注意：当前 `.env` 里的 `ANTHROPIC_BASE_URL` / `DEEPSEEK_API_KEY` 是给 Claude Code 用的 Anthropic 兼容网关，Codex 不会使用它。Codex 需要 OpenAI 账号或 OpenAI 兼容的 `OPENAI_API_KEY`。
+注意：`.env` 里的 `ANTHROPIC_BASE_URL` / `DEEPSEEK_API_KEY` 是给 Claude Code 用的 Anthropic 兼容网关，Codex 不会使用它。Codex 需要 OpenAI 账号或 OpenAI 兼容的 `OPENAI_API_KEY`。
 
-### 两个 CLI 都不可用：direct 模式
+### direct 模式
 
 如果云服务器无法登录 Claude Code / Codex，可以让 Open WebUI 直接调用一个 OpenAI 兼容模型，同时继续使用 Open Terminal 的文件和命令工具：
 
@@ -152,18 +176,53 @@ make up
 
 direct 模式不依赖 `claude` / `codex` 二进制，只需要模型支持 function calling。Open WebUI 会把 `machine_id` 对应的 Terminal 工具（读写文件、执行命令、搜索等）注入给模型，审批仍然走同一套卡片按钮。
 
+浏览器里体验 direct：选择 Terminal（`open-terminal`）和普通模型（例如 `deepseek-chat`），直接对话即可；不需要选 `agent:` 开头的 Agent 模型。
+
 注意：direct 模式是普通模型 + 工具循环，不是原生编码 Agent；复杂任务的效果取决于模型本身，但作为云服务器上的兜底可用。
+
+## 本地开发与 VS Code
+
+```bash
+cd feishu-bridge
+uv sync --extra dev                         # 创建 .venv 并安装开发依赖
+uv run --extra dev pytest -q                # 全部测试
+uv run --extra dev pytest tests/test_service.py::test_message_starts_turn_and_approval_resolves -q
+uv run --extra dev ruff check .
+uv run --extra dev ruff format .
+```
+
+仓库自带 `.vscode/settings.json`：
+
+- 解释器指向 `feishu-bridge/.venv/bin/python`
+- Pylance 通过 `python.analysis.extraPaths` 找到 `feishu-bridge/src`
+- pytest 以 `feishu-bridge` 为工作目录
+- Ruff 作为 Python 默认格式化器
+
+如果 VS Code 仍显示导入报错：`Cmd+Shift+P` → **Python: Select Interpreter** → 选 `.venv`，再执行 **Python: Restart Language Server**。
+
+命令行类型检查（需要 Node.js）：
+
+```bash
+cd feishu-bridge
+npx --yes pyright -p pyrightconfig.json
+```
 
 ## 常用命令
 
 ```bash
 make ps          # 容器状态
 make logs        # 全部日志
-make restart     # 重建飞书桥（改 .env 后）
+make up          # 构建/启动，并重新初始化管理员、API Key、模型检查
+make restart     # 只重建飞书桥（改桥相关 .env 后）
 make bootstrap   # 重新初始化管理员 / API Key / 模型检查
 make doctor      # 只检查，不写配置
+make test        # 飞书桥单元测试
+make lint        # ruff 检查
+make fmt         # ruff 格式化
 make down        # 停止（保留数据卷）
 ```
+
+改了 Open WebUI / Terminal 相关环境变量时用 `make up`；只改飞书桥的配置时 `make restart` 就够了。
 
 飞书桥日志同时输出到 stdout 和 `/data/logs/bridge.log`，滚动保留 5 个 10MB 文件：
 
@@ -173,25 +232,20 @@ docker compose exec feishu-bridge tail -f /data/logs/bridge.log
 
 日志字段固定为 `event=... session=... chat=... run=... tool=... outcome=...`。需要接入 Loki/ELK 时设置 `LOG_FORMAT=json`。
 
-## 开发飞书桥
-
-```bash
-cd feishu-bridge
-uv run --extra dev pytest -q                 # 全部测试
-uv run --extra dev pytest tests/test_service.py::test_message_starts_turn_and_approval_resolves -q
-uv run --extra dev ruff check .
-uv run --extra dev ruff format .
-```
-
-桥的协议细节（Open WebUI 请求形态、审批 resolve、会话映射）见 `CLAUDE.md`。
-
 ## 排障
 
 - **页面打不开**：确认端口映射是 `3000:8080`；`make logs` 等待 `Uvicorn running`。
+- **镜像拉取很慢或 `unexpected EOF`**：这是 ghcr 连接中断，不是配置错误。直接重试：
+  ```bash
+  docker pull ghcr.io/open-webui/open-terminal:0.18.9-agents
+  docker pull ghcr.io/open-webui/open-webui:v0.13.5
+  make up
+  ```
+  条件允许时给 Docker 配置 HTTP/HTTPS 代理，再重试。
 - **看不到 Agent 模型**：`make doctor`。确认对应 CLI 已认证：Claude Code 检查 `DEEPSEEK_API_KEY` / `ANTHROPIC_BASE_URL`；Codex 在容器内执行 `codex login --device-auth` 或配置 `OPENAI_API_KEY`。同时确认 `open-terminal` 在运行、`OPENWEBUI_WORKDIR` 目录存在。
 - **`/agent codex` 报没有可用模型**：Codex 未登录或 `codex` 不在 PATH。进入容器执行 `codex login --device-auth`，再 `make doctor`。
 - **两个 CLI 都用不了**：配置 `OPENWEBUI_OPENAI_BASE_URL` / `OPENWEBUI_OPENAI_API_KEY`，用 `/agent direct` 走普通模型 + Terminal 工具。`make doctor` 会列出直连模型。
-- **飞书没反应**：确认桥日志里出现 `feishu.connecting`/`bridge.ready`；检查 App ID/Secret、长连接事件和版本发布；确认发送者在白名单。
+- **飞书没反应**：确认桥日志里出现 `feishu.connecting` / `bridge.ready`；检查 App ID/Secret、长连接事件和版本发布；确认发送者在白名单。
 - **审批卡片没出现**：确认 compose 里 `ENABLE_TOOL_PERMISSIONS=true`；`full` 模式本来就不会询问。
 - **改了 `OPEN_TERMINAL_API_KEY` 后连不上 Terminal**：这个值在 Open WebUI 首次启动时会写入数据库，后续改 `.env` 不会自动覆盖。到 **Settings → Admin → Machines** 更新，或清空 `open-webui-data` 重新初始化。
 
@@ -202,3 +256,8 @@ uv run --extra dev ruff format .
 - Agent 在独立容器里运行，只把 `workspace/` 挂进去，不挂宿主机根目录。
 - `.env` 权限保持 `600`，不要提交；`make init` 会自动设置。
 - 定期备份 `open-webui-data`、`open-terminal-home`、`feishu-bridge-data` 三个卷。
+
+## 相关文档
+
+- [方案设计](docs/方案设计.md) — 架构、数据流、审批与降级设计
+- [CLAUDE.md](CLAUDE.md) — 给后续编码 Agent 的项目约定与 API 契约

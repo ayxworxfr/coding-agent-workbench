@@ -1,10 +1,11 @@
 import json
 import logging
+from typing import Any
 
 from logging_setup import _ContextFilter, _JsonFormatter, _TextFormatter, log_context
 
 
-def _record(message: str = "hello") -> logging.LogRecord:
+def _record(message: str = "hello") -> Any:
     return logging.LogRecord(
         name="bridge.test",
         level=logging.INFO,

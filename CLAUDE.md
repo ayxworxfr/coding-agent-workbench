@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-A self-hosted coding workbench: Open WebUI is the only backend, Open Terminal runs `claude` in an isolated container, and `feishu-bridge` is a thin Feishu client over Open WebUI's REST API. Browser and Feishu share the same Open WebUI chat, workspace, file tree and diffs.
+A self-hosted coding workbench: Open WebUI is the only backend, Open Terminal runs `claude`, `codex`, or a normal OpenAI-compatible model (direct mode) in an isolated container, and `feishu-bridge` is a thin Feishu client over Open WebUI's REST API. Browser and Feishu share the same Open WebUI chat, workspace, file tree and diffs.
 
-`docs/方案设计.md` is the original design document. `README.md` is the operator-facing setup guide.
+`docs/方案设计.md` describes the architecture, data flow and provider fallback; `README.md` is the operator-facing setup guide.
 
 ## Commands
 
@@ -16,15 +16,21 @@ make init          # create .env and generate random secrets
 make up            # build/start, create admin + API key, restart bridge
 make bootstrap     # rerun admin/API-key/model discovery only
 make doctor        # bootstrap --check-only
-make restart       # recreate feishu-bridge after .env changes
+make restart       # recreate feishu-bridge after bridge-only .env changes
 make logs          # all container logs
 make ps / make down
+make test          # bridge pytest
+make lint / make fmt
 
 # Bridge development (from feishu-bridge/)
+uv sync --extra dev
 uv run --extra dev pytest -q
 uv run --extra dev pytest tests/test_service.py::test_message_starts_turn_and_approval_resolves -q
 uv run --extra dev ruff check .
 uv run --extra dev ruff format .
+
+# Type checking (Node.js required; same config as Pylance)
+npx --yes pyright -p pyrightconfig.json
 
 # Compose syntax check without reading secrets
 docker compose --env-file .env.example config --quiet
@@ -37,7 +43,7 @@ docker compose --env-file .env.example config --quiet
 ```
 Feishu event -> bridge (whitelist/dedupe) -> SQLite session map -> Open WebUI /api/chat/completions
                                                                         |
-                                              Open Terminal /agents/... -> claude CLI
+                         Open Terminal -> claude-code | codex | direct model
                                                                         |
 Feishu card <- bridge polls GET /api/v1/chats/{id} every ~1.5s <--------+
 ```
@@ -46,7 +52,7 @@ Feishu card <- bridge polls GET /api/v1/chats/{id} every ~1.5s <--------+
 - `feishu-bridge/src/bridge/runner.py` — one turn's poll loop; renders/patches the Feishu card, detects pending approvals, handles timeout/stop.
 - `feishu-bridge/src/bridge/view.py` — parses Open WebUI chat messages/output items into `TurnSnapshot`/`ToolRequest`.
 - `feishu-bridge/src/feishu/` — sync Lark SDK wrapped in async methods (`client.py`) and Card JSON 2.0 rendering (`cards.py`).
-- `feishu-bridge/src/openwebui/` — REST client and provider-aware machine/model discovery (`catalog.py`).
+- `feishu-bridge/src/openwebui/` — REST client and provider-aware machine/model discovery (`catalog.py`). `AgentCatalog` accepts a `ModelSource` Protocol, so tests can use a fake without subclassing the concrete client.
 - `feishu-bridge/src/providers.py` — provider metadata, labels, auth hints and aliases (`claude` -> `claude-code`, `gpt`/`openai` -> `codex`, `openwebui`/`chat` -> `direct`).
 - `feishu-bridge/src/bridge/store.py` — SQLite: `sessions` (Feishu session -> Open WebUI chat), `runs` (in-flight turns for restart recovery), `processed_messages` (dedupe).
 - `feishu-bridge/src/logging_setup.py` — shared logging (stdout + rotating `/data/logs/bridge.log`), structured fields and context.
@@ -95,6 +101,15 @@ timestamp level logger message event=... session=... chat=... run=... tool=... o
 - Use stable event names: `bridge.start`, `bridge.ready`, `message.unauthorized`, `turn.started`, `turn.finished`, `turn.error`, `approval.resolved`, `poll.read_failed`, `feishu.send_failed`.
 - Keep INFO for lifecycle, WARNING for recoverable failures/denials, ERROR for failed operations. DEBUG for payload-level detail.
 
+## Typing
+
+- Pylance/Pyright run in `basic` mode. `feishu-bridge/pyrightconfig.json` supplies `extraPaths: ["src"]`, the `.venv`, and includes `src` + `tests`; `.vscode/settings.json` applies the same interpreter and source path in the editor.
+- `src` is a flat import root: `config`, `domain`, `providers`, `logging_setup`, `bridge.*`, `feishu.*`, `openwebui.*`. Do not reintroduce a `feishu_bridge` wrapper package.
+- Lark builders are typed. Pass SDK request bodies (`CreateMessageRequestBody.builder()...`), not raw `dict`; the runtime may tolerate a dict but Pylance rejects it.
+- `FeishuClient._run` is overloaded: `want_id=True → str | None`, omitted/`False → bool`. Add call sites with the matching form, and cache `self._messages` after checking `self._client.im`.
+- `AgentCatalog` takes a `ModelSource` Protocol; keep new discovery dependencies structural rather than importing the concrete `OpenWebUIClient` in tests.
+- Test fakes may use `cast(Any, ...)` at the service boundary; production code should not.
+
 ## Testing
 
 - `feishu-bridge/tests` uses pytest-asyncio. `test_service.py` runs the whole flow with fake Feishu/WebUI/Catalog and a real in-memory SQLite store; network is never required. It covers `/agent` provider switching.
@@ -102,6 +117,7 @@ timestamp level logger message event=... session=... chat=... run=... tool=... o
 - `test_openwebui_client.py` asserts exact request payloads via `httpx.MockTransport`.
 - `test_cards.py` asserts Card 2.0 button callback values; keep `behaviors[0].value` keys stable (`a`, `ch`, `m`, `c`, `q`, `o`, `d`). It also covers Codex `agent_tool` approvals.
 - When changing the Feishu event shape, update the `SimpleNamespace` helpers in `test_service.py`; message ids default to unique values so dedupe does not swallow test events.
+- Before finishing a typing-sensitive change, run `npx --yes pyright -p pyrightconfig.json` (expect 0 errors) in addition to pytest and ruff.
 
 ## Deployment gotchas
 
@@ -111,3 +127,5 @@ timestamp level logger message event=... session=... chat=... run=... tool=... o
 - `scripts/bootstrap.py` assumes the host can reach Open WebUI at `http://127.0.0.1:3000` and the first-admin signup is allowed even with `ENABLE_SIGNUP=false`.
 - Claude Code auth uses `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`; Codex is independent: either `OPENAI_API_KEY` (passed into the Terminal container) or `docker compose exec -it open-terminal codex login --device-auth`, persisted in the `open-terminal-home` volume. The DeepSeek Anthropic gateway is not a Codex backend.
 - Direct mode is configured in the `open-webui` container: `ENABLE_OPENAI_API`, `OPENAI_API_BASE_URL` (from `OPENWEBUI_OPENAI_BASE_URL`) and `OPENAI_API_KEY` (from `OPENWEBUI_OPENAI_API_KEY`, separate from the Codex key). It still needs `machine_id` to get Terminal tools, so Open Terminal must be running even when neither CLI is authenticated.
+- Image pulls from `ghcr.io` can fail late with `unexpected EOF`. Retry `docker pull` for the two pinned images before changing compose; a Docker HTTP/HTTPS proxy via Colima/Lima helps on slow networks.
+- The editor setup assumes the repo root is opened in VS Code and `feishu-bridge/.venv` exists (`uv sync --extra dev`). If the workspace is opened at `feishu-bridge/`, the root `.vscode` settings and `extraPaths` do not apply.

@@ -2,7 +2,7 @@ name: coding-agent-workbench
 
 # 一套栈同时跑通「浏览器 + 飞书」两个入口：
 #   open-webui      —— 唯一后端，会话 / 文件树 / diff / 审批都在这里
-#   open-terminal   —— 隔离容器里的 claude CLI，通过 Open Terminal 接入
+#   open-terminal   —— 隔离容器里的 claude/codex CLI，通过 Open Terminal 接入
 #   feishu-bridge   —— 薄桥，只做飞书消息与卡片，不自己维护 Agent 会话
 #
 # 所有端口只绑定 127.0.0.1。公网访问请走 Cloudflare Tunnel 或 Nginx 反代。

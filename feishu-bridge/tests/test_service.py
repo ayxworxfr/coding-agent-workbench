@@ -1,6 +1,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import Any, cast
 
 from bridge.service import BridgeService
 from bridge.store import BridgeStore
@@ -243,9 +244,9 @@ async def _stack(mode: str = "approval"):
     catalog = FakeCatalog()
     service = BridgeService(
         settings=make_settings(),
-        feishu=feishu,
-        webui=webui,
-        catalog=catalog,
+        feishu=cast(Any, feishu),
+        webui=cast(Any, webui),
+        catalog=cast(Any, catalog),
         store=store,
     )
     return service, store, feishu, webui, catalog
