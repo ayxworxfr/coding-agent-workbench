@@ -165,7 +165,7 @@ make up
 OPENWEBUI_OPENAI_BASE_URL=https://api.deepseek.com/v1
 OPENWEBUI_OPENAI_API_KEY=sk-你的deepseek-key
 # 可选；留空会自动优先选择 deepseek 模型
-OPENWEBUI_DIRECT_MODEL=deepseek-chat
+OPENWEBUI_DIRECT_MODEL=deepseek-flash
 # 可选：全局默认改成 direct
 OPENWEBUI_AGENT_PROVIDER=direct
 ```
@@ -178,7 +178,7 @@ make up
 
 direct 模式不依赖 `claude` / `codex` 二进制，只需要模型支持 function calling。Open WebUI 会把 `machine_id` 对应的 Terminal 工具（读写文件、执行命令、搜索等）注入给模型，审批仍然走同一套卡片按钮。
 
-浏览器里体验 direct：选择 Terminal（`open-terminal`）和普通模型（例如 `deepseek-chat`），直接对话即可；不需要选 `agent:` 开头的 Agent 模型。
+浏览器里体验 direct：选择 Terminal（`open-terminal`）和普通模型（例如 `deepseek-flash`），直接对话即可；不需要选 `agent:` 开头的 Agent 模型。当前 DeepSeek 接口返回的模型是 `deepseek-flash` 和 `deepseek-v4-pro`。
 
 注意：direct 模式是普通模型 + 工具循环，不是原生编码 Agent；复杂任务的效果取决于模型本身，但作为云服务器上的兜底可用。
 

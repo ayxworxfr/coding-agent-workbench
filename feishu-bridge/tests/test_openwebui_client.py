@@ -97,7 +97,7 @@ async def test_direct_turn_sends_full_history() -> None:
     client = _client(handler)
     try:
         await client.start_turn(
-            model="deepseek-chat",
+            model="deepseek-flash",
             machine_id="m",
             text="new question",
             assistant_id="a3",

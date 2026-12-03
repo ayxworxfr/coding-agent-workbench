@@ -50,8 +50,8 @@ class FakeCatalog:
             return AgentTarget(
                 machine_id="m1",
                 provider="direct",
-                model_id="deepseek-chat",
-                name="deepseek-chat",
+                model_id="deepseek-flash",
+                name="deepseek-flash",
                 kind="model",
             )
         model = "opus" if provider == "claude-code" else "gpt-5"
@@ -322,7 +322,7 @@ async def test_direct_mode_sends_history_to_normal_model() -> None:
             "oc_1",
             chat_id="chat_1",
             last_message_id="a_prev",
-            model_id="deepseek-chat",
+            model_id="deepseek-flash",
             provider="direct",
             workdir="/w",
         )
@@ -351,7 +351,7 @@ async def test_direct_mode_sends_history_to_normal_model() -> None:
         await service.handle_message_event(message_event("继续"))
 
         started = webui.started[-1]
-        assert started["model"] == "deepseek-chat"
+        assert started["model"] == "deepseek-flash"
         assert started["machine_id"] == "m1"
         assert started["messages"] == [
             {"role": "user", "content": "之前的问题"},

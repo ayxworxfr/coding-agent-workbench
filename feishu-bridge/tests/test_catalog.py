@@ -31,8 +31,8 @@ def models():
             "agent": {"machine_id": "m1", "provider": "codex", "model": "gpt-5"},
         },
         {
-            "id": "deepseek-chat",
-            "name": "deepseek-chat",
+            "id": "deepseek-flash",
+            "name": "deepseek-flash",
             "owned_by": "openai",
         },
         {
@@ -107,18 +107,18 @@ async def test_direct_provider_uses_normal_model() -> None:
 
     assert target.kind == "model"
     assert target.provider == "direct"
-    assert target.model_id == "deepseek-chat"
+    assert target.model_id == "deepseek-flash"
     assert target.machine_id == "m1"
 
 
 async def test_direct_model_selector() -> None:
     catalog = AgentCatalog(
         FakeWebUIClient(models()),
-        settings(agent_provider="direct", direct_model="deepseek-chat"),
+        settings(agent_provider="direct", direct_model="deepseek-flash"),
     )
 
     target = await catalog.resolve("direct")
-    assert target.model_id == "deepseek-chat"
+    assert target.model_id == "deepseek-flash"
 
 
 async def test_embedding_models_are_not_direct_candidates() -> None:
@@ -127,7 +127,7 @@ async def test_embedding_models_are_not_direct_candidates() -> None:
     targets = await catalog.available()
     direct_ids = [target.model_id for target in targets if target.provider == "direct"]
 
-    assert direct_ids == ["deepseek-chat"]
+    assert direct_ids == ["deepseek-flash"]
 
 
 async def test_no_agents_mentions_auth_hints() -> None:
