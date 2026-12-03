@@ -1,0 +1,334 @@
+import asyncio
+import json
+from types import SimpleNamespace
+
+from bridge.service import BridgeService
+from bridge.store import BridgeStore
+from config import Settings
+from domain import AgentTarget
+
+
+class FakeFeishu:
+    def __init__(self) -> None:
+        self.cards: dict[str, dict] = {}
+        self.texts: list[str] = []
+        self._counter = 0
+
+    async def _new_id(self) -> str:
+        self._counter += 1
+        return f"om_card_{self._counter}"
+
+    async def send_card(self, chat_id, card):
+        message_id = await self._new_id()
+        self.cards[message_id] = card
+        return message_id
+
+    async def reply_card(self, message_id, card, *, in_thread=False):
+        return await self.send_card("chat", card)
+
+    async def update_card(self, message_id, card):
+        self.cards[message_id] = card
+        return True
+
+    async def send_text(self, chat_id, text):
+        self.texts.append(text)
+        return True
+
+    async def reply_text(self, message_id, text, *, in_thread=False):
+        self.texts.append(text)
+        return True
+
+
+class FakeCatalog:
+    def __init__(self) -> None:
+        self.invalidated = 0
+
+    async def resolve(self, *, force=False):
+        return AgentTarget(
+            machine_id="m1",
+            model_id="agent:m1:claude-code:opus",
+            name="claude-code/opus",
+        )
+
+    def invalidate(self) -> None:
+        self.invalidated += 1
+
+
+class FakeWebUI:
+    def __init__(self, mode: str = "approval") -> None:
+        self.mode = mode
+        self.assistant_id = ""
+        self.started: list[dict] = []
+        self.resolved: list[tuple] = []
+        self.titles: list[str] = []
+        self.stopped = False
+
+    async def start_turn(self, **kwargs):
+        self.assistant_id = kwargs["assistant_id"]
+        self.started.append(kwargs)
+        return {"status": True, "chat_id": "chat_1", "task_ids": ["t1"]}
+
+    def _message(self):
+        if self.resolved:
+            return {
+                "id": self.assistant_id,
+                "content": "完成",
+                "done": True,
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "Bash",
+                        "arguments": "{}",
+                        "status": "completed",
+                    }
+                ],
+            }
+        if self.mode == "question":
+            call = {
+                "type": "function_call",
+                "call_id": "q_call",
+                "name": "ask_user",
+                "arguments": json.dumps(
+                    {
+                        "questions": [
+                            {
+                                "id": "q1",
+                                "header": "目录",
+                                "question": "用哪个目录？",
+                                "options": [
+                                    {"label": "A", "description": "第一个"},
+                                    {"label": "B", "description": "第二个"},
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                "status": "pending",
+                "provider_data": {},
+            }
+        else:
+            call = {
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "Bash",
+                "arguments": '{"command": "ls"}',
+                "status": "pending",
+                "provider_data": {},
+            }
+        return {
+            "id": self.assistant_id,
+            "content": "",
+            "done": False,
+            "output": [call],
+        }
+
+    async def get_chat(self, chat_id):
+        return {
+            "chat": {"history": {"messages": {self.assistant_id: self._message()}}},
+            "task_ids": [] if self.resolved else ["t1"],
+        }
+
+    async def resolve_tool_call(self, chat_id, message_id, call_id, action, answers=None):
+        self.resolved.append((call_id, action, answers))
+        return {"status": True}
+
+    async def stop_chat(self, chat_id):
+        self.stopped = True
+        return {}
+
+    async def set_title(self, chat_id, title):
+        self.titles.append(title)
+
+    async def health(self):
+        return True
+
+
+def make_settings(**overrides) -> Settings:
+    values = {
+        "openwebui_base_url": "http://webui",
+        "openwebui_api_key": "sk-test",
+        "feishu_app_id": "app",
+        "feishu_app_secret": "secret",
+        "feishu_allowed_open_ids": frozenset({"ou_1"}),
+        "feishu_require_mention": False,
+        "workdir": "/home/user/workspace",
+        "tool_approval_mode": "ask",
+        "card_update_interval": 0.01,
+        "card_approval_interval": 0.01,
+        "openwebui_timeout": 5,
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+def message_event(
+    text: str,
+    *,
+    message_id: str = "om_in",
+    open_id: str = "ou_1",
+    chat_type: str = "p2p",
+) -> SimpleNamespace:
+    message = SimpleNamespace(
+        message_id=message_id,
+        chat_id="oc_1",
+        chat_type=chat_type,
+        thread_id=None,
+        message_type="text",
+        content=json.dumps({"text": text}),
+        mentions=[],
+    )
+    sender = SimpleNamespace(sender_type="user", sender_id=SimpleNamespace(open_id=open_id))
+    return SimpleNamespace(event=SimpleNamespace(message=message, sender=sender))
+
+
+def card_action(value: dict, *, open_id: str = "ou_1") -> SimpleNamespace:
+    return SimpleNamespace(
+        event=SimpleNamespace(
+            operator=SimpleNamespace(open_id=open_id),
+            action=SimpleNamespace(value=value),
+            context=SimpleNamespace(open_chat_id="oc_1", open_message_id="om_card"),
+        )
+    )
+
+
+async def wait_until(predicate, seconds: float = 3.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while loop.time() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition was not met in time")
+
+
+def cards_text(feishu: FakeFeishu) -> str:
+    return json.dumps(feishu.cards, ensure_ascii=False)
+
+
+async def _stack(mode: str = "approval"):
+    store = BridgeStore(":memory:")
+    feishu = FakeFeishu()
+    webui = FakeWebUI(mode)
+    catalog = FakeCatalog()
+    service = BridgeService(
+        settings=make_settings(),
+        feishu=feishu,
+        webui=webui,
+        catalog=catalog,
+        store=store,
+    )
+    return service, store, feishu, webui, catalog
+
+
+async def test_message_starts_turn_and_approval_resolves() -> None:
+    service, store, feishu, webui, _ = await _stack()
+    try:
+        await service.handle_message_event(message_event("看一下项目"))
+        assert len(webui.started) == 1
+        assert webui.started[0]["machine_id"] == "m1"
+        assert webui.started[0]["approval_mode"] == "ask"
+
+        await wait_until(lambda: "等待确认" in cards_text(feishu))
+        result = await service.handle_card_action(
+            card_action(
+                {
+                    "a": "app",
+                    "ch": "chat_1",
+                    "m": webui.assistant_id,
+                    "c": "call_1",
+                    "d": "approve",
+                }
+            )
+        )
+        assert result["toast"]["type"] == "success"
+
+        await wait_until(lambda: service.active_count() == 0)
+        assert webui.resolved == [("call_1", "approve", None)]
+        assert "已完成" in cards_text(feishu)
+        session = await store.get_session("oc_1")
+        assert session is not None
+        assert session.chat_id == "chat_1"
+        assert session.last_message_id == webui.assistant_id
+    finally:
+        await service.shutdown()
+        store.close()
+
+
+async def test_question_button_submits_answer() -> None:
+    service, store, feishu, webui, _ = await _stack(mode="question")
+    try:
+        await service.handle_message_event(message_event("帮我选一个目录"))
+        await wait_until(lambda: "用哪个目录" in cards_text(feishu))
+
+        buttons = [
+            button
+            for card in feishu.cards.values()
+            for button in _walk_buttons(card)
+            if button["behaviors"][0]["value"].get("a") == "ans"
+        ]
+        assert len(buttons) == 2
+        value = buttons[0]["behaviors"][0]["value"]
+
+        result = await service.handle_card_action(card_action(value))
+        assert result["toast"]["type"] == "success"
+        await wait_until(lambda: service.active_count() == 0)
+
+        assert webui.resolved == [("q_call", "answer", {"q1": {"label": "A"}})]
+    finally:
+        await service.shutdown()
+        store.close()
+
+
+async def test_unauthorized_sender_gets_open_id_hint() -> None:
+    service, store, feishu, webui, _ = await _stack()
+    try:
+        await service.handle_message_event(message_event("hi", open_id="ou_other"))
+        assert webui.started == []
+        assert any("ou_other" in text for text in feishu.texts)
+    finally:
+        await service.shutdown()
+        store.close()
+
+
+async def test_new_command_clears_mapping() -> None:
+    service, store, feishu, webui, _ = await _stack()
+    try:
+        await store.save_chat(
+            "oc_1",
+            chat_id="chat_1",
+            last_message_id="msg_1",
+            model_id="agent:x",
+            workdir="/w",
+        )
+        await service.handle_message_event(message_event("/new"))
+        session = await store.get_session("oc_1")
+        assert session is not None
+        assert session.chat_id is None
+        assert any("已清空" in text for text in feishu.texts)
+        assert webui.started == []
+    finally:
+        await service.shutdown()
+        store.close()
+
+
+async def test_unknown_command_does_not_start_turn() -> None:
+    service, store, feishu, webui, _ = await _stack()
+    try:
+        await service.handle_message_event(message_event("/nope"))
+        assert webui.started == []
+        assert any("未知命令" in text for text in feishu.texts)
+    finally:
+        await service.shutdown()
+        store.close()
+
+
+def _walk_buttons(node):
+    if isinstance(node, dict):
+        if node.get("tag") == "button":
+            yield node
+        for value in node.values():
+            yield from _walk_buttons(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_buttons(item)

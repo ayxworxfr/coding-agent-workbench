@@ -1,0 +1,103 @@
+name: coding-agent-workbench
+
+# 一套栈同时跑通「浏览器 + 飞书」两个入口：
+#   open-webui      —— 唯一后端，会话 / 文件树 / diff / 审批都在这里
+#   open-terminal   —— 隔离容器里的 claude CLI，通过 Open Terminal 接入
+#   feishu-bridge   —— 薄桥，只做飞书消息与卡片，不自己维护 Agent 会话
+#
+# 所有端口只绑定 127.0.0.1。公网访问请走 Cloudflare Tunnel 或 Nginx 反代。
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+services:
+  open-terminal:
+    image: ghcr.io/open-webui/open-terminal:0.18.9-agents
+    container_name: caw-open-terminal
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      OPEN_TERMINAL_API_KEY: ${OPEN_TERMINAL_API_KEY}
+      OPEN_TERMINAL_ENABLE_AGENTS: "true"
+      # Claude Code 走 DeepSeek 的 Anthropic 兼容网关
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-https://api.deepseek.com/anthropic}
+      ANTHROPIC_AUTH_TOKEN: ${DEEPSEEK_API_KEY}
+      # 留空则使用 CLI 自己的默认模型
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
+    volumes:
+      - open-terminal-home:/home/user
+      # 宿主机上的项目目录。默认 ./workspace，可改成任意已有仓库路径。
+      - ${WORKSPACE_PATH:-./workspace}:/home/user/workspace
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:v0.13.5
+    container_name: caw-open-webui
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:3000:8080"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY}
+      WEBUI_AUTH: "true"
+      ENABLE_SIGNUP: "false"
+      ENABLE_API_KEYS: "true"
+      # Agent 工具审批。auto 让 Claude 自己审常规操作，只把高风险操作抛给人。
+      ENABLE_TOOL_PERMISSIONS: "true"
+      ENABLE_TOOL_PERMISSIONS_AUTO: "true"
+      # 单管理员部署，允许管理员直接访问自己配置的 Terminal。
+      BYPASS_ADMIN_ACCESS_CONTROL: "true"
+      # 启动即注册 Terminal 连接，不需要进后台点一遍。
+      MACHINE_CONNECTIONS: '[{"id":"open-terminal","name":"Open Terminal","url":"http://open-terminal:8000","auth_type":"bearer","key":"${OPEN_TERMINAL_API_KEY}","enabled":true}]'
+    volumes:
+      - open-webui-data:/app/backend/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - open-terminal
+
+  feishu-bridge:
+    build:
+      context: ./feishu-bridge
+    container_name: caw-feishu-bridge
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      # 飞书
+      FEISHU_APP_ID: ${FEISHU_APP_ID:-}
+      FEISHU_APP_SECRET: ${FEISHU_APP_SECRET:-}
+      FEISHU_ALLOWED_OPEN_IDS: ${FEISHU_ALLOWED_OPEN_IDS:-}
+      FEISHU_ALLOWED_CHAT_IDS: ${FEISHU_ALLOWED_CHAT_IDS:-}
+      FEISHU_REQUIRE_MENTION: ${FEISHU_REQUIRE_MENTION:-true}
+      # Open WebUI
+      OPENWEBUI_BASE_URL: http://open-webui:8080
+      OPENWEBUI_API_KEY: ${OPENWEBUI_API_KEY:-}
+      OPENWEBUI_MACHINE_ID: ${OPENWEBUI_MACHINE_ID:-open-terminal}
+      OPENWEBUI_AGENT_MODEL: ${OPENWEBUI_AGENT_MODEL:-}
+      OPENWEBUI_AGENT_PROVIDER: ${OPENWEBUI_AGENT_PROVIDER:-claude-code}
+      OPENWEBUI_WORKDIR: ${OPENWEBUI_WORKDIR:-/home/user/workspace}
+      BRIDGE_TOOL_APPROVAL_MODE: ${BRIDGE_TOOL_APPROVAL_MODE:-auto}
+      # 桥
+      BRIDGE_DB_PATH: /data/bridge.db
+      BRIDGE_HTTP_PORT: "8090"
+      BRIDGE_LOG_DIR: /data/logs
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - feishu-bridge-data:/data
+    depends_on:
+      - open-webui
+
+volumes:
+  open-webui-data:
+  open-terminal-home:
+  feishu-bridge-data:
