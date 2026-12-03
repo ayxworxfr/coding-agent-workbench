@@ -130,6 +130,30 @@ make up
 
 注意：当前 `.env` 里的 `ANTHROPIC_BASE_URL` / `DEEPSEEK_API_KEY` 是给 Claude Code 用的 Anthropic 兼容网关，Codex 不会使用它。Codex 需要 OpenAI 账号或 OpenAI 兼容的 `OPENAI_API_KEY`。
 
+### 两个 CLI 都不可用：direct 模式
+
+如果云服务器无法登录 Claude Code / Codex，可以让 Open WebUI 直接调用一个 OpenAI 兼容模型，同时继续使用 Open Terminal 的文件和命令工具：
+
+```bash
+# .env
+OPENWEBUI_OPENAI_BASE_URL=https://api.deepseek.com/v1
+OPENWEBUI_OPENAI_API_KEY=sk-你的deepseek-key
+# 可选；留空会自动优先选择 deepseek 模型
+OPENWEBUI_DIRECT_MODEL=deepseek-chat
+# 可选：全局默认改成 direct
+OPENWEBUI_AGENT_PROVIDER=direct
+```
+
+```bash
+make up
+```
+
+然后在飞书里 `/agent direct`，或直接把 `OPENWEBUI_AGENT_PROVIDER=direct` 作为默认。
+
+direct 模式不依赖 `claude` / `codex` 二进制，只需要模型支持 function calling。Open WebUI 会把 `machine_id` 对应的 Terminal 工具（读写文件、执行命令、搜索等）注入给模型，审批仍然走同一套卡片按钮。
+
+注意：direct 模式是普通模型 + 工具循环，不是原生编码 Agent；复杂任务的效果取决于模型本身，但作为云服务器上的兜底可用。
+
 ## 常用命令
 
 ```bash
@@ -166,6 +190,7 @@ uv run --extra dev ruff format .
 - **页面打不开**：确认端口映射是 `3000:8080`；`make logs` 等待 `Uvicorn running`。
 - **看不到 Agent 模型**：`make doctor`。确认对应 CLI 已认证：Claude Code 检查 `DEEPSEEK_API_KEY` / `ANTHROPIC_BASE_URL`；Codex 在容器内执行 `codex login --device-auth` 或配置 `OPENAI_API_KEY`。同时确认 `open-terminal` 在运行、`OPENWEBUI_WORKDIR` 目录存在。
 - **`/agent codex` 报没有可用模型**：Codex 未登录或 `codex` 不在 PATH。进入容器执行 `codex login --device-auth`，再 `make doctor`。
+- **两个 CLI 都用不了**：配置 `OPENWEBUI_OPENAI_BASE_URL` / `OPENWEBUI_OPENAI_API_KEY`，用 `/agent direct` 走普通模型 + Terminal 工具。`make doctor` 会列出直连模型。
 - **飞书没反应**：确认桥日志里出现 `feishu.connecting`/`bridge.ready`；检查 App ID/Secret、长连接事件和版本发布；确认发送者在白名单。
 - **审批卡片没出现**：确认 compose 里 `ENABLE_TOOL_PERMISSIONS=true`；`full` 模式本来就不会询问。
 - **改了 `OPEN_TERMINAL_API_KEY` 后连不上 Terminal**：这个值在 Open WebUI 首次启动时会写入数据库，后续改 `.env` 不会自动覆盖。到 **Settings → Admin → Machines** 更新，或清空 `open-webui-data` 重新初始化。

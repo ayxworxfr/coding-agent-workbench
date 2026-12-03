@@ -378,6 +378,7 @@ class BridgeService:
         assistant_id = new_message_id()
         user_message_id = new_message_id()
         session_id = new_session_id()
+        messages = await self._direct_messages(target, chat_id, text)
 
         try:
             response = await self._submit(
@@ -389,6 +390,7 @@ class BridgeService:
                 assistant_id=assistant_id,
                 user_message_id=user_message_id,
                 session_id=session_id,
+                messages=messages,
             )
         except WebUIError as exc:
             # A parent message can disappear when the chat was edited or deleted
@@ -411,6 +413,7 @@ class BridgeService:
                         assistant_id=assistant_id,
                         user_message_id=user_message_id,
                         session_id=session_id,
+                        messages=None,
                     )
                 except WebUIError as retry_exc:
                     await self._fail_start(message, card_message_id, _webui_hint(retry_exc))
@@ -483,6 +486,7 @@ class BridgeService:
         assistant_id: str,
         user_message_id: str,
         session_id: str,
+        messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         try:
             return await self.webui.start_turn(
@@ -496,6 +500,7 @@ class BridgeService:
                 parent_message_id=parent_id,
                 workdir=workdir,
                 approval_mode=self.settings.tool_approval_mode,
+                messages=messages,
             )
         except WebUIError as exc:
             if exc.status == 400:
@@ -514,8 +519,27 @@ class BridgeService:
                         parent_message_id=parent_id,
                         workdir=workdir,
                         approval_mode=self.settings.tool_approval_mode,
+                        messages=messages,
                     )
             raise
+
+    async def _direct_messages(self, target, chat_id: str | None, text: str):
+        if target.kind != "model" or not chat_id:
+            return None
+        try:
+            payload = await self.webui.get_chat(chat_id)
+        except WebUIError as exc:
+            log_event(
+                log,
+                logging.WARNING,
+                "direct.history_failed",
+                f"读取直连模型历史失败，仅发送当前消息: {exc.detail}",
+                chat=chat_id,
+                outcome="degraded",
+            )
+            return None
+        history = view.linear_messages(payload)
+        return [*history, {"role": "user", "content": text}]
 
     async def _resolve_target(self, provider: str, *, force: bool = False):
         try:

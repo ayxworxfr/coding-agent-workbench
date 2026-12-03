@@ -181,14 +181,30 @@ def pick_machine(base: str, key: str, env: dict[str, str]) -> dict:
     return machines[0]
 
 
-def discover_agents(base: str, key: str, machine_id: str, env: dict[str, str]) -> list[dict]:
+def discover_models(
+    base: str, key: str, machine_id: str, env: dict[str, str]
+) -> tuple[list[dict], list[dict]]:
     params = {"machine_id": machine_id}
     workdir = (env.get("OPENWEBUI_WORKDIR") or "").strip()
     if workdir:
         params["cwd"] = workdir
     url = f"{base}/api/v1/models?{urllib.parse.urlencode(params)}"
     models = request_json("GET", url, token=key, timeout=60).get("data") or []
-    return [model for model in models if model.get("agent")]
+    agents = [model for model in models if model.get("agent")]
+    direct = [
+        model
+        for model in models
+        if not model.get("agent")
+        and not (
+            isinstance(model.get("pipeline"), dict)
+            and model["pipeline"].get("type") == "filter"
+        )
+        and not any(
+            marker in str(model.get("id") or "").lower()
+            for marker in ("embedding", "rerank", "whisper", "tts")
+        )
+    ]
+    return agents, direct
 
 
 def main() -> int:
@@ -219,13 +235,13 @@ def main() -> int:
             save_env_key("OPENWEBUI_MACHINE_ID", machine_id)
 
     try:
-        agents = discover_agents(base, key, machine_id, env)
+        agents, direct = discover_models(base, key, machine_id, env)
     except HttpError as exc:
-        print(f"  发现 Agent 失败（HTTP {exc.status}）: {exc.body[:300]}")
-        agents = []
+        print(f"  发现模型失败（HTTP {exc.status}）: {exc.body[:300]}")
+        agents, direct = [], []
 
     if agents:
-        print("  可用 Agent 模型:")
+        print("  可用 Agent 模型（Claude Code / Codex）:")
         for model in agents:
             print(f"    - {model.get('name')}  ->  {model.get('id')}")
     else:
@@ -235,6 +251,17 @@ def main() -> int:
             "    2. Codex 未登录（docker compose exec -it open-terminal codex login --device-auth）\n"
             "    3. 工作目录不存在（OPENWEBUI_WORKDIR）\n"
             "    4. open-terminal 还在启动，稍后执行 make bootstrap 重试"
+        )
+
+    if direct:
+        print("  可用直连模型（direct 模式，不依赖 CLI）:")
+        for model in direct[:10]:
+            print(f"    - {model.get('name')}  ->  {model.get('id')}")
+        print("    飞书里发送 /agent direct 即可使用。")
+    else:
+        print(
+            "  没有直连模型。若 Claude Code / Codex 都不可用，可在 .env 配置 "
+            "OPENWEBUI_OPENAI_API_KEY / OPENWEBUI_OPENAI_BASE_URL 后重启。"
         )
 
     if check_only:

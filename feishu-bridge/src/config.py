@@ -64,6 +64,7 @@ class Settings:
     machine_id: str = ""
     agent_model: str = ""
     agent_provider: str = "claude-code"
+    direct_model: str = ""
     workdir: str = ""
     tool_approval_mode: ApprovalMode = "auto"
 
@@ -102,6 +103,7 @@ class Settings:
             machine_id=_env("OPENWEBUI_MACHINE_ID"),
             agent_model=_env("OPENWEBUI_AGENT_MODEL"),
             agent_provider=_env("OPENWEBUI_AGENT_PROVIDER", "claude-code"),
+            direct_model=_env("OPENWEBUI_DIRECT_MODEL"),
             workdir=_env("OPENWEBUI_WORKDIR"),
             tool_approval_mode=mode,  # type: ignore[arg-type]
             db_path=_env("BRIDGE_DB_PATH", "data/bridge.db"),

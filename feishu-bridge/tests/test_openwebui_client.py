@@ -82,6 +82,37 @@ async def test_follow_up_payload_uses_chat_and_parent() -> None:
     assert "machine_cwd" not in body
 
 
+async def test_direct_turn_sends_full_history() -> None:
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"status": True, "task_ids": ["t3"]})
+
+    history = [
+        {"role": "user", "content": "old question"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "new question"},
+    ]
+    client = _client(handler)
+    try:
+        await client.start_turn(
+            model="deepseek-chat",
+            machine_id="m",
+            text="new question",
+            assistant_id="a3",
+            user_message_id="u3",
+            session_id="feishu-s",
+            chat_id="chat_1",
+            parent_message_id="a2",
+            messages=history,
+        )
+    finally:
+        await client.aclose()
+
+    assert captured["body"]["messages"] == history
+
+
 async def test_resolve_tool_call_payload() -> None:
     captured: dict = {}
 

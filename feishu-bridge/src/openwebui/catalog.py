@@ -96,13 +96,10 @@ class AgentCatalog:
             raise CatalogError(f"读取 Agent 模型失败: {exc.detail}") from exc
 
         targets = tuple(
-            target
-            for model in models
-            if isinstance(model.get("agent"), dict)
-            and (target := self._target(machine_id, model)) is not None
+            target for model in models if (target := self._target(machine_id, model)) is not None
         )
         if not targets:
-            raise CatalogError(self._no_agent_message())
+            raise CatalogError(self._no_target_message())
 
         preferred = normalize_provider(self._settings.agent_provider)
         targets = tuple(
@@ -117,23 +114,39 @@ class AgentCatalog:
 
     def _target(self, machine_id: str, model: dict[str, Any]) -> AgentTarget | None:
         model_id = str(model.get("id") or "")
-        agent = model.get("agent") or {}
-        if not model_id or not isinstance(agent, dict):
+        if not model_id:
             return None
-        provider = normalize_provider(
-            str(agent.get("provider") or ""), default=""
-        ) or _provider_from_model_id(model_id)
-        if not provider:
+        agent = model.get("agent")
+        if isinstance(agent, dict) and agent:
+            provider = normalize_provider(
+                str(agent.get("provider") or ""), default=""
+            ) or _provider_from_model_id(model_id)
+            if not provider:
+                return None
+            return AgentTarget(
+                machine_id=machine_id,
+                provider=provider,
+                model_id=model_id,
+                name=str(model.get("name") or model_id),
+                kind="agent",
+            )
+        if not _is_direct_model(model):
             return None
         return AgentTarget(
             machine_id=machine_id,
-            provider=provider,
+            provider="direct",
             model_id=model_id,
             name=str(model.get("name") or model_id),
+            kind="model",
         )
 
     def _select(self, targets: tuple[AgentTarget, ...], provider: str) -> AgentTarget:
-        candidates = [item for item in targets if item.provider == provider]
+        if provider == "direct":
+            return self._select_direct(targets)
+
+        candidates = [
+            item for item in targets if item.kind == "agent" and item.provider == provider
+        ]
         if not candidates:
             available = sorted({item.provider for item in targets})
             raise CatalogError(
@@ -141,11 +154,29 @@ class AgentCatalog:
                 f"当前可用: {', '.join(available) or '无'}。"
                 f"{provider_auth_hint(provider)}"
             )
-
         selector = self._settings.agent_model.strip()
-        if not selector:
-            return candidates[0]
+        return (
+            candidates[0]
+            if not selector
+            else self._match(candidates, selector, "OPENWEBUI_AGENT_MODEL")
+        )
 
+    def _select_direct(self, targets: tuple[AgentTarget, ...]) -> AgentTarget:
+        candidates = [item for item in targets if item.kind == "model"]
+        if not candidates:
+            raise CatalogError(
+                f"没有可用的 {provider_label('direct')} 模型。{provider_auth_hint('direct')}"
+            )
+        selector = self._settings.direct_model.strip()
+        if selector:
+            return self._match(candidates, selector, "OPENWEBUI_DIRECT_MODEL")
+        # Prefer the model this deployment is most likely to have configured.
+        preferred = [
+            item for item in candidates if "deepseek" in f"{item.model_id} {item.name}".lower()
+        ]
+        return (preferred or candidates)[0]
+
+    def _match(self, candidates: list[AgentTarget], selector: str, env_name: str) -> AgentTarget:
         for target in candidates:
             if selector in {target.model_id, target.name}:
                 return target
@@ -157,10 +188,8 @@ class AgentCatalog:
         ]
         if matches:
             return matches[0]
-        names = ", ".join(target.name for target in candidates)
-        raise CatalogError(
-            f"找不到 OPENWEBUI_AGENT_MODEL={selector}（provider={provider}），当前可用: {names}"
-        )
+        names = ", ".join(target.name for target in candidates[:20])
+        raise CatalogError(f"找不到 {env_name}={selector}，当前可用: {names}")
 
     def _pick_machine(self, machines: list[dict[str, Any]]) -> dict[str, Any]:
         wanted = self._settings.machine_id
@@ -172,15 +201,28 @@ class AgentCatalog:
             raise CatalogError(f"找不到 OPENWEBUI_MACHINE_ID={wanted}，当前可用: {available}")
         return machines[0]
 
-    def _no_agent_message(self) -> str:
+    def _no_target_message(self) -> str:
         hints = "\n".join(
             f"- {provider_label(provider)}: {provider_auth_hint(provider)}"
-            for provider in ("claude-code", "codex")
+            for provider in ("claude-code", "codex", "direct")
         )
-        return f"Terminal 没有发现 Agent 模型。\n{hints}"
+        return f"Terminal 没有发现可用的 Agent 或模型。\n{hints}"
 
 
 def _provider_from_model_id(model_id: str) -> str:
     # agent:<encoded machine>:<provider>:<model>
     parts = model_id.split(":", 3)
     return parts[2] if len(parts) == 4 and parts[0] == "agent" else ""
+
+
+def _is_direct_model(model: dict[str, Any]) -> bool:
+    """A normal Open WebUI model that can use Terminal tools, not an agent."""
+    model_id = str(model.get("id") or "").lower()
+    if not model_id:
+        return False
+    pipeline = model.get("pipeline")
+    if isinstance(pipeline, dict) and pipeline.get("type") == "filter":
+        return False
+    return not any(
+        marker in model_id for marker in ("embedding", "rerank", "whisper", "tts", "moderation")
+    )

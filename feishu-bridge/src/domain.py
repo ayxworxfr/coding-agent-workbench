@@ -11,6 +11,9 @@ class AgentTarget:
     provider: str
     model_id: str
     name: str
+    # "agent" = an Open Terminal CLI agent; "model" = a normal Open WebUI model
+    # using the Terminal's file/command tools.
+    kind: str = "agent"
 
 
 @dataclass(frozen=True)

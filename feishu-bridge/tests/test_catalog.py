@@ -28,6 +28,16 @@ def models():
             "name": "codex/gpt-5",
             "agent": {"machine_id": "m1", "provider": "codex", "model": "gpt-5"},
         },
+        {
+            "id": "deepseek-chat",
+            "name": "deepseek-chat",
+            "owned_by": "openai",
+        },
+        {
+            "id": "text-embedding-3-small",
+            "name": "text-embedding-3-small",
+            "owned_by": "openai",
+        },
     ]
 
 
@@ -58,7 +68,11 @@ async def test_available_prefers_configured_provider() -> None:
 
     targets = await catalog.available()
 
-    assert [target.provider for target in targets] == ["codex", "claude-code"]
+    assert [target.provider for target in targets] == [
+        "codex",
+        "claude-code",
+        "direct",
+    ]
 
 
 async def test_unknown_provider_lists_alternatives() -> None:
@@ -84,7 +98,37 @@ async def test_model_selector_is_applied_within_provider() -> None:
         await catalog.resolve("claude-code")
 
 
-async def test_no_agents_mentions_both_auth_hints() -> None:
+async def test_direct_provider_uses_normal_model() -> None:
+    catalog = AgentCatalog(FakeWebUIClient(models()), settings(agent_provider="direct"))
+
+    target = await catalog.resolve("direct")
+
+    assert target.kind == "model"
+    assert target.provider == "direct"
+    assert target.model_id == "deepseek-chat"
+    assert target.machine_id == "m1"
+
+
+async def test_direct_model_selector() -> None:
+    catalog = AgentCatalog(
+        FakeWebUIClient(models()),
+        settings(agent_provider="direct", direct_model="deepseek-chat"),
+    )
+
+    target = await catalog.resolve("direct")
+    assert target.model_id == "deepseek-chat"
+
+
+async def test_embedding_models_are_not_direct_candidates() -> None:
+    catalog = AgentCatalog(FakeWebUIClient(models()), settings(agent_provider="direct"))
+
+    targets = await catalog.available()
+    direct_ids = [target.model_id for target in targets if target.provider == "direct"]
+
+    assert direct_ids == ["deepseek-chat"]
+
+
+async def test_no_agents_mentions_auth_hints() -> None:
     catalog = AgentCatalog(FakeWebUIClient([]), settings())
 
     with pytest.raises(CatalogError) as caught:
@@ -93,3 +137,4 @@ async def test_no_agents_mentions_both_auth_hints() -> None:
     text = str(caught.value)
     assert "Claude Code" in text
     assert "Codex" in text
+    assert "Open WebUI 模型" in text

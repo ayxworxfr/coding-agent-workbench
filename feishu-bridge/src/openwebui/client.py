@@ -72,11 +72,13 @@ class OpenWebUIClient:
         parent_message_id: str | None = None,
         workdir: str | None = None,
         approval_mode: str = "auto",
+        messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Start one agent turn.
+        """Start one turn.
 
         With a session_id Open WebUI runs the turn in the background and returns
-        immediately; the reply is read back from the saved chat.
+        immediately; the reply is read back from the saved chat. Agent models
+        read history from the chat; direct models need it in ``messages``.
         """
         now = int(time.time())
         user_message = {
@@ -90,7 +92,7 @@ class OpenWebUIClient:
         }
         payload: dict[str, Any] = {
             "model": model,
-            "messages": [{"role": "user", "content": text}],
+            "messages": messages or [{"role": "user", "content": text}],
             "stream": True,
             "id": assistant_id,
             "user_message": user_message,

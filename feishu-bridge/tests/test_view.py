@@ -1,5 +1,7 @@
 from bridge.view import (
+    content_text,
     describe_tool,
+    linear_messages,
     pending_tool_requests,
     snapshot_from_message,
     tool_lines,
@@ -94,6 +96,39 @@ def test_tool_descriptions_prefer_known_fields() -> None:
     assert describe_tool("WebFetch", {"url": "https://example.com"}) == "https://example.com"
     assert describe_tool("ask_user", {}) == "需要你的回答"
     assert describe_tool("agent_tool", {"command": "pytest -q"}) == "pytest -q"
+
+
+def test_linear_messages_walks_the_current_branch() -> None:
+    payload = {
+        "chat": {
+            "history": {
+                "currentId": "a2",
+                "messages": {
+                    "u1": {"id": "u1", "role": "user", "content": "第一问", "parentId": None},
+                    "a1": {"id": "a1", "role": "assistant", "content": "第一答", "parentId": "u1"},
+                    "u2": {"id": "u2", "role": "user", "content": "第二问", "parentId": "a1"},
+                    "a2": {"id": "a2", "role": "assistant", "content": "第二答", "parentId": "u2"},
+                    "other": {
+                        "id": "other",
+                        "role": "user",
+                        "content": "别的分支",
+                        "parentId": None,
+                    },
+                },
+            }
+        }
+    }
+
+    assert linear_messages(payload) == [
+        {"role": "user", "content": "第一问"},
+        {"role": "assistant", "content": "第一答"},
+        {"role": "user", "content": "第二问"},
+        {"role": "assistant", "content": "第二答"},
+    ]
+
+
+def test_content_text_handles_multimodal_parts() -> None:
+    assert content_text([{"type": "text", "text": "hello"}, {"type": "image_url"}]) == "hello"
 
 
 def test_tool_lines_deduplicate_call_ids() -> None:

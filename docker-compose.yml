@@ -56,6 +56,10 @@ services:
       ENABLE_TOOL_PERMISSIONS_AUTO: "true"
       # 单管理员部署，允许管理员直接访问自己配置的 Terminal。
       BYPASS_ADMIN_ACCESS_CONTROL: "true"
+      # direct 模式：Open WebUI 直接接一个 OpenAI 兼容模型（默认 DeepSeek）
+      ENABLE_OPENAI_API: "true"
+      OPENAI_API_BASE_URL: ${OPENWEBUI_OPENAI_BASE_URL:-https://api.deepseek.com/v1}
+      OPENAI_API_KEY: ${OPENWEBUI_OPENAI_API_KEY:-}
       # 启动即注册 Terminal 连接，不需要进后台点一遍。
       MACHINE_CONNECTIONS: '[{"id":"open-terminal","name":"Open Terminal","url":"http://open-terminal:8000","auth_type":"bearer","key":"${OPEN_TERMINAL_API_KEY}","enabled":true}]'
     volumes:
@@ -86,6 +90,7 @@ services:
       OPENWEBUI_MACHINE_ID: ${OPENWEBUI_MACHINE_ID:-open-terminal}
       OPENWEBUI_AGENT_MODEL: ${OPENWEBUI_AGENT_MODEL:-}
       OPENWEBUI_AGENT_PROVIDER: ${OPENWEBUI_AGENT_PROVIDER:-claude-code}
+      OPENWEBUI_DIRECT_MODEL: ${OPENWEBUI_DIRECT_MODEL:-}
       OPENWEBUI_WORKDIR: ${OPENWEBUI_WORKDIR:-/home/user/workspace}
       BRIDGE_TOOL_APPROVAL_MODE: ${BRIDGE_TOOL_APPROVAL_MODE:-auto}
       # 桥

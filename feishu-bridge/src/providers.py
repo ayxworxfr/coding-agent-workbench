@@ -29,6 +29,14 @@ _KNOWN = {
             "codex login --device-auth / codex login --with-api-key。"
         ),
     ),
+    "direct": ProviderInfo(
+        id="direct",
+        label="Open WebUI 模型",
+        auth_hint=(
+            "在 .env 配置 OPENWEBUI_OPENAI_BASE_URL / OPENWEBUI_OPENAI_API_KEY 并重启，"
+            "然后设置 OPENWEBUI_DIRECT_MODEL 指向一个支持 function calling 的模型。"
+        ),
+    ),
 }
 
 _ALIASES = {
@@ -37,6 +45,10 @@ _ALIASES = {
     "anthropic": "claude-code",
     "gpt": "codex",
     "openai": "codex",
+    "openwebui": "direct",
+    "chat": "direct",
+    "model": "direct",
+    "base": "direct",
 }
 
 

@@ -24,11 +24,34 @@ _SUMMARY_FIELDS = {
     "TodoWrite": ("todos",),
     # Codex sends command/file-change approvals as one synthetic tool call.
     "agent_tool": ("command", "reason", "changes", "item"),
+    # Open Terminal tools used by normal Open WebUI models (direct mode).
+    "run_command": ("command",),
+    "read_file": ("path", "file_path"),
+    "write_file": ("path", "file_path"),
+    "replace_file_content": ("path", "file_path"),
+    "list_files": ("path",),
+    "display_file": ("path",),
+    "grep_search": ("pattern", "query"),
+    "match_files": ("pattern",),
+    "search_files": ("path",),
+    "glob_search": ("pattern",),
+    "get_process_status": ("process_id",),
 }
 
 _TOOL_LABELS = {
     "agent_tool": "Agent 工具",
     "ask_user": "提问",
+    "run_command": "运行命令",
+    "read_file": "读取文件",
+    "write_file": "写入文件",
+    "replace_file_content": "修改文件",
+    "list_files": "列目录",
+    "display_file": "查看文件",
+    "grep_search": "搜索内容",
+    "match_files": "搜索文件",
+    "search_files": "搜索文件",
+    "glob_search": "匹配文件",
+    "get_process_status": "查看进程",
 }
 
 _ICONS = {
@@ -59,6 +82,56 @@ def task_ids(payload: dict[str, Any]) -> list[str]:
     return [str(item) for item in ids] if isinstance(ids, list) else []
 
 
+def linear_messages(payload: dict[str, Any], limit: int = 40) -> list[dict[str, str]]:
+    """The current branch as plain user/assistant messages.
+
+    Normal Open WebUI models (direct mode) receive their history in the request
+    body; agent models read the stored chat themselves, so this is only used for
+    direct mode.
+    """
+    chat = payload.get("chat") or {}
+    history = chat.get("history") or {}
+    messages = history.get("messages")
+    if not isinstance(messages, dict):
+        return []
+
+    chain: list[dict[str, Any]] = []
+    visited: set[str] = set()
+    current = history.get("currentId")
+    while current and current not in visited:
+        visited.add(current)
+        message = messages.get(current)
+        if not isinstance(message, dict):
+            break
+        chain.append(message)
+        current = message.get("parentId")
+    chain.reverse()
+
+    result: list[dict[str, str]] = []
+    for message in chain:
+        role = message.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        text = content_text(message.get("content"))
+        if text.strip():
+            result.append({"role": role, "content": text})
+    return result[-limit:]
+
+
+def content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    if isinstance(content, dict):
+        return str(content.get("text") or content.get("content") or "")
+    return ""
+
+
 def pending_tool_requests(output: list[dict[str, Any]]) -> list[ToolRequest]:
     """Tool calls the agent is blocked on, in the order Open WebUI persisted them."""
     resolved_ids = {
@@ -73,7 +146,7 @@ def pending_tool_requests(output: list[dict[str, Any]]) -> list[ToolRequest]:
         call_id = item.get("call_id") or item.get("id")
         if not call_id or call_id in resolved_ids or item.get("agent_resolution"):
             continue
-        if item.get("status") != "pending":
+        if item.get("status") not in {"pending", "requires_approval"}:
             continue
         arguments = parse_arguments(item.get("arguments"))
         pending.append(

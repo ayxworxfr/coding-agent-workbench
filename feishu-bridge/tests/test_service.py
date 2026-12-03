@@ -45,6 +45,14 @@ class FakeCatalog:
         self.resolved: list[str | None] = []
 
     def _target(self, provider: str) -> AgentTarget:
+        if provider == "direct":
+            return AgentTarget(
+                machine_id="m1",
+                provider="direct",
+                model_id="deepseek-chat",
+                name="deepseek-chat",
+                kind="model",
+            )
         model = "opus" if provider == "claude-code" else "gpt-5"
         return AgentTarget(
             machine_id="m1",
@@ -58,7 +66,11 @@ class FakeCatalog:
         return self._target(provider or "claude-code")
 
     async def available(self, *, force=False):
-        return [self._target("claude-code"), self._target("codex")]
+        return [
+            self._target("claude-code"),
+            self._target("codex"),
+            self._target("direct"),
+        ]
 
     def invalidate(self) -> None:
         self.invalidated += 1
@@ -72,6 +84,7 @@ class FakeWebUI:
         self.resolved: list[tuple] = []
         self.titles: list[str] = []
         self.stopped = False
+        self.chat_override: dict | None = None
 
     async def start_turn(self, **kwargs):
         self.assistant_id = kwargs["assistant_id"]
@@ -134,6 +147,8 @@ class FakeWebUI:
         }
 
     async def get_chat(self, chat_id):
+        if self.chat_override is not None:
+            return self.chat_override
         return {
             "chat": {"history": {"messages": {self.assistant_id: self._message()}}},
             "task_ids": [] if self.resolved else ["t1"],
@@ -294,6 +309,54 @@ async def test_agent_command_lists_and_switches_provider() -> None:
         session = await store.get_session("oc_1")
         assert session is not None
         assert session.provider == "codex"
+    finally:
+        await service.shutdown()
+        store.close()
+
+
+async def test_direct_mode_sends_history_to_normal_model() -> None:
+    service, store, feishu, webui, _ = await _stack()
+    try:
+        await store.save_chat(
+            "oc_1",
+            chat_id="chat_1",
+            last_message_id="a_prev",
+            model_id="deepseek-chat",
+            provider="direct",
+            workdir="/w",
+        )
+        webui.chat_override = {
+            "chat": {
+                "history": {
+                    "currentId": "a_prev",
+                    "messages": {
+                        "u_prev": {
+                            "id": "u_prev",
+                            "role": "user",
+                            "content": "之前的问题",
+                            "parentId": None,
+                        },
+                        "a_prev": {
+                            "id": "a_prev",
+                            "role": "assistant",
+                            "content": "之前的回答",
+                            "parentId": "u_prev",
+                        },
+                    },
+                }
+            }
+        }
+
+        await service.handle_message_event(message_event("继续"))
+
+        started = webui.started[-1]
+        assert started["model"] == "deepseek-chat"
+        assert started["machine_id"] == "m1"
+        assert started["messages"] == [
+            {"role": "user", "content": "之前的问题"},
+            {"role": "assistant", "content": "之前的回答"},
+            {"role": "user", "content": "继续"},
+        ]
     finally:
         await service.shutdown()
         store.close()
