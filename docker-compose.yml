@@ -15,7 +15,7 @@ x-logging: &default-logging
 
 services:
   open-terminal:
-    image: ghcr.io/open-webui/open-terminal:0.18.9-agents
+    image: "${OPEN_TERMINAL_IMAGE:-ghcr.io/open-webui/open-terminal:0.18.9-agents}"
     container_name: caw-open-terminal
     restart: unless-stopped
     logging: *default-logging
@@ -39,7 +39,7 @@ services:
       - ${WORKSPACE_PATH:-./workspace}:/home/user/workspace
 
   open-webui:
-    image: ghcr.io/open-webui/open-webui:v0.13.5
+    image: "${OPEN_WEBUI_IMAGE:-ghcr.io/open-webui/open-webui:v0.13.5}"
     container_name: caw-open-webui
     restart: unless-stopped
     logging: *default-logging

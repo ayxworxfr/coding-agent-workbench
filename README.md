@@ -277,13 +277,16 @@ python3 scripts/speedtest.py all --json
   # 或只测同一个镜像仓库
   python3 scripts/speedtest.py registry --image ghcr.io/open-webui/open-terminal:0.18.9-agents
   ```
-  如果阿里云成功、Cloudflare/GHCR 失败，说明本机有网但国际出口或代理节点不通，不是「没连 VPN」这么简单。然后直接重试：
+  如果阿里云成功、Cloudflare/GHCR 失败，说明本机有网但国际出口或代理节点不通，不是「没连 VPN」这么简单。国内网络可改用 ghcr 镜像源（`ghcr.nju.edu.cn` 已实测 manifest 可访问，路径与 ghcr.io 一致）：
+  ```dotenv
+  # .env
+  OPEN_WEBUI_IMAGE=ghcr.nju.edu.cn/open-webui/open-webui:v0.13.5
+  OPEN_TERMINAL_IMAGE=ghcr.nju.edu.cn/open-webui/open-terminal:0.18.9-agents
+  ```
   ```bash
-  docker pull ghcr.io/open-webui/open-terminal:0.18.9-agents
-  docker pull ghcr.io/open-webui/open-webui:v0.13.5
   make up
   ```
-  条件允许时给 Docker 配置 HTTP/HTTPS 代理，再重试。
+  镜像源的大层速度仍可能受源站影响；条件允许时也可以给 Colima/Lima 配置 HTTP/HTTPS 代理后重试。删除这两个变量即回退到官方 `ghcr.io` 地址。
 - **看不到 Agent 模型**：`make doctor`。确认对应 CLI 已认证：Claude Code 检查 `DEEPSEEK_API_KEY` / `ANTHROPIC_BASE_URL`；Codex 在容器内执行 `codex login --device-auth` 或配置 `OPENAI_API_KEY`。同时确认 `open-terminal` 在运行、`OPENWEBUI_WORKDIR` 目录存在。
 - **`/agent codex` 报没有可用模型**：Codex 未登录或 `codex` 不在 PATH。进入容器执行 `codex login --device-auth`，再 `make doctor`。
 - **两个 CLI 都用不了**：配置 `OPENWEBUI_OPENAI_BASE_URL` / `OPENWEBUI_OPENAI_API_KEY`，用 `/agent direct` 走普通模型 + Terminal 工具。`make doctor` 会列出直连模型。
