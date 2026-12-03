@@ -21,6 +21,7 @@ make logs          # all container logs
 make ps / make down
 make test          # bridge pytest
 make lint / make fmt
+make speedtest     # HTTP + registry throughput (scripts/speedtest.py)
 
 # Bridge development (from feishu-bridge/)
 uv sync --extra dev
@@ -37,6 +38,8 @@ docker compose --env-file .env.example config --quiet
 ```
 
 `make` targets intentionally run compose through `env -u ANTHROPIC_* ...`: Docker Compose gives exported shell variables priority over `.env`, and Claude Code users often have `ANTHROPIC_*` set. `.env` is the source of truth.
+
+`scripts/speedtest.py` is a dependency-free ops utility: `http` tests any URL (defaults to an Aliyun mirror and Cloudflare), `registry` follows the Docker Registry API (anonymous bearer challenge, platform manifest, largest layer) and `all` runs both. It honors `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`; `--no-proxy` and `--insecure` cover broken local trust stores. Keep it stdlib-only so it runs on a fresh host before `uv sync`.
 
 ## Architecture / data flow
 

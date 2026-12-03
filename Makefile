@@ -13,7 +13,7 @@ COMPOSE_ENV := env -u DEEPSEEK_API_KEY -u ANTHROPIC_BASE_URL -u ANTHROPIC_MODEL 
 	-u OPENWEBUI_OPENAI_API_KEY -u OPENWEBUI_OPENAI_BASE_URL -u WORKSPACE_PATH
 COMPOSE_UP := $(COMPOSE_ENV) $(COMPOSE)
 
-.PHONY: help init up down restart logs ps bootstrap doctor test lint fmt
+.PHONY: help init up down restart logs ps bootstrap doctor test lint fmt speedtest
 
 help:
 	@echo "coding-agent-workbench"
@@ -28,6 +28,7 @@ help:
 	@echo "  make doctor     检查 .env、容器、Agent 模型是否就绪"
 	@echo "  make test       运行飞书桥单元测试"
 	@echo "  make lint       运行 ruff 检查"
+	@echo "  make speedtest  测试 HTTP / 镜像仓库下载速度"
 	@echo ""
 	@echo "首次使用：make init && \$$EDITOR .env && make up"
 
@@ -70,3 +71,7 @@ lint:
 
 fmt:
 	cd feishu-bridge && uv run --extra dev ruff format .
+
+# 例：make speedtest ARGS="--no-proxy" / make speedtest ARGS="--bytes 10MB"
+speedtest:
+	@$(PYTHON) scripts/speedtest.py all $(ARGS)

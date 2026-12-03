@@ -32,9 +32,10 @@ flowchart LR
 ```text
 docker-compose.yml       Open WebUI + Open Terminal + 飞书桥
 .env.example             所有配置项
-Makefile                 init / up / bootstrap / logs / test / lint
+Makefile                 init / up / bootstrap / logs / test / lint / speedtest
 scripts/init_env.py      创建 .env，生成随机密钥
 scripts/bootstrap.py     自动建管理员、API Key，并检查模型
+scripts/speedtest.py     HTTP / Docker Registry 测速（仅标准库）
 feishu-bridge/           飞书薄桥（Python，src 布局）
 .vscode/                 Python 解释器、Pylance、pytest、ruff 配置
 workspace/               默认挂载给 Agent 的项目目录
@@ -221,6 +222,7 @@ make doctor      # 只检查，不写配置
 make test        # 飞书桥单元测试
 make lint        # ruff 检查
 make fmt         # ruff 格式化
+make speedtest   # HTTP / 镜像仓库测速
 make down        # 停止（保留数据卷）
 ```
 
@@ -234,10 +236,48 @@ docker compose exec feishu-bridge tail -f /data/logs/bridge.log
 
 日志字段固定为 `event=... session=... chat=... run=... tool=... outcome=...`。需要接入 Loki/ELK 时设置 `LOG_FORMAT=json`。
 
+## 测速
+
+`scripts/speedtest.py` 只用标准库，可以测任意 HTTP(S) 地址，也可以按 OCI/Docker Registry 协议解析 manifest 并下载镜像层，用来区分「带宽慢」和「镜像源/代理慢」。
+
+```bash
+# HTTP（阿里云 + Cloudflare）和项目镜像仓库，各测 15 秒
+make speedtest
+
+# 任意 URL；--bytes 是硬上限
+python3 scripts/speedtest.py http --url https://example.com/file.bin --duration 20
+python3 scripts/speedtest.py http --url https://mirrors.aliyun.com/ubuntu/ls-lR.gz --bytes 20MB
+
+# Docker/OCI 镜像：匿名 token + 选择平台，再下载最大层的前 20 MiB
+python3 scripts/speedtest.py registry \
+  --image ghcr.io/open-webui/open-terminal:0.18.9-agents \
+  --bytes 20MB --platform linux/arm64
+
+# 机器可读
+python3 scripts/speedtest.py all --json
+```
+
+默认行为：
+
+- HTTP：默认测阿里云 `https://mirrors.aliyun.com/ubuntu/ls-lR.gz` 和 Cloudflare `https://speed.cloudflare.com/__down?bytes=100000000`，各最多 15 秒；任一成功即返回 0，方便区分国内带宽和国际出口。
+- Registry：`ghcr.io/open-webui/open-terminal:0.18.9-agents` 的最大层，默认最多 20 MiB；`--platform` 默认取当前机器架构。
+- 代理：读取 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；`--no-proxy` 直连，`--proxy http://127.0.0.1:7897` 显式指定。
+- `CERTIFICATE_VERIFY_FAILED`：优先安装 Python CA 证书；临时测速可加 `--insecure`（不校验证书，不要用于正式请求）。
+- `UNEXPECTED_EOF_WHILE_READING` / `SSL_ERROR_SYSCALL`：通常是目标或代理链路不可达，换 `--url`、`--no-proxy` 或代理节点；`--insecure` 一般无效。
+- 输出同时给 `MiB/s`（1024²）和 `Mbps`（10⁶ bit/s）。
+
+注意：宿主机测速走宿主机代理；容器里的 `docker pull` 走 Colima/Lima VM 的代理（常见是 `192.168.5.2:7897`）。两条路径可能不同，结果只代表对应路径的吞吐。
+
 ## 排障
 
 - **页面打不开**：确认端口映射是 `3000:8080`；`make logs` 等待 `Uvicorn running`。
-- **镜像拉取很慢或 `unexpected EOF`**：这是 ghcr 连接中断，不是配置错误。直接重试：
+- **镜像拉取很慢或 `unexpected EOF`**：这是 ghcr 连接中断，不是配置错误。先确认是带宽还是镜像源：
+  ```bash
+  make speedtest
+  # 或只测同一个镜像仓库
+  python3 scripts/speedtest.py registry --image ghcr.io/open-webui/open-terminal:0.18.9-agents
+  ```
+  如果阿里云成功、Cloudflare/GHCR 失败，说明本机有网但国际出口或代理节点不通，不是「没连 VPN」这么简单。然后直接重试：
   ```bash
   docker pull ghcr.io/open-webui/open-terminal:0.18.9-agents
   docker pull ghcr.io/open-webui/open-webui:v0.13.5
