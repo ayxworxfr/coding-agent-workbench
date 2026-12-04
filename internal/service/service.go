@@ -410,8 +410,13 @@ func (s *Service) sendUnauthorized(ctx context.Context, in domain.Inbound) {
 	if ch == nil {
 		return
 	}
-	text := fmt.Sprintf("未授权。你的 %s 用户 ID 是 `%s`。请将其加入白名单后重启 workbench。", in.Platform, in.UserID)
-	_, err := ch.Send(ctx, domain.ChatRef{Platform: in.Platform, ChatID: in.ChatID, ThreadID: in.ThreadID}, domain.Outbound{Text: text, Markdown: true})
+	text := fmt.Sprintf("你的 %s 用户 ID 是 `%s`。请将其加入白名单后重启 workbench。", in.Platform, in.UserID)
+	_, err := ch.Send(ctx, domain.ChatRef{Platform: in.Platform, ChatID: in.ChatID, ThreadID: in.ThreadID}, domain.Outbound{
+		Title:    "🔒 未授权",
+		Tone:     domain.ToneWarning,
+		Text:     text,
+		Markdown: true,
+	})
 	if err != nil {
 		s.log.Warn("send unauthorized notice failed", "platform", in.Platform, "error", err)
 	}

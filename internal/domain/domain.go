@@ -75,16 +75,55 @@ type ApprovalPrompt struct {
 	Summary string
 }
 
-// Outbound is what a channel sends. Markdown means "render as rich text if the
-// transport supports it"; channels may fall back to plain text.
+// Tone is the visual intent of a message. Channels map it to a card header
+// color or ignore it.
+type Tone string
+
+const (
+	ToneDefault Tone = ""
+	ToneRunning Tone = "running"
+	ToneSuccess Tone = "success"
+	ToneWarning Tone = "warning"
+	ToneError   Tone = "error"
+	ToneMuted   Tone = "muted"
+)
+
+// ToolStatus is the render state of one tool call.
+type ToolStatus string
+
+const (
+	ToolRunning ToolStatus = "running"
+	ToolDone    ToolStatus = "done"
+	ToolFailed  ToolStatus = "failed"
+	ToolWaiting ToolStatus = "waiting"
+	ToolDenied  ToolStatus = "denied"
+)
+
+// ToolView is a compact, transport-neutral description of a tool call. The
+// service decides what is worth showing; channels decide how to lay it out.
+type ToolView struct {
+	Label   string
+	Summary string
+	Detail  string
+	Status  ToolStatus
+}
+
+// Outbound is what a channel sends. Text is the assistant's markdown body;
+// Title, Tools, Footer and Approval are optional structured sections so each
+// transport can lay them out without parsing one concatenated string.
 type Outbound struct {
-	Text     string
-	Markdown bool
-	Approval *ApprovalPrompt
-	Final    bool
+	Title     string
+	Tone      Tone
+	Text      string
+	Tools     []ToolView
+	ToolCount int
+	Footer    string
+	Approval  *ApprovalPrompt
+	Final     bool
 	// ClearKeyboard asks Telegram to remove an inline keyboard that belonged
 	// to a resolved approval. Other transports ignore it.
 	ClearKeyboard bool
+	Markdown      bool
 }
 
 // Handler receives normalized inbound events. Implementations must be safe to

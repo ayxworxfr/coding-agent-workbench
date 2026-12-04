@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -10,6 +9,7 @@ import (
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
+	"github.com/ayxworxfr/coding-agent-workbench/internal/render"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
 )
 
@@ -79,7 +79,7 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 		return err
 	}
 	ref, err := ch.Send(ctx, domain.ChatRef{Platform: in.Platform, ChatID: in.ChatID, ThreadID: in.ThreadID},
-		domain.Outbound{Text: "⏳ 已收到，正在执行…", Markdown: true})
+		domain.Outbound{Title: "⏳ 执行中", Tone: domain.ToneRunning, Text: "已收到，正在处理…", Markdown: true})
 	if err != nil {
 		s.finishRun(ctx, sess, run, "error", "发送消息失败: "+err.Error())
 		return err
@@ -222,7 +222,9 @@ func (s *Service) handleQuestion(ctx context.Context, sess *sessionState, run *r
 	ch, err := s.channel(chat.Platform)
 	if err == nil {
 		_, _ = ch.Send(ctx, chat, domain.Outbound{
-			Text:     "❓ Agent 请求交互输入，当前版本暂不支持自动回答。已取消该请求；请把需求写得更具体后重新发送。\n\n" + truncate(ev.Text, 800),
+			Title:    "❓ 需要补充信息",
+			Tone:     domain.ToneWarning,
+			Text:     "Agent 请求交互输入，当前版本暂不支持自动回答。已取消该请求；请把需求写得更具体后重新发送。\n\n" + truncate(ev.Text, 800),
 			Markdown: true,
 		})
 	}
@@ -261,57 +263,71 @@ func (s *Service) stopRun(ctx context.Context, sess *sessionState, run *runState
 }
 
 func buildOutbound(run *runState) domain.Outbound {
-	var b strings.Builder
-	b.WriteString(statusTitle(run.status))
+	title, tone := statusTitle(run.status)
+	body := strings.TrimSpace(run.text)
 	if run.errText != "" {
-		b.WriteString("\n")
-		b.WriteString(run.errText)
+		if body != "" {
+			body += "\n\n"
+		}
+		body += strings.TrimSpace(run.errText)
 	}
-	if strings.TrimSpace(run.text) != "" {
-		b.WriteString("\n\n")
-		b.WriteString(strings.TrimSpace(run.text))
-	} else if run.status == "running" {
-		b.WriteString("\n正在处理…")
+	if body == "" && run.status == "running" {
+		body = "正在处理…"
 	}
-	for _, t := range run.tools {
-		b.WriteString("\n")
-		b.WriteString(renderTool(t))
-	}
+	tools, total := toolViews(run.tools)
+	footer := ""
 	if run.final {
-		elapsed := time.Since(run.started).Round(time.Second)
-		if elapsed >= time.Second {
-			fmt.Fprintf(&b, "\n\n用时 %s", elapsed)
+		if elapsed := time.Since(run.started).Round(time.Second); elapsed >= time.Second {
+			footer = "用时 " + elapsed.String()
 		}
 	}
 	return domain.Outbound{
-		Text:     truncate(b.String(), 6000),
-		Markdown: true,
-		Final:    run.final,
+		Title:     title,
+		Tone:      tone,
+		Text:      body,
+		Tools:     tools,
+		ToolCount: total,
+		Footer:    footer,
+		Final:     run.final,
+		Markdown:  true,
 	}
 }
 
-func renderTool(t *toolLine) string {
-	name := t.Tool
-	if name == "" {
-		name = "tool"
+func toolViews(lines []*toolLine) ([]domain.ToolView, int) {
+	const maxTools = 6
+	total := len(lines)
+	start := 0
+	if total > maxTools {
+		start = total - maxTools
 	}
-	switch t.Status {
+	views := make([]domain.ToolView, 0, total-start)
+	for _, line := range lines[start:] {
+		detail := ""
+		if line.Status == "failed" {
+			detail = oneLine(firstNonEmpty(line.Error, line.Output), 120)
+		}
+		views = append(views, domain.ToolView{
+			Label:   render.ToolLabel(line.Tool),
+			Summary: render.ToolSummary(line.Tool, firstNonEmpty(line.Input, line.Output)),
+			Detail:  detail,
+			Status:  toolStatus(line.Status),
+		})
+	}
+	return views, total
+}
+
+func toolStatus(status string) domain.ToolStatus {
+	switch status {
 	case "done":
-		if t.Output != "" {
-			return "✅ " + name + ": " + oneLine(t.Output, 500)
-		}
-		return "✅ " + name
+		return domain.ToolDone
 	case "failed":
-		return "❌ " + name + ": " + oneLine(firstNonEmpty(t.Error, t.Output, "执行失败"), 500)
+		return domain.ToolFailed
 	case "waiting":
-		return "🔐 " + name + " 等待审批: " + oneLine(t.Input, 300)
+		return domain.ToolWaiting
 	case "denied":
-		return "🚫 " + name + " 已拒绝"
+		return domain.ToolDenied
 	default:
-		if t.Input != "" {
-			return "⏳ " + name + ": " + oneLine(t.Input, 300)
-		}
-		return "⏳ " + name
+		return domain.ToolRunning
 	}
 }
 
@@ -320,29 +336,17 @@ func oneLine(s string, max int) string {
 	return truncate(s, max)
 }
 
-func statusTitle(status string) string {
+func statusTitle(status string) (string, domain.Tone) {
 	switch status {
 	case "done":
-		return "✅ 完成"
+		return "✅ 已完成", domain.ToneSuccess
 	case "aborted":
-		return "⛔ 已停止"
+		return "⛔ 已停止", domain.ToneMuted
 	case "error":
-		return "❌ 失败"
+		return "❌ 执行失败", domain.ToneError
 	case "timeout":
-		return "⌛ 超时"
+		return "⌛ 执行超时", domain.ToneWarning
 	default:
-		return "⏳ 执行中"
+		return "⏳ 执行中", domain.ToneRunning
 	}
-}
-
-func approvalText(p domain.ApprovalPrompt) string {
-	var b strings.Builder
-	b.WriteString("🔐 需要审批\n")
-	b.WriteString("工具: ")
-	b.WriteString(p.Tool)
-	if strings.TrimSpace(p.Summary) != "" {
-		b.WriteString("\n")
-		b.WriteString(p.Summary)
-	}
-	return b.String()
 }

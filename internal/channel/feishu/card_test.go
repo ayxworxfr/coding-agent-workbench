@@ -41,6 +41,61 @@ func TestCardWithoutApproval(t *testing.T) {
 	}
 }
 
+func TestCardSections(t *testing.T) {
+	raw, err := cardJSON(domain.Outbound{
+		Title:     "✅ 已完成",
+		Tone:      domain.ToneSuccess,
+		Text:      "# 结果\n\n---\n\n正文",
+		Tools:     []domain.ToolView{{Label: "运行命令", Summary: "go test ./...", Status: domain.ToolDone}},
+		ToolCount: 1,
+		Footer:    "用时 2s",
+		Final:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card map[string]any
+	if err := json.Unmarshal([]byte(raw), &card); err != nil {
+		t.Fatalf("card is not JSON: %v", err)
+	}
+	header, ok := card["header"].(map[string]any)
+	if !ok || header["template"] != "green" {
+		t.Fatalf("header = %+v", card["header"])
+	}
+	title, _ := header["title"].(map[string]any)
+	if title["content"] != "✅ 已完成" {
+		t.Fatalf("title = %+v", title)
+	}
+	body := card["body"].(map[string]any)
+	elements := body["elements"].([]any)
+	var markdown []string
+	var note string
+	for _, item := range elements {
+		element := item.(map[string]any)
+		if content, ok := element["content"].(string); ok {
+			markdown = append(markdown, content)
+		}
+		if element["tag"] == "div" {
+			if text, ok := element["text"].(map[string]any); ok {
+				note, _ = text["content"].(string)
+			}
+		}
+	}
+	joined := strings.Join(markdown, "\n")
+	if !strings.Contains(joined, "# 结果") || !strings.Contains(joined, "<hr>") {
+		t.Fatalf("answer markdown = %q", joined)
+	}
+	if !strings.Contains(joined, "工具调用") || !strings.Contains(joined, "✅ **运行命令** `go test ./...`") {
+		t.Fatalf("tool section = %q", joined)
+	}
+	if !strings.Contains(note, "用时 2s") {
+		t.Fatalf("footer = %q", note)
+	}
+	if strings.Contains(raw, "behaviors") {
+		t.Fatalf("card without approval has buttons: %s", raw)
+	}
+}
+
 func TestTruncateUTF8(t *testing.T) {
 	got := truncateUTF8("你好世界", 7)
 	if got != "你好…" {

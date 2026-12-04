@@ -12,6 +12,7 @@ import (
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent/opencode"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
+	"github.com/ayxworxfr/coding-agent-workbench/internal/render"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
 )
 
@@ -46,8 +47,14 @@ func (s *Service) requestApproval(ctx context.Context, sess *sessionState, run *
 		s.log.Warn("approval channel missing", "platform", chat.Platform)
 		return
 	}
+	footer := ""
+	if timeout := s.cfg.Workbench.ApprovalTimeout; timeout > 0 {
+		footer = "请在 " + timeout.String() + " 内处理，超时将自动拒绝"
+	}
 	ref, err := ch.Send(ctx, chat, domain.Outbound{
-		Text:     approvalText(prompt),
+		Title:    "🔐 需要审批",
+		Tone:     domain.ToneWarning,
+		Footer:   footer,
 		Markdown: true,
 		Approval: &prompt,
 	})
@@ -130,7 +137,13 @@ func (s *Service) handleApproval(ctx context.Context, in domain.Inbound) error {
 	if err != nil {
 		if opencode.IsNotFound(err) {
 			_ = s.store.ResolveApproval(context.Background(), p.id, "expired")
-			s.update(ctx, p.message, domain.Outbound{Text: "⌛ 审批已过期", Final: true, ClearKeyboard: true})
+			s.update(ctx, p.message, domain.Outbound{
+				Title:         "⌛ 审批已过期",
+				Tone:          domain.ToneWarning,
+				Text:          "内核中已不存在该审批请求，可能已超时或被其他操作处理。",
+				Final:         true,
+				ClearKeyboard: true,
+			})
 			return nil
 		}
 		s.log.Warn("resolve permission failed", "approval", p.id, "error", err)
@@ -143,10 +156,12 @@ func (s *Service) handleApproval(ctx context.Context, in domain.Inbound) error {
 	}
 
 	status := "approved"
-	label := "✅ 已允许"
+	title := "✅ 已允许"
+	tone := domain.ToneSuccess
 	if decision == domain.DecisionReject {
 		status = "rejected"
-		label = "🚫 已拒绝"
+		title = "🚫 已拒绝"
+		tone = domain.ToneWarning
 	}
 	_ = s.store.ResolveApproval(context.Background(), p.id, status)
 
@@ -156,8 +171,14 @@ func (s *Service) handleApproval(ctx context.Context, in domain.Inbound) error {
 	}
 	p.session.mu.Unlock()
 
+	text := "**" + render.ToolLabel(p.perm.Tool) + "**"
+	if summary := render.ToolSummary(p.perm.Tool, p.perm.Summary); summary != "" {
+		text += "\n`" + summary + "`"
+	}
 	s.update(ctx, p.message, domain.Outbound{
-		Text:          label + " · " + firstNonEmpty(p.perm.Tool, "工具") + "\n" + p.perm.Summary,
+		Title:         title,
+		Tone:          tone,
+		Text:          text,
 		Final:         true,
 		ClearKeyboard: true,
 	})
@@ -188,7 +209,13 @@ func (s *Service) expireApproval(p *pendingApproval) {
 
 	if p.hasMsg {
 		updateCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		s.update(updateCtx, p.message, domain.Outbound{Text: "⌛ 审批超时，已自动拒绝", Final: true, ClearKeyboard: true})
+		s.update(updateCtx, p.message, domain.Outbound{
+			Title:         "⌛ 审批已超时",
+			Tone:          domain.ToneWarning,
+			Text:          "未在规定时间内处理，已自动拒绝。",
+			Final:         true,
+			ClearKeyboard: true,
+		})
 		cancel()
 	}
 }
@@ -236,7 +263,13 @@ func (s *Service) cleanupApprovals(run *runState) {
 		_ = s.store.ResolveApproval(context.Background(), p.id, "expired")
 		if p.hasMsg {
 			updateCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			s.update(updateCtx, p.message, domain.Outbound{Text: "⏹ 任务已结束，审批失效", Final: true, ClearKeyboard: true})
+			s.update(updateCtx, p.message, domain.Outbound{
+				Title:         "⏹ 审批已失效",
+				Tone:          domain.ToneMuted,
+				Text:          "任务已结束，未处理的审批已失效。",
+				Final:         true,
+				ClearKeyboard: true,
+			})
 			cancel()
 		}
 	}

@@ -54,16 +54,21 @@ flowchart LR
 
 - `cmd/workbench/main.go` — config, logging, store, agent client, channel
   construction, HTTP server, signal handling.
-- `internal/domain` — transport-neutral `Inbound`, `Outbound`, `Channel`,
-  `Handler`, `ApprovalPrompt`. Channels depend on this, not on each other.
+- `internal/domain` — transport-neutral `Inbound`, structured `Outbound`
+  (`Title`/`Tone`/`Text`/`Tools`/`Footer`/`Approval`), `Channel`, `Handler`.
+  Channels depend on this, not on each other.
+- `internal/render` — shared tool labels, status icons, tool-argument summaries
+  and Markdown scan primitives used by both channels.
 - `internal/channel/feishu` — official `larksuite/oapi-sdk-go/v3`; long
   connection dispatcher (`OnP2MessageReceiveV1`, `OnP2CardActionTrigger`); Card
-  2.0 rendering and `PATCH` updates.
-- `internal/channel/telegram` — `go-telegram-bot-api/v5`; long polling, HTML
-  formatting, inline approval keyboards, `editMessageText`.
+  2.0 header/tone, sectioned body, `hr` separators and `PATCH` updates.
+  `markdown.go` adapts model output for Feishu's renderer.
+- `internal/channel/telegram` — `go-telegram-bot-api/v5`; long polling,
+  Markdown→Telegram-HTML conversion (`format.go`), inline approval keyboards,
+  `editMessageText`.
 - `internal/service` — session mapping, one active run per session, event
   normalization, throttled stream updates, approval lifecycle, `/new`, `/stop`,
-  `/status`, `/cwd`, `/help`.
+  `/status`, `/cwd`, `/help`; `buildOutbound` fills the structured sections.
 - `internal/agent/opencode` — HTTP/SSE adapter. `normalize.go` folds
   `message.part.*`, `session.next.*`, `permission.asked` and
   `permission.v2.asked` into `agent.Event`.
@@ -124,6 +129,18 @@ Basic Auth, but it is still a local trust boundary.
 
 ## Behavioral invariants
 
+- `Outbound` is structured on purpose. Keep the assistant answer in `Text`, the
+  status in `Title`/`Tone`, tool activity in `Tools`/`ToolCount`, and auxiliary
+  metadata in `Footer`. Do not concatenate these into `Text`; each channel owns
+  its layout.
+- `toolViews` keeps only the most recent six tools and reports the total in
+  `ToolCount`. Tool labels and argument summaries belong in `internal/render`,
+  not in a channel.
+- Feishu Markdown must pass through `adaptMarkdown`: `---` becomes `<hr>`,
+  headings get a space after the hashes, task items become ☑/☐, tables get
+  blank-line padding, and an unclosed streaming fence is closed for display.
+  Code fences are left intact. Telegram output must pass through
+  `formatMarkdown`, which escapes all model text and emits only supported HTML.
 - One active turn per `(platform,user,chat,thread)`. `handlePrompt` rejects a
   second prompt while `sess.run != nil`.
 - Session rows are unique on `(platform,user_id,chat_id,thread_id)`;
@@ -146,10 +163,14 @@ Basic Auth, but it is still a local trust boundary.
 
 - `internal/service/service_test.go` uses a fake agent/channel and a real
   in-memory SQLite store; it covers prompt streaming, finish, approval resolve,
-  whitelist denial, `/stop` and `/new`.
+  whitelist denial, `/stop`, `/new`, and structured `buildOutbound` sections.
 - `internal/agent/opencode` tests use `httptest`; `normalize_test.go` covers both
   permission generations and text/tool/idle events.
-- `internal/channel/*` tests assert card JSON and callback/keyboard shapes.
+- `internal/render` tests cover labels, icons and JSON tool-argument summaries.
+- `internal/channel/feishu` tests assert card header/sections and
+  `adaptMarkdown`; `card_test.go` covers approval buttons and tool layout.
+- `internal/channel/telegram` tests cover callback data, the two-row keyboard,
+  and Markdown→HTML conversion (headings, rules, fences, links, tables).
 - Run `go test -race ./...` before finishing concurrency changes. The test suite
   must not require network, a bot token or a running OpenCode.
 - If the OpenCode event/endpoint shape changes, update `normalize.go`,

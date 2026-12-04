@@ -20,9 +20,10 @@ flowchart LR
     W -->|/healthz + REST| A["本地观测 / 后续 Web"]
 ```
 
-- `internal/channel/feishu`：飞书官方 Go SDK，长连接收事件，卡片流式更新与审批按钮。
-- `internal/channel/telegram`：Telegram Bot API 长轮询，`editMessageText` 流式更新与内联键盘。
-- `internal/service`：会话映射、单轮串行、事件归一、流式节流、审批生命周期。
+- `internal/channel/feishu`：飞书官方 Go SDK，长连接收事件，Card 2.0 状态标题、分区正文、工具活动与审批按钮。
+- `internal/channel/telegram`：Telegram Bot API 长轮询，Markdown→HTML 渲染、`editMessageText` 流式更新与内联键盘。
+- `internal/service`：会话映射、单轮串行、事件归一、流式节流、审批生命周期，输出结构化 `Outbound`。
+- `internal/render`：两个渠道共用的工具名称、状态图标、工具参数摘要和 Markdown 扫描规则。
 - `internal/agent/opencode`：OpenCode HTTP/SSE 适配器，同时兼容 1.x 的 `permission.asked` 和 2.x 的 `permission.v2.asked`。
 - `internal/store`：纯 Go SQLite（`modernc.org/sqlite`），无 CGO。
 - `internal/httpapi`：`/healthz`、`/readyz` 和只读会话/模型接口，为后续 Web 页面预留。
@@ -30,7 +31,9 @@ flowchart LR
 ## 能力
 
 - 飞书和 Telegram 双入口，各自独立会话，互不串上下文。
-- 流式文本、工具调用摘要、耗时统计。
+- 流式文本；按状态显示标题（执行中 / 已完成 / 失败 / 超时 / 已停止），飞书用不同卡片颜色区分。
+- 正文、工具调用、审批、用时按区域分开；工具调用显示中文名称、关键参数和状态图标，最多展示最近 6 条。
+- 飞书 Markdown 适配：`---` 转 `<hr>`、标题补空格、任务列表转 ☑/☐、表格前后留空、流式未闭合代码块自动收口；Telegram 把 Markdown 转成 HTML，代码块、表格、链接和任务列表都能正常显示。
 - 工具审批：允许一次 / 总是允许 / 拒绝；超时自动拒绝。是否弹出审批由 OpenCode 的权限规则决定；默认 `build` agent 允许大多数工具，需要更严格时在 OpenCode 侧配置 `permissions`。
 - `/stop` 中断当前轮，`/new` 重置内核会话，`/cwd` 切换工作目录。
 - 重启后把未完成任务标记为 aborted，不伪造“仍在运行”。
@@ -101,13 +104,23 @@ curl -s http://127.0.0.1:8090/readyz
 4. 发布应用版本，把 App ID / Secret 写入 `.env`。
 5. 首次给机器人发消息会收到“未授权”及你的 `open_id`，把它加入 `FEISHU_ALLOWED_OPEN_IDS`，重启 workbench。
 
-飞书消息统一用 Card 2.0 渲染，流式更新走 `PATCH /open-apis/im/v1/messages/{id}`。审批按钮的 callback value 只包含短审批 ID 和决策，不携带命令内容。
+飞书消息统一用 Card 2.0 渲染，流式更新走 `PATCH /open-apis/im/v1/messages/{id}`。卡片结构：
+
+- `header`：状态标题，执行中蓝色、完成绿色、需要审批橙色、失败红色、停止灰色。
+- 正文：助手 Markdown，经过飞书适配（分隔线、标题、任务列表、表格、代码块）。
+- 工具区：`<hr>` 后显示工具名称、参数摘要和状态；只保留最近 6 条，更多时提示剩余数量。
+- 审批区：单独的 Markdown 说明加三列按钮；审批完成后原卡片会被替换，按钮消失。
+- 页脚：用时等辅助信息，小字斜体显示。
+
+审批按钮的 callback value 只包含短审批 ID 和决策，不携带命令内容。
 
 ## Telegram 接入
 
 1. 找 `@BotFather` 创建机器人，拿到 token。
 2. 填入 `TELEGRAM_BOT_TOKEN`。
 3. 首次私聊机器人会收到“未授权”及数字用户 ID，加入 `TELEGRAM_ALLOWED_USER_IDS`，重启。
+
+Telegram 消息用 HTML 模式渲染：标题加粗、代码块用 `<pre><code>`、表格放在等宽块里、任务列表转 ☑/☐、分隔线转 `────────`，其余文本全部转义，避免模型输出破坏 HTML。审批键盘分两行：第一行「允许一次 / 拒绝」，第二行「总是允许」。
 
 Telegram 的编辑接口有频率限制，控制面默认 1.5 秒合并一次更新；最终消息会立即刷新。
 

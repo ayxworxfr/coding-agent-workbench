@@ -109,7 +109,8 @@ func (f *fakeChannel) lastUpdated() string {
 	if len(f.updated) == 0 {
 		return ""
 	}
-	return f.updated[len(f.updated)-1].Text
+	msg := f.updated[len(f.updated)-1]
+	return strings.Join([]string{msg.Title, msg.Text, msg.Footer}, "\n")
 }
 func (f *fakeChannel) lastSent() domain.Outbound {
 	f.mu.Lock()
@@ -200,6 +201,48 @@ func TestPromptStreamsAndFinishes(t *testing.T) {
 	sess.mu.Unlock()
 }
 
+func TestBuildOutboundSections(t *testing.T) {
+	run := &runState{
+		status:  "running",
+		started: time.Now().Add(-3 * time.Second),
+		text:    "正文",
+		tools: []*toolLine{
+			{Tool: "bash", Input: `{"command":"go test ./..."}`, Status: "done"},
+			{Tool: "read", Input: `{"filePath":"main.go"}`, Status: "failed", Error: "permission denied"},
+		},
+	}
+	out := buildOutbound(run)
+	if out.Title != "⏳ 执行中" || out.Tone != domain.ToneRunning {
+		t.Fatalf("title/tone = %q/%q", out.Title, out.Tone)
+	}
+	if out.Text != "正文" || len(out.Tools) != 2 || out.ToolCount != 2 {
+		t.Fatalf("outbound = %+v", out)
+	}
+	if out.Tools[0].Label != "运行命令" || out.Tools[0].Summary != "go test ./..." || out.Tools[0].Status != domain.ToolDone {
+		t.Fatalf("first tool = %+v", out.Tools[0])
+	}
+	if out.Tools[1].Status != domain.ToolFailed || out.Tools[1].Detail != "permission denied" {
+		t.Fatalf("second tool = %+v", out.Tools[1])
+	}
+
+	run.status = "done"
+	run.final = true
+	run.tools = nil
+	for i := 0; i < 8; i++ {
+		run.tools = append(run.tools, &toolLine{Tool: "bash", Input: `{"command":"true"}`, Status: "done"})
+	}
+	out = buildOutbound(run)
+	if out.Title != "✅ 已完成" || out.Tone != domain.ToneSuccess {
+		t.Fatalf("final title/tone = %q/%q", out.Title, out.Tone)
+	}
+	if len(out.Tools) != 6 || out.ToolCount != 8 {
+		t.Fatalf("tool window = %d/%d", len(out.Tools), out.ToolCount)
+	}
+	if out.Footer == "" {
+		t.Fatal("final footer should contain elapsed time")
+	}
+}
+
 func TestApprovalResolves(t *testing.T) {
 	svc, fa, fc, ctx := newTestService(t)
 	if err := svc.Handle(ctx, inbound("deploy")); err != nil {
@@ -261,7 +304,8 @@ func TestUnauthorizedIsDenied(t *testing.T) {
 		t.Fatalf("unauthorized prompt was forwarded: %+v", fa.prompts)
 	}
 	fa.mu.Unlock()
-	if got := fc.lastSent().Text; !strings.Contains(got, "未授权") {
+	sent := fc.lastSent()
+	if got := sent.Title + sent.Text; !strings.Contains(got, "未授权") {
 		t.Fatalf("notice = %q", got)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -117,7 +116,7 @@ func (b *Bot) Send(ctx context.Context, chat domain.ChatRef, msg domain.Outbound
 	if err != nil {
 		return domain.MessageRef{}, fmt.Errorf("invalid telegram chat id %q: %w", chat.ChatID, err)
 	}
-	out := tgbotapi.NewMessage(chatID, formatText(msg.Text))
+	out := tgbotapi.NewMessage(chatID, formatOutbound(msg))
 	out.ParseMode = tgbotapi.ModeHTML
 	out.DisableWebPagePreview = true
 	if msg.Approval != nil {
@@ -142,7 +141,7 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 	if err != nil {
 		return fmt.Errorf("invalid telegram message id %q: %w", ref.MessageID, err)
 	}
-	edit := tgbotapi.NewEditMessageText(chatID, messageID, formatText(msg.Text))
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, formatOutbound(msg))
 	edit.ParseMode = tgbotapi.ModeHTML
 	edit.DisableWebPagePreview = true
 	if _, err := b.api.Send(edit); err != nil {
@@ -165,16 +164,10 @@ func approvalKeyboard(id string) tgbotapi.InlineKeyboardMarkup {
 	return tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("允许一次", "ap:"+id+":once"),
-			tgbotapi.NewInlineKeyboardButtonData("总是允许", "ap:"+id+":always"),
 			tgbotapi.NewInlineKeyboardButtonData("拒绝", "ap:"+id+":reject"),
 		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("总是允许", "ap:"+id+":always"),
+		),
 	)
-}
-
-func formatText(s string) string {
-	const limit = 3900
-	if runes := []rune(s); len(runes) > limit {
-		s = string(runes[:limit]) + "…"
-	}
-	return html.EscapeString(s)
 }
