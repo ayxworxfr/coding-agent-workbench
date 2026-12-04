@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -49,6 +50,7 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 			return nil
 		}
 	}
+	s.clearOrphanForms(ctx, kernelID)
 
 	run := &runState{
 		id:        uuid.NewString(),
@@ -108,6 +110,39 @@ func titleFor(in domain.Inbound, text string) string {
 	}
 	text = strings.Join(strings.Fields(text), " ")
 	return label + " · " + truncate(text, 48)
+}
+
+// clearOrphanForms interrupts a kernel session that is still waiting on a form
+// whose owner died with a previous process. handlePrompt only runs when this
+// session has no active run, so any pending form is stale. Interrupting the
+// turn first matters: canceling just the form lets the kernel continue the
+// queued prompt and ask again before the new prompt gets a chance to run.
+func (s *Service) clearOrphanForms(ctx context.Context, kernelID string) {
+	forms, err := s.agent.PendingForms(ctx, kernelID)
+	if err != nil {
+		if !errors.Is(err, agent.ErrFormUnsupported) {
+			s.log.Warn("list pending forms failed", "kernel_session", kernelID, "error", err)
+		}
+		return
+	}
+	if len(forms) == 0 {
+		return
+	}
+
+	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	err = s.agent.Abort(abortCtx, kernelID)
+	cancel()
+	if err != nil {
+		s.log.Warn("abort session with orphan forms failed", "kernel_session", kernelID, "error", err)
+	}
+	for _, form := range forms {
+		cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if err := s.agent.CancelForm(cancelCtx, kernelID, form.ID); err != nil {
+			s.log.Warn("cancel orphan form failed", "form", form.ID, "error", err)
+		}
+		cancel()
+	}
+	s.log.Info("cleared orphan forms", "kernel_session", kernelID, "count", len(forms))
 }
 
 func (s *Service) flushLoop(ctx context.Context, run *runState) {

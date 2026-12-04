@@ -19,16 +19,17 @@ import (
 )
 
 type fakeAgent struct {
-	mu        sync.Mutex
-	sessions  []string
-	prompts   []string
-	aborts    []string
-	resolves  []resolveCall
-	forms     []string
-	replies   []formReply
-	stream    chan agent.Event
-	nextID    int
-	healthErr error
+	mu           sync.Mutex
+	sessions     []string
+	prompts      []string
+	aborts       []string
+	resolves     []resolveCall
+	forms        []string
+	replies      []formReply
+	stream       chan agent.Event
+	nextID       int
+	healthErr    error
+	pendingForms []agent.Form
 }
 
 type formReply struct {
@@ -85,6 +86,12 @@ func (f *fakeAgent) CancelForm(_ context.Context, sessionID, formID string) erro
 	defer f.mu.Unlock()
 	f.forms = append(f.forms, sessionID+":"+formID)
 	return nil
+}
+
+func (f *fakeAgent) PendingForms(context.Context, string) ([]agent.Form, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]agent.Form(nil), f.pendingForms...), nil
 }
 
 func (f *fakeAgent) Messages(context.Context, string) ([]agent.Message, error) { return nil, nil }
@@ -258,6 +265,28 @@ func TestStartAbortsStaleKernelSessions(t *testing.T) {
 	defer fa.mu.Unlock()
 	if len(fa.aborts) != 1 || fa.aborts[0] != "ses_stale" {
 		t.Fatalf("aborts = %v", fa.aborts)
+	}
+}
+
+func TestPromptClearsOrphanKernelForms(t *testing.T) {
+	svc, fa, _, ctx := newTestService(t)
+	fa.mu.Lock()
+	fa.pendingForms = []agent.Form{{ID: "frm_orphan", Title: "Questions"}}
+	fa.mu.Unlock()
+
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	if len(fa.aborts) != 1 || fa.aborts[0] != "ses_1" {
+		t.Fatalf("aborts = %v", fa.aborts)
+	}
+	if len(fa.forms) != 1 || fa.forms[0] != "ses_1:frm_orphan" {
+		t.Fatalf("cancelled forms = %v", fa.forms)
+	}
+	if len(fa.prompts) != 1 {
+		t.Fatalf("prompt should still run: %v", fa.prompts)
 	}
 }
 

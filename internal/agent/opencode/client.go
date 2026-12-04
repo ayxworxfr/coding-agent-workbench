@@ -386,6 +386,31 @@ func (c *Client) CancelForm(ctx context.Context, sessionID, formID string) error
 	return err
 }
 
+// PendingForms lists the forms the kernel is still waiting on. A form whose
+// owner died with a previous process blocks the whole session, so the service
+// clears these before starting a new prompt.
+func (c *Client) PendingForms(ctx context.Context, sessionID string) ([]agent.Form, error) {
+	if !c.isV2() {
+		return nil, agent.ErrFormUnsupported
+	}
+	var raw struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	path := "/api/session/" + url.PathEscape(sessionID) + "/form"
+	if err := c.do(ctx, http.MethodGet, path, nil, nil, &raw); err != nil {
+		return nil, err
+	}
+	forms := make([]agent.Form, 0, len(raw.Data))
+	for _, item := range raw.Data {
+		form := parseForm(parseObject(item))
+		if form == nil || form.ID == "" {
+			continue
+		}
+		forms = append(forms, *form)
+	}
+	return forms, nil
+}
+
 func (c *Client) Messages(ctx context.Context, sessionID string) ([]agent.Message, error) {
 	escaped := url.PathEscape(sessionID)
 	if c.isV2() {

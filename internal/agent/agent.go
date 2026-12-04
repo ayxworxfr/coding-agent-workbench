@@ -114,6 +114,9 @@ type Agent interface {
 	ReplyForm(ctx context.Context, sessionID, formID string, answer map[string]any) error
 	// CancelForm dismisses a form that the workbench cannot or will not render.
 	CancelForm(ctx context.Context, sessionID, formID string) error
+	// PendingForms lists forms the kernel is still waiting on. The service
+	// uses it to clear prompts orphaned by a previous process.
+	PendingForms(ctx context.Context, sessionID string) ([]Form, error)
 	Messages(ctx context.Context, sessionID string) ([]Message, error)
 	ListProviders(ctx context.Context) ([]Provider, error)
 	SetAuth(ctx context.Context, providerID, apiKey string) error

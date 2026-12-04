@@ -52,6 +52,14 @@ func TestV2ClientLifecycle(t *testing.T) {
 					{"type": "text", "text": "hello"},
 				}},
 			}})
+		case r.URL.Path == "/api/session/ses_1/form" && r.Method == http.MethodGet:
+			writeTestJSON(w, map[string]any{"data": []map[string]any{{
+				"id": "form_1", "sessionID": "ses_1", "title": "Questions",
+				"fields": []map[string]any{{
+					"key": "q0", "type": "string", "required": true,
+					"options": []map[string]any{{"value": "allow", "label": "Allow"}},
+				}},
+			}}})
 		case r.URL.Path == "/api/session/ses_1/form/form_1" && r.Method == http.MethodDelete:
 			writeTestJSON(w, map[string]any{"data": true})
 		case r.URL.Path == "/api/session/ses_1/form/form_1/reply" && r.Method == http.MethodPost:
@@ -101,6 +109,13 @@ func TestV2ClientLifecycle(t *testing.T) {
 	}
 	if err := c.ReplyForm(ctx, "ses_1", "form_1", map[string]any{"choice": "allow"}); err != nil || !formReplied {
 		t.Fatalf("reply form: %v replied=%v", err, formReplied)
+	}
+	forms, err := c.PendingForms(ctx, "ses_1")
+	if err != nil || len(forms) != 1 || forms[0].ID != "form_1" || len(forms[0].Fields) != 1 {
+		t.Fatalf("pending forms: %+v err=%v", forms, err)
+	}
+	if forms[0].Fields[0].Key != "q0" || !forms[0].Fields[0].Required || len(forms[0].Fields[0].Options) != 1 {
+		t.Fatalf("pending form field = %+v", forms[0].Fields[0])
 	}
 	if err := c.CancelForm(ctx, "ses_1", "form_1"); err != nil {
 		t.Fatalf("cancel form: %v", err)
