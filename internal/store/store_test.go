@@ -67,14 +67,21 @@ func TestRunsAndApprovals(t *testing.T) {
 	if err := st.CreateRun(ctx, run); err != nil {
 		t.Fatalf("create run: %v", err)
 	}
-	if n, err := st.ResetRunningRuns(ctx); err != nil || n != 1 {
+	if err := st.SetKernelSession(ctx, sess.ID, "ses_stale"); err != nil {
+		t.Fatalf("set kernel session: %v", err)
+	}
+	n, kernels, err := st.ResetRunningRuns(ctx)
+	if err != nil || n != 1 {
 		t.Fatalf("reset running runs: n=%d err=%v", n, err)
+	}
+	if len(kernels) != 1 || kernels[0] != "ses_stale" {
+		t.Fatalf("stale kernels = %v", kernels)
 	}
 	if err := st.FinishRun(ctx, run.ID, "done"); err != nil {
 		t.Fatalf("finish run: %v", err)
 	}
-	if n, err := st.ResetRunningRuns(ctx); err != nil || n != 0 {
-		t.Fatalf("finished run was reset: n=%d err=%v", n, err)
+	if n, kernels, err := st.ResetRunningRuns(ctx); err != nil || n != 0 || len(kernels) != 0 {
+		t.Fatalf("finished run was reset: n=%d kernels=%v err=%v", n, kernels, err)
 	}
 
 	approval := Approval{

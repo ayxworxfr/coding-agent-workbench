@@ -126,14 +126,29 @@ func New(cfg config.Config, log *slog.Logger, st *store.Store, ag agent.Agent, c
 // ready; channel failures after that are logged and do not take down the
 // process.
 func (s *Service) Start(ctx context.Context) error {
-	if n, err := s.store.ResetRunningRuns(ctx); err != nil {
+	staleRuns, staleKernels, err := s.store.ResetRunningRuns(ctx)
+	if err != nil {
 		s.log.Warn("reset stale runs", "error", err)
-	} else if n > 0 {
-		s.log.Info("marked stale runs aborted", "count", n)
+	} else if staleRuns > 0 {
+		s.log.Info("marked stale runs aborted", "count", staleRuns, "kernel_sessions", len(staleKernels))
 	}
 
 	if err := s.waitForKernel(ctx); err != nil {
 		return err
+	}
+	// A run that was live when the previous process died may still be blocked
+	// on a form or permission whose owner is gone. Interrupt it before the
+	// channels start accepting prompts, otherwise the next message queues
+	// behind it and appears stuck at "processing".
+	for _, kernelID := range staleKernels {
+		abortCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := s.agent.Abort(abortCtx, kernelID)
+		cancel()
+		if err != nil {
+			s.log.Warn("abort stale kernel session failed", "kernel_session", kernelID, "error", err)
+			continue
+		}
+		s.log.Info("aborted stale kernel session", "kernel_session", kernelID)
 	}
 	if s.cfg.Agent.APIKey != "" {
 		if err := s.agent.SetAuth(ctx, s.cfg.Agent.AuthProvider, s.cfg.Agent.APIKey); err != nil {

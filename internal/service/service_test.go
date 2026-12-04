@@ -237,6 +237,30 @@ func inbound(text string) domain.Inbound {
 	}
 }
 
+func TestStartAbortsStaleKernelSessions(t *testing.T) {
+	svc, fa, _, ctx := newTestServiceForPlatform(t, domain.PlatformTelegram)
+	sess, err := svc.store.GetOrCreateSession(ctx, "telegram", "123", "123", "", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.store.SetKernelSession(ctx, sess.ID, "ses_stale"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.store.CreateRun(ctx, store.Run{
+		ID: "run-stale", SessionID: sess.ID, Status: "running", StartedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	if len(fa.aborts) != 1 || fa.aborts[0] != "ses_stale" {
+		t.Fatalf("aborts = %v", fa.aborts)
+	}
+}
+
 func TestPromptStreamsAndFinishes(t *testing.T) {
 	svc, fa, fc, ctx := newTestService(t)
 	if err := svc.Handle(ctx, inbound("hello")); err != nil {

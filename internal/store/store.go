@@ -173,16 +173,42 @@ func (s *Store) FinishRun(ctx context.Context, id, status string) error {
 }
 
 // ResetRunningRuns marks runs left over from a previous process as aborted.
-// The kernel may still be executing, but the service can no longer render it.
-func (s *Store) ResetRunningRuns(ctx context.Context) (int64, error) {
+// It also returns the kernel sessions those runs belonged to so the service
+// can interrupt them: an in-flight form or permission lives only in the dead
+// process, and leaving the kernel blocked would make the next prompt look
+// stuck at "processing".
+func (s *Store) ResetRunningRuns(ctx context.Context) (int64, []string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT sessions.kernel_session_id
+		FROM runs JOIN sessions ON sessions.id = runs.session_id
+		WHERE runs.status IN ('pending', 'running') AND sessions.kernel_session_id <> ''`)
+	if err != nil {
+		return 0, nil, fmt.Errorf("list stale kernel sessions: %w", err)
+	}
+	var kernelIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, nil, fmt.Errorf("scan stale kernel session: %w", err)
+		}
+		kernelIDs = append(kernelIDs, id)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, nil, fmt.Errorf("close stale kernel rows: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, nil, fmt.Errorf("iterate stale kernel sessions: %w", err)
+	}
+
 	now := time.Now().Unix()
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE runs SET status = 'aborted', ended_at = ? WHERE status IN ('pending', 'running')`, now)
 	if err != nil {
-		return 0, fmt.Errorf("reset running runs: %w", err)
+		return 0, nil, fmt.Errorf("reset running runs: %w", err)
 	}
 	n, _ := res.RowsAffected()
-	return n, nil
+	return n, kernelIDs, nil
 }
 
 func (s *Store) CreateApproval(ctx context.Context, a Approval) error {
