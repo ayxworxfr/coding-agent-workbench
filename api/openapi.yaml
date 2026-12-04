@@ -77,26 +77,26 @@ components:
     Session:
       type: object
       properties:
-        ID: { type: integer }
-        Platform: { type: string, enum: [feishu, telegram] }
-        UserID: { type: string }
-        ChatID: { type: string }
-        ThreadID: { type: string }
-        KernelSessionID: { type: string }
-        Workdir: { type: string }
-        CreatedAt: { type: string, format: date-time }
-        UpdatedAt: { type: string, format: date-time }
+        id: { type: integer }
+        platform: { type: string, enum: [feishu, telegram] }
+        user_id: { type: string }
+        chat_id: { type: string }
+        thread_id: { type: string }
+        kernel_session_id: { type: string }
+        workdir: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     Provider:
       type: object
       properties:
-        ID: { type: string }
-        Name: { type: string }
-        Models:
+        id: { type: string }
+        name: { type: string }
+        models:
           type: array
           items:
             $ref: "#/components/schemas/Model"
     Model:
       type: object
       properties:
-        ID: { type: string }
-        Name: { type: string }
+        id: { type: string }
+        name: { type: string }

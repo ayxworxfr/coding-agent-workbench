@@ -49,14 +49,14 @@ type Session struct {
 }
 
 type Model struct {
-	ID   string
-	Name string
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 type Provider struct {
-	ID     string
-	Name   string
-	Models []Model
+	ID     string  `json:"id"`
+	Name   string  `json:"name"`
+	Models []Model `json:"models"`
 }
 
 type Message struct {
@@ -73,6 +73,9 @@ type Agent interface {
 	Prompt(ctx context.Context, sessionID, text string) error
 	Abort(ctx context.Context, sessionID string) error
 	ResolvePermission(ctx context.Context, permission Permission, decision string) error
+	// CancelForm dismisses an interactive question/form. The workbench has no
+	// form UI yet; cancelling is preferable to blocking the kernel forever.
+	CancelForm(ctx context.Context, sessionID, formID string) error
 	Messages(ctx context.Context, sessionID string) ([]Message, error)
 	ListProviders(ctx context.Context) ([]Provider, error)
 	SetAuth(ctx context.Context, providerID, apiKey string) error

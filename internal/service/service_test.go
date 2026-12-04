@@ -24,6 +24,7 @@ type fakeAgent struct {
 	prompts   []string
 	aborts    []string
 	resolves  []resolveCall
+	forms     []string
 	stream    chan agent.Event
 	nextID    int
 	healthErr error
@@ -62,6 +63,13 @@ func (f *fakeAgent) ResolvePermission(_ context.Context, p agent.Permission, dec
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.resolves = append(f.resolves, resolveCall{Permission: p, Decision: decision})
+	return nil
+}
+
+func (f *fakeAgent) CancelForm(_ context.Context, sessionID, formID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forms = append(f.forms, sessionID+":"+formID)
 	return nil
 }
 
@@ -220,6 +228,24 @@ func TestApprovalResolves(t *testing.T) {
 	defer fa.mu.Unlock()
 	if len(fa.resolves) != 1 || fa.resolves[0].Decision != "once" {
 		t.Fatalf("resolves = %+v", fa.resolves)
+	}
+}
+
+func TestQuestionIsCancelled(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("do something")); err != nil {
+		t.Fatal(err)
+	}
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventQuestion, SessionID: "ses_1", ID: "form_1", Text: "Pick one",
+	})
+	fa.mu.Lock()
+	if len(fa.forms) != 1 || fa.forms[0] != "ses_1:form_1" {
+		t.Fatalf("forms = %+v", fa.forms)
+	}
+	fa.mu.Unlock()
+	if got := fc.lastSent().Text; !strings.Contains(got, "交互输入") {
+		t.Fatalf("notice = %q", got)
 	}
 }
 

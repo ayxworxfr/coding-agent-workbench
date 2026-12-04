@@ -294,11 +294,10 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		sess.mu.Unlock()
 		s.finishRun(ctx, sess, run, "aborted", "执行已中断")
 		return
-	case "question.asked":
-		// The kernel is waiting for a free-form answer. Surface it instead of
-		// silently hanging; an operator can reply in a later iteration.
-		run.tools = append(run.tools, &toolLine{Tool: "question", Input: truncate(ev.Text, 500), Status: "waiting"})
-		run.dirty = true
+	case opencode.EventQuestion:
+		sess.mu.Unlock()
+		s.handleQuestion(ctx, sess, run, ev)
+		return
 	}
 	sess.mu.Unlock()
 }

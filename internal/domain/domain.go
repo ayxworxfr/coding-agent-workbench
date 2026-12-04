@@ -82,6 +82,9 @@ type Outbound struct {
 	Markdown bool
 	Approval *ApprovalPrompt
 	Final    bool
+	// ClearKeyboard asks Telegram to remove an inline keyboard that belonged
+	// to a resolved approval. Other transports ignore it.
+	ClearKeyboard bool
 }
 
 // Handler receives normalized inbound events. Implementations must be safe to

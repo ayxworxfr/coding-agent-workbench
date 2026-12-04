@@ -8,6 +8,8 @@
 
 ## 架构
 
+设计背景与取舍见 [`docs/远程编码工作台 方案设计.md`](docs/远程编码工作台%20方案设计.md)。
+
 ```mermaid
 flowchart LR
     F["飞书 App"] -->|WebSocket 长连接| W["workbench<br/>Go 单二进制"]
@@ -29,7 +31,7 @@ flowchart LR
 
 - 飞书和 Telegram 双入口，各自独立会话，互不串上下文。
 - 流式文本、工具调用摘要、耗时统计。
-- 工具审批：允许一次 / 总是允许 / 拒绝；超时自动拒绝。
+- 工具审批：允许一次 / 总是允许 / 拒绝；超时自动拒绝。是否弹出审批由 OpenCode 的权限规则决定；默认 `build` agent 允许大多数工具，需要更严格时在 OpenCode 侧配置 `permissions`。
 - `/stop` 中断当前轮，`/new` 重置内核会话，`/cwd` 切换工作目录。
 - 重启后把未完成任务标记为 aborted，不伪造“仍在运行”。
 - 事件去重持久化到 SQLite，长连接重投不会重复执行。

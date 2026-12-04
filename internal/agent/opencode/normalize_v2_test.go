@@ -51,6 +51,17 @@ func TestNormalizeV2PermissionAndExecution(t *testing.T) {
 	}
 }
 
+func TestNormalizeV2Form(t *testing.T) {
+	raw := []byte(`{"id":"evt_9","type":"form.created","data":{"form":{"id":"form_1","sessionID":"ses_1","title":"Pick one","fields":[{"name":"choice"}]}}}`)
+	ev, ok := normalizeEvent(raw)
+	if !ok || ev.Type != EventQuestion || ev.ID != "form_1" || ev.SessionID != "ses_1" {
+		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
+	}
+	if ev.Text == "" {
+		t.Fatal("form text is empty")
+	}
+}
+
 func TestNormalizeV2Interrupted(t *testing.T) {
 	raw := []byte(`{"id":"evt_8","type":"session.execution.interrupted","data":{"sessionID":"ses_1","reason":"user"}}`)
 	ev, ok := normalizeEvent(raw)

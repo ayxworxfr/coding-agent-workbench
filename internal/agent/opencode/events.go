@@ -14,6 +14,7 @@ const (
 	EventStatus       = "session.status"
 	EventRunError     = "session.error"
 	EventInterrupted  = "session.interrupted"
+	EventQuestion     = "question.asked"
 	EventStepFailed   = "step.failed"
 	EventPrompted     = "session.prompted"
 	EventMessageDone  = "message.done"

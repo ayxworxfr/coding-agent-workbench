@@ -216,9 +216,17 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 		ev.Type = EventPermission
 		ev.Permission = parseV2Permission(props)
 	case "question.asked", "question.v2.asked":
-		ev.Type = "question.asked"
+		ev.Type = EventQuestion
 		ev.Text = jsonText(props.raw("questions"))
 		ev.ID = props.str("id")
+	case "form.created":
+		form := props.obj("form")
+		ev.Type = EventQuestion
+		ev.ID = form.str("id")
+		if ev.SessionID == "" {
+			ev.SessionID = form.str("sessionID")
+		}
+		ev.Text = joined(form.str("title"), jsonText(form.raw("fields")))
 	case "session.idle":
 		ev.Type = EventIdle
 	case "session.status":

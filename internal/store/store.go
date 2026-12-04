@@ -17,34 +17,34 @@ import (
 var schema string
 
 type Session struct {
-	ID              int64
-	Platform        string
-	UserID          string
-	ChatID          string
-	ThreadID        string
-	KernelSessionID string
-	Workdir         string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID              int64     `json:"id"`
+	Platform        string    `json:"platform"`
+	UserID          string    `json:"user_id"`
+	ChatID          string    `json:"chat_id"`
+	ThreadID        string    `json:"thread_id"`
+	KernelSessionID string    `json:"kernel_session_id"`
+	Workdir         string    `json:"workdir"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 type Run struct {
-	ID        string
-	SessionID int64
-	Status    string
-	StartedAt time.Time
-	EndedAt   *time.Time
+	ID        string     `json:"id"`
+	SessionID int64      `json:"session_id"`
+	Status    string     `json:"status"`
+	StartedAt time.Time  `json:"started_at"`
+	EndedAt   *time.Time `json:"ended_at,omitempty"`
 }
 
 type Approval struct {
-	ID           string
-	RunID        string
-	PermissionID string
-	Tool         string
-	ArgsDigest   string
-	Status       string
-	CreatedAt    time.Time
-	ResolvedAt   *time.Time
+	ID           string     `json:"id"`
+	RunID        string     `json:"run_id"`
+	PermissionID string     `json:"permission_id"`
+	Tool         string     `json:"tool"`
+	ArgsDigest   string     `json:"args_digest"`
+	Status       string     `json:"status"`
+	CreatedAt    time.Time  `json:"created_at"`
+	ResolvedAt   *time.Time `json:"resolved_at,omitempty"`
 }
 
 type Store struct {

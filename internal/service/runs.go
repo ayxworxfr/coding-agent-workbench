@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
 )
@@ -198,6 +199,47 @@ func (s *Service) runTimeout(ctx context.Context, run *runState) {
 		_ = s.agent.Abort(abortCtx, kernelID)
 		cancel()
 		s.finishRun(ctx, run.session, run, "timeout", "执行超过 "+timeout.String()+"，已中止")
+	}
+}
+
+func (s *Service) handleQuestion(ctx context.Context, sess *sessionState, run *runState, ev agent.Event) {
+	sess.mu.Lock()
+	if sess.run != run || run.final {
+		sess.mu.Unlock()
+		return
+	}
+	run.tools = append(run.tools, &toolLine{Tool: "question", Input: truncate(ev.Text, 500), Status: "waiting"})
+	run.dirty = true
+	chat := domain.ChatRef{Platform: domain.Platform(sess.row.Platform), ChatID: sess.row.ChatID, ThreadID: sess.row.ThreadID}
+	sess.mu.Unlock()
+
+	ch, err := s.channel(chat.Platform)
+	if err == nil {
+		_, _ = ch.Send(ctx, chat, domain.Outbound{
+			Text:     "❓ Agent 请求交互输入，当前版本暂不支持自动回答。已取消该请求；请把需求写得更具体后重新发送。\n\n" + truncate(ev.Text, 800),
+			Markdown: true,
+		})
+	}
+
+	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	cancelErr := s.agent.CancelForm(cancelCtx, ev.SessionID, ev.ID)
+	cancel()
+
+	sess.mu.Lock()
+	if sess.run == run && !run.final {
+		for i := len(run.tools) - 1; i >= 0; i-- {
+			line := run.tools[i]
+			if line.Status == "waiting" && line.Tool == "question" {
+				line.Status = "denied"
+				line.Error = "当前版本不支持交互输入"
+				run.dirty = true
+				break
+			}
+		}
+	}
+	sess.mu.Unlock()
+	if cancelErr != nil {
+		s.log.Warn("cancel form failed", "run", run.id, "form", ev.ID, "error", cancelErr)
 	}
 }
 

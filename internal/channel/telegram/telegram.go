@@ -148,7 +148,7 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 	if _, err := b.api.Send(edit); err != nil {
 		return err
 	}
-	if msg.Approval == nil {
+	if msg.ClearKeyboard {
 		// Remove stale inline buttons after the approval is resolved. A
 		// "message is not modified" error is harmless here.
 		clear := tgbotapi.NewEditMessageReplyMarkup(chatID, messageID, tgbotapi.InlineKeyboardMarkup{

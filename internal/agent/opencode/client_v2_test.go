@@ -52,6 +52,8 @@ func TestV2ClientLifecycle(t *testing.T) {
 					{"type": "text", "text": "hello"},
 				}},
 			}})
+		case r.URL.Path == "/api/session/ses_1/form/form_1" && r.Method == http.MethodDelete:
+			writeTestJSON(w, map[string]any{"data": true})
 		case r.URL.Path == "/api/session/ses_1/permission/per_1/reply" && r.Method == http.MethodPost:
 			var body map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -86,6 +88,9 @@ func TestV2ClientLifecycle(t *testing.T) {
 	}
 	if err := c.Abort(ctx, "ses_1"); err != nil || !interrupted {
 		t.Fatalf("abort: %v", err)
+	}
+	if err := c.CancelForm(ctx, "ses_1", "form_1"); err != nil {
+		t.Fatalf("cancel form: %v", err)
 	}
 	msgs, err := c.Messages(ctx, "ses_1")
 	if err != nil || len(msgs) != 2 || msgs[1].Text != "hello" {

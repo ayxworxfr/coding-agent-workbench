@@ -360,6 +360,24 @@ type apiMessage struct {
 	} `json:"parts"`
 }
 
+func (c *Client) CancelForm(ctx context.Context, sessionID, formID string) error {
+	escapedSession, escapedForm := url.PathEscape(sessionID), url.PathEscape(formID)
+	if c.isV2() {
+		path := "/api/session/" + escapedSession + "/form/" + escapedForm
+		err := c.do(ctx, http.MethodDelete, path, nil, nil, nil)
+		if isNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	// 1.x calls the same concept a question.
+	err := c.do(ctx, http.MethodPost, "/question/"+escapedForm+"/reject", nil, nil, nil)
+	if isNotFound(err) {
+		return nil
+	}
+	return err
+}
+
 func (c *Client) Messages(ctx context.Context, sessionID string) ([]agent.Message, error) {
 	escaped := url.PathEscape(sessionID)
 	if c.isV2() {
@@ -387,8 +405,11 @@ func (c *Client) messagesV2(ctx context.Context, escapedSessionID string) ([]age
 	path := "/api/session/" + escapedSessionID + "/message"
 	var raw struct {
 		Data []struct {
-			Type    string `json:"type"`
-			Text    string `json:"text"`
+			Type string `json:"type"`
+			Text string `json:"text"`
+			Time struct {
+				Created float64 `json:"created"`
+			} `json:"time"`
 			Content []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
@@ -398,6 +419,9 @@ func (c *Client) messagesV2(ctx context.Context, escapedSessionID string) ([]age
 	if err := c.do(ctx, http.MethodGet, path, nil, nil, &raw); err != nil {
 		return nil, err
 	}
+	sort.SliceStable(raw.Data, func(i, j int) bool {
+		return raw.Data[i].Time.Created < raw.Data[j].Time.Created
+	})
 	out := make([]agent.Message, 0, len(raw.Data))
 	for _, m := range raw.Data {
 		text := m.Text
