@@ -339,29 +339,27 @@ func approvalKeyboard(id string) tgbotapi.InlineKeyboardMarkup {
 
 func formKeyboard(p domain.FormPrompt) tgbotapi.InlineKeyboardMarkup {
 	var rows [][]tgbotapi.InlineKeyboardButton
-	// With several fields the keyboard is one flat grid; number the options so
-	// they stay attached to the matching numbered field in the message text.
-	numbered := len(p.Fields) > 1
-	for fieldIndex, field := range p.Fields {
+	for _, field := range p.Fields {
 		for optionIndex, option := range field.Options {
 			label := option.Label
-			if numbered {
-				label = fmt.Sprintf("%d. %s", fieldIndex+1, label)
-			}
 			if option.Selected {
 				label = "✅ " + label
 			}
-			// Keep the button text within Telegram's limit after prefixes.
+			// Keep the button text within Telegram's limit after the prefix.
 			label = truncateRunes(label, 64)
-			data := fmt.Sprintf("fq:%s:%d:%d", p.ID, fieldIndex, optionIndex)
+			data := fmt.Sprintf("fq:%s:%d:%d", p.ID, field.Index, optionIndex)
 			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
 				tgbotapi.NewInlineKeyboardButtonData(label, data),
 			))
 		}
 	}
 	if p.SubmitAllowed {
+		label := p.SubmitLabel
+		if label == "" {
+			label = "提交"
+		}
 		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("提交", "fq:"+p.ID+":submit"),
+			tgbotapi.NewInlineKeyboardButtonData(label, "fq:"+p.ID+":submit"),
 		))
 	}
 	rows = append(rows, tgbotapi.NewInlineKeyboardRow(

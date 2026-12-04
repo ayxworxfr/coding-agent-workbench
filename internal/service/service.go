@@ -93,8 +93,10 @@ type pendingForm struct {
 	id       string
 	run      *runState
 	session  *sessionState
+	platform domain.Platform
 	form     agent.Form
 	answers  map[string]map[int]bool
+	step     int
 	message  domain.MessageRef
 	hasMsg   bool
 	created  time.Time

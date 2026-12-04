@@ -102,9 +102,16 @@ type FormPrompt struct {
 	ID            string
 	Fields        []FormFieldView
 	SubmitAllowed bool
+	// SubmitLabel is "提交" for a whole form, or "下一题" when a Telegram
+	// form is asked one field at a time. Channels fall back to "提交".
+	SubmitLabel string
 }
 
 type FormFieldView struct {
+	// Index is the field's position in the full kernel form. Channels put it
+	// in callback data because a sequential channel may display only one field
+	// while the service still needs the original index.
+	Index       int
 	Title       string
 	Description string
 	Required    bool

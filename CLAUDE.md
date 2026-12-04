@@ -153,8 +153,10 @@ Basic Auth, but it is still a local trust boundary.
   `formatMarkdown`, which escapes all model text and emits only supported HTML;
   images become 🖼 links.
   Telegram has no table entity: `table.go` renders tables as a bold header plus
-  bullet rows (two-column rows as `key：value`); do not wrap them in `<pre>`,
-  which makes the table look like a code block.
+  bullet rows (two-column rows as `key：value`; wider rows repeat each cell's
+  header label so a wrapped line keeps the column mapping). Tables without
+  outer pipes are detected from their separator row. Do not wrap tables in
+  `<pre>`, which makes the table look like a code block.
 - One active turn per `(platform,user,chat,thread)`. `handlePrompt` rejects a
   second prompt while `sess.run != nil`.
 - Session rows are unique on `(platform,user_id,chat_id,thread_id)`;
@@ -168,19 +170,23 @@ Basic Auth, but it is still a local trust boundary.
   64 bytes.
 - Forms are structured too: `Outbound.Form` carries field/option/selection
   views; callbacks carry the service-local form ID plus field/option indexes,
-  never option values. `pendingForm.resolved` plus removal from `s.forms`
-  prevents double replies. Supported field kinds are `string` with options,
-  `multiselect` with options, and `boolean` (rendered as Yes/No). Multiselect
-  toggles options and honors `minItems`/`maxItems`; its answer is an array of
-  option values, a boolean field's answer is a bool, and a string field's
-  answer is one option value. A single-field single-select form submits on the
-  first choice; a multiselect form always needs an explicit Submit, and a
-  multi-field form shows Submit only when every required field is ready.
-  Forms expire with `WORKBENCH_APPROVAL_TIMEOUT`, are invalidated when the run
-  finishes, and are cancelled when they cannot be rendered (text/number fields
-  without options, conditional/hidden fields, too many fields/options, or a
-  1.x kernel). Fields with options are rendered even when the kernel marks
-  them `custom: true`; the free-text custom path is not exposed yet. Legacy
+  never option values. `FormFieldView.Index` is the field's index in the full
+  kernel form; channels must put that value in callback data because Telegram
+  may display only one field at a time. `pendingForm.resolved` plus removal
+  from `s.forms` prevents double replies. Supported field kinds are `string`
+  with options, `multiselect` with options, and `boolean` (rendered as Yes/No).
+  Multiselect toggles options and honors `minItems`/`maxItems`; its answer is
+  an array of option values, a boolean field's answer is a bool, and a string
+  field's answer is one option value. Feishu renders every field on one card;
+  Telegram asks multi-field forms one field at a time, using `SubmitLabel`
+  "下一题" between fields and "提交" on the last one, and lets an optional
+  field be skipped. A single-field single-select form submits on the first
+  choice; a multiselect form always needs an explicit Submit. Forms expire
+  with `WORKBENCH_APPROVAL_TIMEOUT`, are invalidated when the run finishes,
+  and are cancelled when they cannot be rendered (text/number fields without
+  options, conditional/hidden fields, too many fields/options, or a 1.x
+  kernel). Fields with options are rendered even when the kernel marks them
+  `custom: true`; the free-text custom path is not exposed yet. Legacy
   `question.asked` events carry no structured fields and still take the
   auto-cancel path.
 - Feishu card updates produced while handling a `card.action.trigger` must be
@@ -206,8 +212,9 @@ Basic Auth, but it is still a local trust boundary.
 
 - `internal/service/service_test.go` uses a fake agent/channel and a real
   in-memory SQLite store; it covers prompt streaming, finish, approval resolve,
-  form selection/submit/timeout/invalidation, whitelist denial, `/stop`,
-  `/new`, and structured `buildOutbound` sections.
+  form selection/submit/timeout/invalidation, Telegram's one-field-at-a-time
+  sequence, whitelist denial, `/stop`, `/new`, and structured `buildOutbound`
+  sections.
 - `internal/agent/opencode` tests use `httptest`; `normalize_test.go` covers both
   permission generations and text/tool/idle events.
 - `internal/render` tests cover labels, icons and JSON tool-argument summaries.
@@ -217,8 +224,9 @@ Basic Auth, but it is still a local trust boundary.
   form callback parsing and returning the updated card in the callback
   response.
 - `internal/channel/telegram` tests cover approval and form callback data, the
-  two-row approval keyboard, form keyboards, Markdown→HTML conversion
-  (headings, rules, fences, links, tables), and token redaction.
+  two-row approval keyboard, form keyboards and submit labels, Markdown→HTML
+  conversion (headings, rules, fences, links, tables including headerless and
+  no-outer-pipe forms), and token redaction.
 - Run `go test -race ./...` before finishing concurrency changes. The test suite
   must not require network, a bot token or a running OpenCode.
 - If the OpenCode event/endpoint shape changes, update `normalize.go`,

@@ -95,14 +95,20 @@ func (f *fakeAgent) Stream(context.Context) <-chan agent.Event                 {
 type callbackMarkerKey struct{}
 
 type fakeChannel struct {
-	mu      sync.Mutex
-	sent    []domain.Outbound
-	updated []domain.Outbound
-	markers []bool
-	nextID  int
+	platform domain.Platform
+	mu       sync.Mutex
+	sent     []domain.Outbound
+	updated  []domain.Outbound
+	markers  []bool
+	nextID   int
 }
 
-func (f *fakeChannel) Name() domain.Platform { return domain.PlatformFeishu }
+func (f *fakeChannel) Name() domain.Platform {
+	if f.platform != "" {
+		return f.platform
+	}
+	return domain.PlatformFeishu
+}
 func (f *fakeChannel) Run(ctx context.Context, _ domain.Handler) error {
 	<-ctx.Done()
 	return ctx.Err()
@@ -163,6 +169,11 @@ func (f *fakeChannel) lastUpdatedMsg() domain.Outbound {
 
 func newTestService(t *testing.T) (*Service, *fakeAgent, *fakeChannel, context.Context) {
 	t.Helper()
+	return newTestServiceForPlatform(t, domain.PlatformFeishu)
+}
+
+func newTestServiceForPlatform(t *testing.T, platform domain.Platform) (*Service, *fakeAgent, *fakeChannel, context.Context) {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "wb.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -174,10 +185,11 @@ func newTestService(t *testing.T) (*Service, *fakeAgent, *fakeChannel, context.C
 			ApprovalTimeout: 2 * time.Second,
 			RunTimeout:      0,
 		},
-		Feishu: config.Feishu{AllowedOpenIDs: []string{"ou_1"}},
+		Feishu:   config.Feishu{AllowedOpenIDs: []string{"ou_1"}},
+		Telegram: config.Telegram{AllowedUserIDs: []int64{123}},
 	}
 	fa := &fakeAgent{stream: make(chan agent.Event, 32)}
-	fc := &fakeChannel{}
+	fc := &fakeChannel{platform: platform}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc := New(cfg, log, st, fa, fc)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -186,6 +198,31 @@ func newTestService(t *testing.T) (*Service, *fakeAgent, *fakeChannel, context.C
 		_ = st.Close()
 	})
 	return svc, fa, fc, ctx
+}
+
+func telegramInbound(text string) domain.Inbound {
+	return domain.Inbound{
+		Kind:      domain.InboundMessage,
+		Platform:  domain.PlatformTelegram,
+		EventID:   fmt.Sprintf("tgevt-%d", time.Now().UnixNano()),
+		UserID:    "123",
+		ChatID:    "123",
+		MessageID: "tmsg_1",
+		Text:      text,
+	}
+}
+
+func telegramFormAction(id string, field, option int, action domain.FormAction) domain.Inbound {
+	return domain.Inbound{
+		Kind:     domain.InboundForm,
+		Platform: domain.PlatformTelegram,
+		EventID:  fmt.Sprintf("tgform-%d-%d-%s-%d", field, option, action, time.Now().UnixNano()),
+		UserID:   "123",
+		ChatID:   "123",
+		Form: &domain.FormChoice{
+			FormID: id, FieldIndex: field, OptionIndex: option, Action: action,
+		},
+	}
 }
 
 func inbound(text string) domain.Inbound {
@@ -608,6 +645,97 @@ func TestMultiselectFormToggleAndSubmit(t *testing.T) {
 	values, ok := fa.replies[0].Answer["style"].([]string)
 	if !ok || len(values) != 1 || values[0] != "b" {
 		t.Fatalf("answer = %+v", fa.replies[0].Answer)
+	}
+}
+
+func TestTelegramFormAsksFieldsOneAtATime(t *testing.T) {
+	svc, fa, fc, ctx := newTestServiceForPlatform(t, domain.PlatformTelegram)
+	if err := svc.Handle(ctx, telegramInbound("ask")); err != nil {
+		t.Fatal(err)
+	}
+	form := agent.Form{
+		ID: "frm_seq", SessionID: "ses_1", Title: "Questions",
+		Fields: []agent.FormField{
+			{Key: "q0", Title: "下一步意图", Type: "string", Required: true, Options: []agent.FormOption{
+				{Value: "a1", Label: "A1"}, {Value: "a2", Label: "A2"},
+			}},
+			{Key: "q1", Title: "回复风格", Type: "multiselect", Required: true, Options: []agent.FormOption{
+				{Value: "b1", Label: "B1"}, {Value: "b2", Label: "B2"},
+			}},
+		},
+	}
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+
+	first := fc.lastSent()
+	if first.Form == nil || len(first.Form.Fields) != 1 {
+		t.Fatalf("first prompt = %+v", first.Form)
+	}
+	if first.Form.Fields[0].Title != "下一步意图" || first.Form.Fields[0].Index != 0 {
+		t.Fatalf("first field = %+v", first.Form.Fields[0])
+	}
+	if first.Form.SubmitAllowed || first.Form.SubmitLabel != "下一题" {
+		t.Fatalf("first submit = %+v", first.Form)
+	}
+	if strings.Contains(first.Text, "回复风格") {
+		t.Fatalf("second field leaked into the first step: %q", first.Text)
+	}
+	id := first.Form.ID
+
+	if err := svc.Handle(ctx, telegramFormAction(id, 0, 0, domain.FormChoose)); err != nil {
+		t.Fatal(err)
+	}
+	answered := fc.lastUpdatedMsg().Form
+	if answered == nil || len(answered.Fields) != 1 || !answered.Fields[0].Options[0].Selected {
+		t.Fatalf("answered first field = %+v", answered)
+	}
+	if !answered.SubmitAllowed || answered.SubmitLabel != "下一题" {
+		t.Fatalf("first field submit = %+v", answered)
+	}
+	fa.mu.Lock()
+	if len(fa.replies) != 0 {
+		t.Fatalf("telegram must not submit before the last field: %+v", fa.replies)
+	}
+	fa.mu.Unlock()
+
+	if err := svc.Handle(ctx, telegramFormAction(id, 0, 0, domain.FormSubmit)); err != nil {
+		t.Fatal(err)
+	}
+	second := fc.lastUpdatedMsg().Form
+	if second == nil || len(second.Fields) != 1 {
+		t.Fatalf("second prompt = %+v", second)
+	}
+	if second.Fields[0].Title != "回复风格" || second.Fields[0].Index != 1 || !second.Fields[0].Multiple {
+		t.Fatalf("second field = %+v", second.Fields[0])
+	}
+	if second.SubmitAllowed || second.SubmitLabel != "提交" {
+		t.Fatalf("second submit before answer = %+v", second)
+	}
+	if strings.Contains(fc.lastUpdatedMsg().Text, "下一步意图") {
+		t.Fatalf("first field leaked into the second step: %q", fc.lastUpdatedMsg().Text)
+	}
+
+	if err := svc.Handle(ctx, telegramFormAction(id, 1, 0, domain.FormChoose)); err != nil {
+		t.Fatal(err)
+	}
+	last := fc.lastUpdatedMsg().Form
+	if last == nil || !last.Fields[0].Options[0].Selected || !last.SubmitAllowed || last.SubmitLabel != "提交" {
+		t.Fatalf("last field = %+v", last)
+	}
+
+	if err := svc.Handle(ctx, telegramFormAction(id, 0, 0, domain.FormSubmit)); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	if len(fa.replies) != 1 {
+		t.Fatalf("replies = %+v", fa.replies)
+	}
+	if fa.replies[0].Answer["q0"] != "a1" {
+		t.Fatalf("q0 = %+v", fa.replies[0].Answer)
+	}
+	values, ok := fa.replies[0].Answer["q1"].([]string)
+	if !ok || len(values) != 1 || values[0] != "b1" {
+		t.Fatalf("q1 = %+v", fa.replies[0].Answer)
 	}
 }
 

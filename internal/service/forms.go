@@ -81,12 +81,13 @@ func (s *Service) requestForm(ctx context.Context, sess *sessionState, run *runS
 	}
 	id := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	pending := &pendingForm{
-		id:      id,
-		run:     run,
-		session: sess,
-		form:    form,
-		answers: make(map[string]map[int]bool, len(form.Fields)),
-		created: time.Now(),
+		id:       id,
+		run:      run,
+		session:  sess,
+		platform: domain.Platform(sess.row.Platform),
+		form:     form,
+		answers:  make(map[string]map[int]bool, len(form.Fields)),
+		created:  time.Now(),
 	}
 
 	sess.mu.Lock()
@@ -152,6 +153,12 @@ func (s *Service) formMessage(p *pendingForm) (domain.MessageRef, bool) {
 	s.formsMu.Lock()
 	defer s.formsMu.Unlock()
 	return p.message, p.hasMsg
+}
+
+func (s *Service) formStep(p *pendingForm) int {
+	s.formsMu.Lock()
+	defer s.formsMu.Unlock()
+	return p.step
 }
 
 func (s *Service) dropForm(p *pendingForm) {
@@ -220,11 +227,18 @@ func (s *Service) handleFormChoice(ctx context.Context, in domain.Inbound) error
 		s.send(ctx, in, "只有发起任务的用户可以操作表单。")
 		return nil
 	}
+	if choice.Action == domain.FormChoose && s.sequentialForm(p) && choice.FieldIndex != s.formStep(p) {
+		s.send(ctx, in, "本题已翻页，请使用当前问题下的按钮。")
+		return nil
+	}
 
 	switch choice.Action {
 	case domain.FormCancel:
 		return s.cancelFormChoice(ctx, in, p)
 	case domain.FormSubmit:
+		if s.sequentialForm(p) {
+			return s.advanceFormStep(ctx, in, p)
+		}
 		return s.submitFormChoice(ctx, in, p, -1, -1)
 	case domain.FormChoose:
 		if choice.FieldIndex < 0 || choice.FieldIndex >= len(p.form.Fields) {
@@ -285,6 +299,42 @@ func (s *Service) applyFormChoice(p *pendingForm, fieldIndex, optionIndex int) (
 		p.answers[field.Key] = map[int]bool{optionIndex: true}
 	}
 	return s.formPendingOutbound(p), ""
+}
+
+// sequentialForm asks Telegram users one field at a time. A single inline
+// keyboard can show only one group of options cleanly, so multi-field forms
+// become a short sequence instead of one crowded keyboard.
+func (s *Service) sequentialForm(p *pendingForm) bool {
+	return p.platform == domain.PlatformTelegram && len(p.form.Fields) > 1
+}
+
+// advanceFormStep records the current field and edits the message to show the
+// next one. The last step submits the whole form.
+func (s *Service) advanceFormStep(ctx context.Context, in domain.Inbound, p *pendingForm) error {
+	s.formsMu.Lock()
+	if p.resolved || s.forms[p.id] != p {
+		s.formsMu.Unlock()
+		s.send(ctx, in, "表单已处理或已过期。")
+		return nil
+	}
+	if p.step >= len(p.form.Fields)-1 {
+		s.formsMu.Unlock()
+		return s.submitFormChoice(ctx, in, p, -1, -1)
+	}
+	field := p.form.Fields[p.step]
+	if field.Required && !fieldReady(p, field) {
+		s.formsMu.Unlock()
+		s.send(ctx, in, "请先完成本题。")
+		return nil
+	}
+	p.step++
+	out := s.formPendingOutbound(p)
+	s.formsMu.Unlock()
+
+	if ref, hasMsg := s.formMessage(p); hasMsg {
+		s.update(ctx, ref, out)
+	}
+	return nil
 }
 
 func (s *Service) submitFormChoice(ctx context.Context, in domain.Inbound, p *pendingForm, fieldIndex, optionIndex int) error {
@@ -470,10 +520,10 @@ func (s *Service) formPendingOutbound(p *pendingForm) domain.Outbound {
 	return domain.Outbound{
 		Title:    "❓ " + firstNonEmpty(p.form.Title, "需要确认"),
 		Tone:     domain.ToneWarning,
-		Text:     formBody(p),
-		Footer:   formFooter(p, s.cfg.Workbench.ApprovalTimeout),
+		Text:     s.formBody(p),
+		Footer:   s.formFooter(p, s.cfg.Workbench.ApprovalTimeout),
 		Markdown: true,
-		Form:     formPrompt(p),
+		Form:     s.formPrompt(p),
 	}
 }
 
@@ -487,28 +537,53 @@ func resolvedFormOutbound(_ *pendingForm, title string, tone domain.Tone, text s
 	}
 }
 
-func formPrompt(p *pendingForm) *domain.FormPrompt {
+func (s *Service) formPrompt(p *pendingForm) *domain.FormPrompt {
+	if s.sequentialForm(p) {
+		field := p.form.Fields[p.step]
+		last := p.step == len(p.form.Fields)-1
+		ready := fieldReady(p, field)
+		prompt := &domain.FormPrompt{
+			ID:          p.id,
+			Fields:      []domain.FormFieldView{formFieldView(p, p.step, field)},
+			SubmitLabel: "下一题",
+		}
+		if last {
+			prompt.SubmitLabel = "提交"
+			prompt.SubmitAllowed = formReady(p)
+		} else {
+			// An optional field can be skipped; a required one needs an answer.
+			prompt.SubmitAllowed = ready || !field.Required
+		}
+		return prompt
+	}
+
 	prompt := &domain.FormPrompt{
 		ID:            p.id,
 		SubmitAllowed: !formAutoSubmits(p) && formReady(p),
+		SubmitLabel:   "提交",
 	}
-	for _, field := range p.form.Fields {
-		view := domain.FormFieldView{
-			Title:       formFieldTitle(field),
-			Description: field.Description,
-			Required:    field.Required,
-			Multiple:    fieldMultiple(field),
-		}
-		selected := p.answers[field.Key]
-		for i, option := range field.Options {
-			view.Options = append(view.Options, domain.FormOptionView{
-				Label:    option.Label,
-				Selected: selected[i],
-			})
-		}
-		prompt.Fields = append(prompt.Fields, view)
+	for i, field := range p.form.Fields {
+		prompt.Fields = append(prompt.Fields, formFieldView(p, i, field))
 	}
 	return prompt
+}
+
+func formFieldView(p *pendingForm, index int, field agent.FormField) domain.FormFieldView {
+	view := domain.FormFieldView{
+		Index:       index,
+		Title:       formFieldTitle(field),
+		Description: field.Description,
+		Required:    field.Required,
+		Multiple:    fieldMultiple(field),
+	}
+	selected := p.answers[field.Key]
+	for i, option := range field.Options {
+		view.Options = append(view.Options, domain.FormOptionView{
+			Label:    option.Label,
+			Selected: selected[i],
+		})
+	}
+	return view
 }
 
 // formAutoSubmits reports whether clicking one option settles the whole form.
@@ -517,16 +592,17 @@ func formAutoSubmits(p *pendingForm) bool {
 	return len(p.form.Fields) == 1 && !fieldMultiple(p.form.Fields[0])
 }
 
-func formBody(p *pendingForm) string {
+func (s *Service) formBody(p *pendingForm) string {
+	fields := p.form.Fields
+	if s.sequentialForm(p) {
+		fields = fields[p.step : p.step+1]
+	}
 	var b strings.Builder
-	for i, field := range p.form.Fields {
+	for i, field := range fields {
 		if i > 0 {
 			b.WriteString("\n\n")
 		}
 		b.WriteString("**")
-		if len(p.form.Fields) > 1 {
-			fmt.Fprintf(&b, "%d. ", i+1)
-		}
 		b.WriteString(formFieldTitle(field))
 		b.WriteString("**")
 		if fieldMultiple(field) {
@@ -581,21 +657,39 @@ func formFieldTitle(field agent.FormField) string {
 	return "请选择"
 }
 
-func formFooter(p *pendingForm, timeout time.Duration) string {
+func (s *Service) formFooter(p *pendingForm, timeout time.Duration) string {
 	limit := ""
 	if timeout > 0 {
 		limit = "请在 " + timeout.String() + " 内处理，超时将自动取消"
 	}
 	hint := ""
-	switch {
-	case len(p.form.Fields) == 1 && !fieldMultiple(p.form.Fields[0]):
-		hint = "请选择一个选项"
-	case !formReady(p):
-		hint = "请完成所有必填项"
-	case len(p.form.Fields) == 1:
-		hint = "可多选，确认后提交"
-	default:
-		hint = "确认无误后提交"
+	if s.sequentialForm(p) {
+		field := p.form.Fields[p.step]
+		last := p.step == len(p.form.Fields)-1
+		switch {
+		case last && !formReady(p):
+			hint = "请完成本题后提交"
+		case last:
+			hint = "确认无误后提交"
+		case !fieldReady(p, field):
+			hint = "请完成本题后继续"
+		case fieldMultiple(field):
+			hint = "可多选，选好后点下一题"
+		default:
+			hint = "选好后点下一题"
+		}
+		hint = fmt.Sprintf("第 %d/%d 题；%s", p.step+1, len(p.form.Fields), hint)
+	} else {
+		switch {
+		case len(p.form.Fields) == 1 && !fieldMultiple(p.form.Fields[0]):
+			hint = "请选择一个选项"
+		case !formReady(p):
+			hint = "请完成所有必填项"
+		case len(p.form.Fields) == 1:
+			hint = "可多选，确认后提交"
+		default:
+			hint = "确认无误后提交"
+		}
 	}
 	if limit == "" {
 		return hint
@@ -605,17 +699,24 @@ func formFooter(p *pendingForm, timeout time.Duration) string {
 
 func formReady(p *pendingForm) bool {
 	for _, field := range p.form.Fields {
-		selected := p.answers[field.Key]
-		need := field.MinItems
-		if field.Required && need < 1 {
-			need = 1
-		}
-		if len(selected) < need {
+		if !fieldReady(p, field) {
 			return false
 		}
-		if field.MaxItems > 0 && len(selected) > field.MaxItems {
-			return false
-		}
+	}
+	return true
+}
+
+func fieldReady(p *pendingForm, field agent.FormField) bool {
+	selected := p.answers[field.Key]
+	need := field.MinItems
+	if field.Required && need < 1 {
+		need = 1
+	}
+	if len(selected) < need {
+		return false
+	}
+	if field.MaxItems > 0 && len(selected) > field.MaxItems {
+		return false
 	}
 	return true
 }

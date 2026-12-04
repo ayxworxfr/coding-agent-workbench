@@ -165,7 +165,7 @@ func actionButtonColumn(label, kind string, value map[string]string) cardColumn 
 // three-column layout, so each button gets its own row.
 func formSection(p domain.FormPrompt) []cardElement {
 	var out []cardElement
-	for fieldIndex, field := range p.Fields {
+	for _, field := range p.Fields {
 		title := strings.TrimSpace(field.Title)
 		if title == "" {
 			title = "请选择"
@@ -187,7 +187,7 @@ func formSection(p domain.FormPrompt) []cardElement {
 			}
 			value := map[string]string{
 				"f":  p.ID,
-				"fi": strconv.Itoa(fieldIndex),
+				"fi": strconv.Itoa(field.Index),
 				"oi": strconv.Itoa(optionIndex),
 			}
 			out = append(out, cardElement{
@@ -199,7 +199,11 @@ func formSection(p domain.FormPrompt) []cardElement {
 
 	actions := make([]cardColumn, 0, 2)
 	if p.SubmitAllowed {
-		actions = append(actions, actionButtonColumn("提交", "primary", map[string]string{"f": p.ID, "act": "submit"}))
+		submitLabel := p.SubmitLabel
+		if submitLabel == "" {
+			submitLabel = "提交"
+		}
+		actions = append(actions, actionButtonColumn(submitLabel, "primary", map[string]string{"f": p.ID, "act": "submit"}))
 	}
 	actions = append(actions, actionButtonColumn("取消", "danger", map[string]string{"f": p.ID, "act": "cancel"}))
 	out = append(out, cardElement{Tag: "column_set", FlexMode: "bisect", Columns: actions})

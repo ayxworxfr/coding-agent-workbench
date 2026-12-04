@@ -86,26 +86,24 @@ func TestFormKeyboard(t *testing.T) {
 	}
 }
 
-func TestFormKeyboardNumbersMultiFieldOptions(t *testing.T) {
+func TestFormKeyboardUsesSubmitLabel(t *testing.T) {
 	kb := formKeyboard(domain.FormPrompt{
 		ID:            "abc123",
 		SubmitAllowed: true,
-		Fields: []domain.FormFieldView{
-			{Title: "下一步意图", Options: []domain.FormOptionView{{Label: "测试表单"}}},
-			{Title: "回复风格", Multiple: true, Options: []domain.FormOptionView{{Label: "简洁", Selected: true}}},
-		},
+		SubmitLabel:   "下一题",
+		Fields: []domain.FormFieldView{{
+			Title:   "下一步意图",
+			Options: []domain.FormOptionView{{Label: "测试表单"}},
+		}},
 	})
-	if len(kb.InlineKeyboard) != 4 {
+	if len(kb.InlineKeyboard) != 3 {
 		t.Fatalf("rows = %d", len(kb.InlineKeyboard))
 	}
-	if got := kb.InlineKeyboard[0][0].Text; got != "1. 测试表单" {
-		t.Fatalf("first field option = %q", got)
+	if got := kb.InlineKeyboard[0][0].Text; got != "测试表单" {
+		t.Fatalf("option label = %q", got)
 	}
-	if got := kb.InlineKeyboard[1][0].Text; got != "✅ 2. 简洁" {
-		t.Fatalf("second field option = %q", got)
-	}
-	if data := kb.InlineKeyboard[1][0].CallbackData; data == nil || *data != "fq:abc123:1:0" {
-		t.Fatalf("second field callback = %v", data)
+	if got := kb.InlineKeyboard[1][0].Text; got != "下一题" {
+		t.Fatalf("submit label = %q", got)
 	}
 }
 
