@@ -129,7 +129,9 @@ jobs:
       - name: checksums
         run: |
           cd dist
-          sha256sum *.tar.gz *.zip > checksums.txt
+          shopt -s nullglob
+          files=( *.tar.gz *.zip )
+          sha256sum "${files[@]}" > checksums.txt
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
