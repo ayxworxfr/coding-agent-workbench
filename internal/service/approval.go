@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"time"
 
@@ -22,7 +24,7 @@ func (s *Service) requestApproval(ctx context.Context, sess *sessionState, run *
 		sess.mu.Unlock()
 		return
 	}
-	run.tools = append(run.tools, &toolLine{Tool: firstNonEmpty(perm.Tool, "tool"), Input: perm.Summary, Status: "waiting"})
+	run.tools = append(run.tools, &toolLine{CallID: perm.CallID, Tool: firstNonEmpty(perm.Tool, "tool"), Input: perm.Summary, Status: "waiting"})
 	run.dirty = true
 	chat := domain.ChatRef{Platform: domain.Platform(sess.row.Platform), ChatID: sess.row.ChatID, ThreadID: sess.row.ThreadID}
 	sess.mu.Unlock()
@@ -32,7 +34,7 @@ func (s *Service) requestApproval(ctx context.Context, sess *sessionState, run *
 		RunID:        run.id,
 		PermissionID: perm.ID,
 		Tool:         perm.Tool,
-		ArgsDigest:   perm.Summary,
+		ArgsDigest:   digest(perm.Summary),
 		Status:       "pending",
 		CreatedAt:    time.Now(),
 	}); err != nil {
@@ -132,6 +134,10 @@ func (s *Service) handleApproval(ctx context.Context, in domain.Inbound) error {
 			return nil
 		}
 		s.log.Warn("resolve permission failed", "approval", p.id, "error", err)
+		s.approvalsMu.Lock()
+		p.resolved = false
+		s.approvals[p.id] = p
+		s.approvalsMu.Unlock()
 		s.send(ctx, in, "审批提交失败: "+err.Error())
 		return nil
 	}
@@ -146,7 +152,7 @@ func (s *Service) handleApproval(ctx context.Context, in domain.Inbound) error {
 
 	p.session.mu.Lock()
 	if p.run != nil {
-		markWaitingTool(p.run, status, "")
+		markWaitingTool(p.run, p.perm.CallID, status, "")
 	}
 	p.session.mu.Unlock()
 
@@ -176,7 +182,7 @@ func (s *Service) expireApproval(p *pendingApproval) {
 
 	p.session.mu.Lock()
 	if p.run != nil {
-		markWaitingTool(p.run, "denied", "审批超时")
+		markWaitingTool(p.run, p.perm.CallID, "denied", "审批超时")
 	}
 	p.session.mu.Unlock()
 
@@ -187,7 +193,12 @@ func (s *Service) expireApproval(p *pendingApproval) {
 	}
 }
 
-func markWaitingTool(run *runState, status, errText string) {
+func digest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func markWaitingTool(run *runState, callID, status, errText string) {
 	switch status {
 	case "approved":
 		status = "done"
@@ -197,6 +208,9 @@ func markWaitingTool(run *runState, status, errText string) {
 	for i := len(run.tools) - 1; i >= 0; i-- {
 		line := run.tools[i]
 		if line.Status != "waiting" {
+			continue
+		}
+		if callID != "" && line.CallID != "" && line.CallID != callID {
 			continue
 		}
 		line.Status = status

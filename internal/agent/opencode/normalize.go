@@ -268,6 +268,7 @@ func parseLegacyPermission(props object) *agent.Permission {
 	p := &agent.Permission{
 		ID:        props.str("id"),
 		SessionID: props.str("sessionID"),
+		CallID:    props.obj("tool").str("callID"),
 		Action:    props.str("permission"),
 		Tool:      props.str("permission"),
 		Patterns:  stringSlice(props.raw("patterns")),
@@ -279,9 +280,11 @@ func parseLegacyPermission(props object) *agent.Permission {
 }
 
 func parseV2Permission(props object) *agent.Permission {
+	source := props.obj("source")
 	p := &agent.Permission{
 		ID:        props.str("id"),
 		SessionID: props.str("sessionID"),
+		CallID:    source.str("id"),
 		Action:    props.str("action"),
 		Tool:      props.str("action"),
 		Patterns:  stringSlice(props.raw("resources")),

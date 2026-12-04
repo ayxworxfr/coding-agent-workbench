@@ -35,6 +35,7 @@ const (
 type Permission struct {
 	ID        string
 	SessionID string
+	CallID    string
 	Tool      string
 	Action    string
 	Summary   string

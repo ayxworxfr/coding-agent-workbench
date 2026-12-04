@@ -21,15 +21,21 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 	}
 
 	sess.mu.Lock()
-	if sess.run != nil {
+	if sess.run != nil || sess.starting {
 		sess.mu.Unlock()
 		s.send(ctx, in, "上一轮还在执行。先发送 /stop，或等待完成。")
 		return nil
 	}
+	sess.starting = true
 	sessionID := sess.row.ID
 	kernelID := sess.row.KernelSessionID
 	workdir := sess.row.Workdir
 	sess.mu.Unlock()
+	defer func() {
+		sess.mu.Lock()
+		sess.starting = false
+		sess.mu.Unlock()
+	}()
 
 	if kernelID == "" {
 		created, err := s.agent.CreateSession(ctx, titleFor(in, text), workdir)
@@ -55,7 +61,7 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 	}
 	if err := s.store.CreateRun(ctx, store.Run{
 		ID:        run.id,
-		SessionID: sess.row.ID,
+		SessionID: sessionID,
 		Status:    "running",
 		StartedAt: run.started,
 	}); err != nil {

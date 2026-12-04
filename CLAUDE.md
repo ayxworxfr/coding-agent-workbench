@@ -29,6 +29,12 @@ make opencode-serve       # run ./bin/opencode with OPENCODE_SERVER_PASSWORD fro
 scripts/fetch-opencode.sh [asset] [outdir]  # explicit asset, used by release CI
 ```
 
+VS Code: `.vscode/launch.json` has a debug config that loads `.env`, a
+current-package test config, and an opt-in `TestOpenCodeEndToEnd` config.
+`.vscode/tasks.json` mirrors `build`, `test`, `test-race`, `lint`, `run`,
+`opencode: fetch` and `opencode: serve`. `.vscode/settings.json` defaults the
+Go test command to `-race` and excludes generated directories.
+
 CI is `.github/workflows/ci.yml` (gofmt, vet, test -race, build). Release is
 `.github/workflows/release.yml` on `v*` tags; it builds the workbench matrix,
 downloads the matching OpenCode asset, verifies SHA256, packages both binaries

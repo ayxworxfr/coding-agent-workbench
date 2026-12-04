@@ -20,13 +20,14 @@ import (
 )
 
 type Bot struct {
-	appID     string
-	appSecret string
-	api       *lark.Client
-	log       *slog.Logger
+	appID          string
+	appSecret      string
+	requireMention bool
+	api            *lark.Client
+	log            *slog.Logger
 }
 
-func New(appID, appSecret string, log *slog.Logger) (*Bot, error) {
+func New(appID, appSecret string, requireMention bool, log *slog.Logger) (*Bot, error) {
 	if appID == "" || appSecret == "" {
 		return nil, errors.New("feishu app id/secret is empty")
 	}
@@ -34,7 +35,7 @@ func New(appID, appSecret string, log *slog.Logger) (*Bot, error) {
 		log = slog.Default()
 	}
 	api := lark.NewClient(appID, appSecret, lark.WithLogLevel(larkcore.LogLevelWarn))
-	return &Bot{appID: appID, appSecret: appSecret, api: api, log: log}, nil
+	return &Bot{appID: appID, appSecret: appSecret, requireMention: requireMention, api: api, log: log}, nil
 }
 
 func (b *Bot) Name() domain.Platform { return domain.PlatformFeishu }
@@ -70,6 +71,9 @@ func (b *Bot) onMessage(ctx context.Context, handler domain.Handler, event *lark
 		return nil
 	}
 	if event.Event.Sender.SenderType != nil && *event.Event.Sender.SenderType == "bot" {
+		return nil
+	}
+	if b.requireMention && msg.ChatType != nil && *msg.ChatType == "group" && len(msg.Mentions) == 0 {
 		return nil
 	}
 	openID := ""

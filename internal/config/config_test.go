@@ -23,6 +23,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Agent.BaseURL != "http://127.0.0.1:4096" {
 		t.Fatalf("agent base = %q", cfg.Agent.BaseURL)
 	}
+	if !cfg.Feishu.RequireMention {
+		t.Fatal("FEISHU_REQUIRE_MENTION should default to true")
+	}
 }
 
 func TestLoadRejectsPartialFeishu(t *testing.T) {

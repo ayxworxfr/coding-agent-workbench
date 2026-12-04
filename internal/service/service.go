@@ -35,9 +35,10 @@ type Service struct {
 }
 
 type sessionState struct {
-	mu  sync.Mutex
-	row store.Session
-	run *runState
+	mu       sync.Mutex
+	row      store.Session
+	run      *runState
+	starting bool
 }
 
 type runState struct {

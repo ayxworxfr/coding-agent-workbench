@@ -58,7 +58,7 @@ func run() error {
 
 	var channels []domain.Channel
 	if cfg.Feishu.Enabled() {
-		ch, err := feishu.New(cfg.Feishu.AppID, cfg.Feishu.AppSecret, log)
+		ch, err := feishu.New(cfg.Feishu.AppID, cfg.Feishu.AppSecret, cfg.Feishu.RequireMention, log)
 		if err != nil {
 			return err
 		}
@@ -91,6 +91,8 @@ func run() error {
 	case err := <-apiErr:
 		if err != nil {
 			log.Error("http api stopped", "error", err)
+			svc.Close()
+			return err
 		}
 	}
 

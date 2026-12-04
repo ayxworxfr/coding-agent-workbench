@@ -33,6 +33,7 @@ type Feishu struct {
 	AppID          string
 	AppSecret      string
 	AllowedOpenIDs []string
+	RequireMention bool
 }
 
 func (f Feishu) Enabled() bool { return f.AppID != "" && f.AppSecret != "" }
@@ -76,6 +77,7 @@ func Load() (Config, error) {
 			AppID:          env("FEISHU_APP_ID", ""),
 			AppSecret:      env("FEISHU_APP_SECRET", ""),
 			AllowedOpenIDs: envList("FEISHU_ALLOWED_OPEN_IDS"),
+			RequireMention: envBool("FEISHU_REQUIRE_MENTION", true),
 		},
 		Telegram: Telegram{
 			BotToken: env("TELEGRAM_BOT_TOKEN", ""),
@@ -101,6 +103,9 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("resolve WORKBENCH_WORKDIR: %w", err)
 	}
 	cfg.Workbench.Workdir = abs
+	if err := os.MkdirAll(abs, 0o750); err != nil {
+		return Config{}, fmt.Errorf("create WORKBENCH_WORKDIR %s: %w", abs, err)
+	}
 
 	if raw := env("TELEGRAM_ALLOWED_USER_IDS", ""); raw != "" {
 		for _, part := range strings.Split(raw, ",") {
@@ -193,6 +198,18 @@ func envList(key string) []string {
 		}
 	}
 	return out
+}
+
+func envBool(key string, fallback bool) bool {
+	raw := strings.ToLower(env(key, ""))
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }
 
 func envDuration(key string, fallback time.Duration) time.Duration {

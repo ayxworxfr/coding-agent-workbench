@@ -30,7 +30,7 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			return nil
 		}
 		sess.mu.Lock()
-		if sess.run != nil {
+		if sess.run != nil || sess.starting {
 			sess.mu.Unlock()
 			s.send(ctx, in, "当前任务还在执行，先 /stop。")
 			return nil
@@ -49,9 +49,14 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 		}
 		sess.mu.Lock()
 		run := sess.run
+		starting := sess.starting
 		sess.mu.Unlock()
 		if run == nil {
-			s.send(ctx, in, "当前没有执行中的任务。")
+			if starting {
+				s.send(ctx, in, "任务正在启动，稍后再发送 /stop。")
+			} else {
+				s.send(ctx, in, "当前没有执行中的任务。")
+			}
 			return nil
 		}
 		s.stopRun(ctx, sess, run)
@@ -68,6 +73,8 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 		status := "空闲"
 		if run != nil {
 			status = run.status
+		} else if sess.starting {
+			status = "启动中"
 		}
 		sess.mu.Unlock()
 		s.send(ctx, in, fmt.Sprintf("平台: %s\n会话 ID: %d\n内核会话: %s\n工作目录: %s\n任务: %s",
@@ -94,7 +101,7 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			return nil
 		}
 		sess.mu.Lock()
-		if sess.run != nil {
+		if sess.run != nil || sess.starting {
 			sess.mu.Unlock()
 			s.send(ctx, in, "当前任务还在执行，先 /stop。")
 			return nil

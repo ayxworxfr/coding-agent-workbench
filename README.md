@@ -81,6 +81,7 @@ curl -s http://127.0.0.1:8090/readyz
 | `WORKBENCH_RUN_TIMEOUT` | 单轮超时，默认 `30m` |
 | `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书企业自建应用 |
 | `FEISHU_ALLOWED_OPEN_IDS` | 允许的飞书用户 `open_id`，逗号分隔 |
+| `FEISHU_REQUIRE_MENTION` | 群聊里是否必须 @机器人，默认 `true` |
 | `TELEGRAM_BOT_TOKEN` | BotFather 给的 token |
 | `TELEGRAM_ALLOWED_USER_IDS` | 允许的 Telegram 数字用户 ID，逗号分隔 |
 | `OPENCODE_BASE_URL` | 内核地址，默认 `http://127.0.0.1:4096` |
@@ -146,6 +147,17 @@ OPENCODE_MODEL=deepseek/deepseek-flash
 
 `OPENCODE_MODEL` 留空时使用内核当前默认模型；`make run` 启动后可通过
 `GET /api/v1/providers` 查看可用模型。
+
+## VS Code
+
+仓库自带 `.vscode`，用 VS Code 打开仓库根目录即可：
+
+- 推荐扩展：Go、Makefile Tools、YAML、GitHub Actions、EditorConfig。
+- `F5` 选择 **Workbench: debug**，会用 `.env` 启动控制面（先 `make opencode-serve` 把内核跑起来）。
+- **Workbench: test current package** 调试当前包的测试；**Workbench: test service E2E** 需要内核已启动，会真实调用一次模型。
+- `Cmd+Shift+P` → **Tasks: Run Task**：`build`、`test`、`test-race`、`lint`、`run`、`opencode: serve`。
+
+`.vscode/settings.json` 默认 `go test -race`、保存时 gofmt、排除 `bin/`、`data/`、`dist/`。`.env` 不会被提交，也不会出现在搜索结果里。
 
 ## 部署
 

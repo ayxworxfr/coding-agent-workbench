@@ -1,0 +1,46 @@
+{
+  "go.useLanguageServer": true,
+  "go.toolsManagement.autoUpdate": true,
+  "go.formatTool": "gofmt",
+  "go.testFlags": ["-race"],
+  "go.testTimeout": "120s",
+  "go.coverOnSingleTest": true,
+  "go.lintOnSave": "package",
+  "go.vetOnSave": "package",
+  "gopls": {
+    "ui.semanticTokens": true,
+    "ui.completion.usePlaceholders": true
+  },
+  "[go]": {
+    "editor.defaultFormatter": "golang.go",
+    "editor.formatOnSave": true,
+    "editor.codeActionsOnSave": {
+      "source.organizeImports": "explicit"
+    },
+    "editor.insertSpaces": false
+  },
+  "[json]": {
+    "editor.tabSize": 2,
+    "editor.insertSpaces": true
+  },
+  "[yaml]": {
+    "editor.tabSize": 2,
+    "editor.insertSpaces": true
+  },
+  "files.eol": "\n",
+  "files.insertFinalNewline": true,
+  "files.trimTrailingWhitespace": true,
+  "files.exclude": {
+    "**/.git": true,
+    "bin": true,
+    "data": true,
+    "dist": true
+  },
+  "search.exclude": {
+    "**/.git": true,
+    "bin": true,
+    "data": true,
+    "dist": true,
+    "go.sum": true
+  }
+}
