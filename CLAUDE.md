@@ -96,7 +96,8 @@ The pinned kernel is `v2.4.4`. The adapter probes the generation at startup
 - Form reply: `POST /api/session/{id}/form/{formID}/reply` body
   `{answer:{fieldKey: value}}` -> 204. `value` is a string for a string option
   field, an array of option values for a multiselect field, or a bool for a
-  boolean field. Cancel: `DELETE /api/session/{id}/form/{formID}`.
+  boolean field. List pending forms: `GET /api/session/{id}/form` ->
+  `{data:[form,...]}`. Cancel: `DELETE /api/session/{id}/form/{formID}`.
 - Events: `GET /api/event`, SSE. Each `data:` frame is
   `{id,type,data}`. Relevant types: `session.text.delta`,
   `session.text.ended`, `session.tool.input.started` (carries `name`),
@@ -197,6 +198,13 @@ Basic Auth, but it is still a local trust boundary.
   value installed by `onCardAction`; PATCH remains for updates outside a
   callback (timeout, run finished, stream updates). This applies to form and
   approval cards alike.
+- Kernel turns can outlive their workbench run: canceling a stale form may
+  let a queued prompt continue and create a new form after the run was already
+  closed. That ownerless form blocks the whole session, and the next prompt
+  sits at "processing" forever. `Start` interrupts the kernel sessions of
+  runs reset at startup, and `handlePrompt` calls `PendingForms` before every
+  prompt; when forms exist it interrupts the stale turn and cancels each one
+  before prompting.
 - Unauthorized users get their own ID in a reply; an empty whitelist denies
   everyone. Never silently accept an unknown sender.
 - Inbound event IDs are deduped in `processed_events`; Telegram uses
@@ -213,8 +221,8 @@ Basic Auth, but it is still a local trust boundary.
 - `internal/service/service_test.go` uses a fake agent/channel and a real
   in-memory SQLite store; it covers prompt streaming, finish, approval resolve,
   form selection/submit/timeout/invalidation, Telegram's one-field-at-a-time
-  sequence, whitelist denial, `/stop`, `/new`, and structured `buildOutbound`
-  sections.
+  sequence, clearing orphan kernel forms on start and before a prompt,
+  whitelist denial, `/stop`, `/new`, and structured `buildOutbound` sections.
 - `internal/agent/opencode` tests use `httptest`; `normalize_test.go` covers both
   permission generations and text/tool/idle events.
 - `internal/render` tests cover labels, icons and JSON tool-argument summaries.
