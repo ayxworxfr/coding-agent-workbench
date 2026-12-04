@@ -171,9 +171,11 @@ Basic Auth, but it is still a local trust boundary.
   prevents double replies. A single-field form submits on the first choice; a
   multi-field form shows Submit only when every required field is selected.
   Forms expire with `WORKBENCH_APPROVAL_TIMEOUT`, are invalidated when the run
-  finishes, and are cancelled when they cannot be rendered (non-option fields,
-  too many fields/options, or a 1.x kernel). Legacy `question.asked` events
-  carry no structured fields and still take the auto-cancel path.
+  finishes, and are cancelled when they cannot be rendered (fields without
+  options, conditional/hidden fields, too many fields/options, or a 1.x kernel).
+  Fields with options are rendered even when the kernel marks them `custom:
+  true`; the free-text custom path is not exposed yet. Legacy `question.asked`
+  events carry no structured fields and still take the auto-cancel path.
 - Unauthorized users get their own ID in a reply; an empty whitelist denies
   everyone. Never silently accept an unknown sender.
 - Inbound event IDs are deduped in `processed_events`; Telegram uses

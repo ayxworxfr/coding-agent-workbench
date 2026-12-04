@@ -33,7 +33,10 @@ func formSupported(form agent.Form) bool {
 			return false
 		}
 		seenKeys[field.Key] = true
-		if field.Type != "string" || field.Custom || field.Conditional || field.Hidden {
+		// The question tool marks option fields custom=true so clients may
+		// offer a free-text answer in addition to the suggestions. We still
+		// render the options as buttons; the custom path is not exposed yet.
+		if field.Type != "string" || field.Conditional || field.Hidden {
 			return false
 		}
 		if len(field.Options) == 0 || len(field.Options) > maxFormOptions {

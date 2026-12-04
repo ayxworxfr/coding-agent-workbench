@@ -444,6 +444,52 @@ func TestMultiFieldFormSelectionAndSubmit(t *testing.T) {
 	}
 }
 
+func TestCustomOptionFormIsSupported(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("ask")); err != nil {
+		t.Fatal(err)
+	}
+	form := agent.Form{
+		ID: "frm_custom", SessionID: "ses_1", Title: "Questions",
+		Fields: []agent.FormField{
+			{Key: "q0", Title: "任务类型", Description: "你今天想让我帮你做哪类事情？", Type: "string", Required: true, Custom: true, Options: []agent.FormOption{
+				{Value: "写代码 / 改功能", Label: "写代码 / 改功能"},
+				{Value: "看代码 / 理清逻辑", Label: "看代码 / 理清逻辑"},
+			}},
+			{Key: "q1", Title: "协作风格", Description: "你希望我用哪种方式跟你配合？", Type: "string", Required: true, Custom: true, Options: []agent.FormOption{
+				{Value: "直接动手（推荐）", Label: "直接动手（推荐）"},
+				{Value: "先给方案再执行", Label: "先给方案再执行"},
+			}},
+		},
+	}
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+
+	sent := fc.lastSent()
+	if sent.Form == nil || len(sent.Form.Fields) != 2 {
+		t.Fatalf("custom option form was not rendered: %+v", sent.Form)
+	}
+	id := sent.Form.ID
+	if err := svc.Handle(ctx, formChoice(id, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, formChoice(id, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	submit := domain.Inbound{
+		Kind: domain.InboundForm, Platform: domain.PlatformFeishu, EventID: "custom-submit",
+		UserID: "ou_1", ChatID: "chat_1",
+		Form: &domain.FormChoice{FormID: id, Action: domain.FormSubmit},
+	}
+	if err := svc.Handle(ctx, submit); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	if len(fa.replies) != 1 || fa.replies[0].Answer["q0"] != "写代码 / 改功能" || fa.replies[0].Answer["q1"] != "先给方案再执行" {
+		t.Fatalf("replies = %+v", fa.replies)
+	}
+}
+
 func TestUnsupportedFormIsCancelled(t *testing.T) {
 	svc, fa, fc, ctx := newTestService(t)
 	if err := svc.Handle(ctx, inbound("ask")); err != nil {
