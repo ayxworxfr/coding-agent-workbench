@@ -205,7 +205,7 @@ make opencode    # 下载并校验当前平台 OpenCode
 
 推 `v*` tag 会触发 `.github/workflows/release.yml`：
 
-- 矩阵构建 Linux（glibc/musl）、macOS、Windows × amd64/arm64。
+- 矩阵构建 Linux（glibc）和 macOS 的 amd64/arm64；musl 与 Windows 条目保留在 workflow 中但默认注释。
 - 每个包内包含 `workbench`、匹配平台的 `opencode`、README、配置样例、systemd unit 和 OpenCode LICENSE。
 - 生成 `checksums.txt` 并发布到 GitHub Release。
 

@@ -27,16 +27,18 @@ jobs:
             asset: opencode-linux-arm64.tar.gz
             suffix: ""
             ext: ""
-          - goos: linux
-            goarch: amd64
-            asset: opencode-linux-x64-musl.tar.gz
-            suffix: "-musl"
-            ext: ""
-          - goos: linux
-            goarch: arm64
-            asset: opencode-linux-arm64-musl.tar.gz
-            suffix: "-musl"
-            ext: ""
+          # musl variants are disabled for now; uncomment to publish Alpine
+          # builds again.
+          # - goos: linux
+          #   goarch: amd64
+          #   asset: opencode-linux-x64-musl.tar.gz
+          #   suffix: "-musl"
+          #   ext: ""
+          # - goos: linux
+          #   goarch: arm64
+          #   asset: opencode-linux-arm64-musl.tar.gz
+          #   suffix: "-musl"
+          #   ext: ""
           - goos: darwin
             goarch: amd64
             asset: opencode-darwin-x64.zip
@@ -47,16 +49,18 @@ jobs:
             asset: opencode-darwin-arm64.zip
             suffix: ""
             ext: ""
-          - goos: windows
-            goarch: amd64
-            asset: opencode-windows-x64.zip
-            suffix: ""
-            ext: ".exe"
-          - goos: windows
-            goarch: arm64
-            asset: opencode-windows-arm64.zip
-            suffix: ""
-            ext: ".exe"
+          # Windows builds are disabled for now; uncomment when Windows
+          # packaging is supported again.
+          # - goos: windows
+          #   goarch: amd64
+          #   asset: opencode-windows-x64.zip
+          #   suffix: ""
+          #   ext: ".exe"
+          # - goos: windows
+          #   goarch: arm64
+          #   asset: opencode-windows-arm64.zip
+          #   suffix: ""
+          #   ext: ".exe"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
