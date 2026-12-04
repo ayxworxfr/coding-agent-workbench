@@ -11,6 +11,7 @@ var (
 	headingRe  = regexp.MustCompile(`^\s{0,3}(#{1,6})([^#\s].*)$`)
 	taskItemRe = regexp.MustCompile(`^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$`)
 	setextH1Re = regexp.MustCompile(`^\s{0,3}=+\s*$`)
+	imageRe    = regexp.MustCompile(`!\[([^\]\n]*)\]\(([^)\s]+)\)`)
 )
 
 // adaptMarkdown normalizes common Markdown for Feishu Card 2.0 rich text.
@@ -48,6 +49,9 @@ func adaptMarkdown(input string) string {
 			fenceMark = mark
 			continue
 		}
+
+		line = rewriteImages(line)
+		trimmed = strings.TrimSpace(line)
 
 		if render.IsHorizontalRule(trimmed) {
 			out = ensureBlank(out)
@@ -118,4 +122,49 @@ func collapseBlank(lines []string) string {
 		out = out[:len(out)-1]
 	}
 	return strings.Join(out, "\n")
+}
+
+// rewriteImages turns Markdown images into links outside inline code. Feishu
+// Card 2.0 treats the URL in ![alt](url) as an image key and rejects external
+// URLs, which fails the whole card update; a link keeps the information.
+func rewriteImages(line string) string {
+	if !strings.Contains(line, "![") {
+		return line
+	}
+	var b strings.Builder
+	start := 0
+	inCode := false
+	for i := 0; i < len(line); i++ {
+		if line[i] != '`' {
+			continue
+		}
+		if inCode {
+			b.WriteString(line[start:i])
+		} else {
+			b.WriteString(replaceImageLinks(line[start:i]))
+		}
+		b.WriteByte('`')
+		inCode = !inCode
+		start = i + 1
+	}
+	if inCode {
+		b.WriteString(line[start:])
+	} else {
+		b.WriteString(replaceImageLinks(line[start:]))
+	}
+	return b.String()
+}
+
+func replaceImageLinks(s string) string {
+	return imageRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := imageRe.FindStringSubmatch(m)
+		if sub == nil {
+			return m
+		}
+		alt := strings.TrimSpace(sub[1])
+		if alt == "" {
+			alt = "图片"
+		}
+		return "🖼 [" + alt + "](" + sub[2] + ")"
+	})
 }

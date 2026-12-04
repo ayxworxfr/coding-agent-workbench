@@ -12,6 +12,16 @@ func TestFormatTextEscapesHTML(t *testing.T) {
 	}
 }
 
+func TestFormatTableDoesNotLookLikeCode(t *testing.T) {
+	got := formatText("| 名称 | 状态 |\n| --- | --- |\n| 构建 | 成功 |")
+	if strings.Contains(got, "<pre>") || strings.Contains(got, "<code>") {
+		t.Fatalf("table should not render as a code block: %q", got)
+	}
+	if strings.Contains(got, "---") {
+		t.Fatalf("separator row leaked into output: %q", got)
+	}
+}
+
 func TestFormatMarkdown(t *testing.T) {
 	cases := []struct {
 		name string
@@ -23,10 +33,14 @@ func TestFormatMarkdown(t *testing.T) {
 		{"bold and italic", "**粗体** 和 *斜体*", []string{"<b>粗体</b>", "<i>斜体</i>"}},
 		{"inline code", "执行 `go test`", []string{"<code>go test</code>"}},
 		{"link", "[飞书](https://open.feishu.cn)", []string{`<a href="https://open.feishu.cn">飞书</a>`}},
+		{"image", "![示例](https://example.com/pic.png)", []string{`🖼 <a href="https://example.com/pic.png">示例</a>`}},
 		{"fence", "```go\nfmt.Println(\"<x>\")\n```", []string{`<pre><code class="language-go">`, "&lt;x&gt;", "</code></pre>"}},
 		{"unclosed fence", "```go\nfmt.Println", []string{"</code></pre>"}},
 		{"task", "- [x] 完成\n- [ ] 未完成", []string{"☑ 完成", "☐ 未完成"}},
-		{"table", "| a | b |\n|---|---|\n| 1 | 2 |", []string{"<pre>", "| 1 | 2 |", "</pre>"}},
+		{"table", "| 名称 | 状态 |\n|---|---|\n| 构建 | 成功 |", []string{"<b>名称 · 状态</b>", "• <b>构建</b>：成功"}},
+		{"wide table", "| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |", []string{"<b>a · b · c</b>", "• <b>1</b> · 2 · 3"}},
+		{"table with code span", "| `a|b` | c |\n|---|---|\n| x | y |", []string{"<b><code>a|b</code> · c</b>"}},
+		{"table escaped pipe", "| a\\|b | c |\n|---|---|\n| x | y |", []string{"<b>a|b · c</b>"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

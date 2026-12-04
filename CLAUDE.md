@@ -139,8 +139,14 @@ Basic Auth, but it is still a local trust boundary.
 - Feishu Markdown must pass through `adaptMarkdown`: `---` becomes `<hr>`,
   headings get a space after the hashes, task items become ☑/☐, tables get
   blank-line padding, and an unclosed streaming fence is closed for display.
+  Markdown images `![alt](url)` become links because Card 2.0 treats the URL as
+  an image key and rejects external image URLs, failing the whole card update.
   Code fences are left intact. Telegram output must pass through
-  `formatMarkdown`, which escapes all model text and emits only supported HTML.
+  `formatMarkdown`, which escapes all model text and emits only supported HTML;
+  images become 🖼 links.
+  Telegram has no table entity: `table.go` renders tables as a bold header plus
+  bullet rows (two-column rows as `key：value`); do not wrap them in `<pre>`,
+  which makes the table look like a code block.
 - One active turn per `(platform,user,chat,thread)`. `handlePrompt` rejects a
   second prompt while `sess.run != nil`.
 - Session rows are unique on `(platform,user_id,chat_id,thread_id)`;

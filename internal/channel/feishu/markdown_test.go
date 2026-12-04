@@ -17,6 +17,10 @@ func TestAdaptMarkdown(t *testing.T) {
 		{"task list", "- [x] done\n- [ ] todo", []string{"- ☑ done", "- ☐ todo"}, nil},
 		{"fence keeps rule", "```go\n---\n```", []string{"---"}, []string{"<hr>"}},
 		{"unclosed fence", "```go\nfmt.Println", []string{"```"}, nil},
+		{"image becomes link", "![示例](https://example.com/pic.png)", []string{"🖼 [示例](https://example.com/pic.png)"}, []string{"![示例]"}},
+		{"image without alt", "![](https://example.com/pic.png)", []string{"🖼 [图片](https://example.com/pic.png)"}, nil},
+		{"image in code span", "`![示例](https://example.com/pic.png)`", []string{"`![示例](https://example.com/pic.png)`"}, nil},
+		{"image in fence", "```\n![示例](https://example.com/pic.png)\n```", []string{"![示例](https://example.com/pic.png)"}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

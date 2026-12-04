@@ -33,7 +33,7 @@ flowchart LR
 - 飞书和 Telegram 双入口，各自独立会话，互不串上下文。
 - 流式文本；按状态显示标题（执行中 / 已完成 / 失败 / 超时 / 已停止），飞书用不同卡片颜色区分。
 - 正文、工具调用、审批、用时按区域分开；工具调用显示中文名称、关键参数和状态图标，最多展示最近 6 条。
-- 飞书 Markdown 适配：`---` 转 `<hr>`、标题补空格、任务列表转 ☑/☐、表格前后留空、流式未闭合代码块自动收口；Telegram 把 Markdown 转成 HTML，代码块、表格、链接和任务列表都能正常显示。
+- 飞书 Markdown 适配：`---` 转 `<hr>`、标题补空格、任务列表转 ☑/☐、表格前后留空、流式未闭合代码块自动收口；Telegram 把 Markdown 转成 HTML，代码块、链接和任务列表都能正常显示，表格转成表头加列表行。
 - 工具审批：允许一次 / 总是允许 / 拒绝；超时自动拒绝。是否弹出审批由 OpenCode 的权限规则决定；默认 `build` agent 允许大多数工具，需要更严格时在 OpenCode 侧配置 `permissions`。
 - `/stop` 中断当前轮，`/new` 重置内核会话，`/cwd` 切换工作目录。
 - 重启后把未完成任务标记为 aborted，不伪造“仍在运行”。
@@ -107,7 +107,7 @@ curl -s http://127.0.0.1:8090/readyz
 飞书消息统一用 Card 2.0 渲染，流式更新走 `PATCH /open-apis/im/v1/messages/{id}`。卡片结构：
 
 - `header`：状态标题，执行中蓝色、完成绿色、需要审批橙色、失败红色、停止灰色。
-- 正文：助手 Markdown，经过飞书适配（分隔线、标题、任务列表、表格、代码块）。
+- 正文：助手 Markdown，经过飞书适配（分隔线、标题、任务列表、表格、代码块；`![alt](url)` 转成链接，避免飞书把外部图片 URL 当成 image key 后拒绝整张卡片）。
 - 工具区：`<hr>` 后显示工具名称、参数摘要和状态；只保留最近 6 条，更多时提示剩余数量。
 - 审批区：单独的 Markdown 说明加三列按钮；审批完成后原卡片会被替换，按钮消失。
 - 页脚：用时等辅助信息，小字斜体显示。
@@ -120,7 +120,7 @@ curl -s http://127.0.0.1:8090/readyz
 2. 填入 `TELEGRAM_BOT_TOKEN`。
 3. 首次私聊机器人会收到“未授权”及数字用户 ID，加入 `TELEGRAM_ALLOWED_USER_IDS`，重启。
 
-Telegram 消息用 HTML 模式渲染：标题加粗、代码块用 `<pre><code>`、表格放在等宽块里、任务列表转 ☑/☐、分隔线转 `────────`，其余文本全部转义，避免模型输出破坏 HTML。审批键盘分两行：第一行「允许一次 / 拒绝」，第二行「总是允许」。
+Telegram 消息用 HTML 模式渲染：标题加粗、代码块用 `<pre><code>`、任务列表转 ☑/☐、分隔线转 `────────`，图片 `![alt](url)` 转成 🖼 链接，其余文本全部转义，避免模型输出破坏 HTML。Telegram 没有表格实体，表格会转成「加粗表头 + 每行一个条目」：两列表格按 `键：值` 展示，多列表格用 `·` 分隔，避免塞进代码块后看起来像代码。审批键盘分两行：第一行「允许一次 / 拒绝」，第二行「总是允许」。
 
 Telegram 连接失败不会让整个进程退出：控制面会记录警告并每 5 秒重试，连接成功后才开始长轮询；飞书和 HTTP API 不受影响。SDK 的错误日志会脱敏 `bot<token>`，不会把 token 写进日志。中国大陆网络通常需要给进程设置 `HTTPS_PROXY`，`.env` 里已给出本机示例。
 
@@ -228,6 +228,7 @@ GET /api/v1/providers
 - **飞书没反应**：看日志是否有 `feishu websocket ready`；确认应用版本已发布、事件订阅是长连接、机器人被拉进群；确认发送者在白名单。
 - **Telegram 一直 401/409**：token 错误，或同一个 bot 还有另一个进程在 `getUpdates`。同一 token 只能有一个长轮询消费者。
 - **Telegram 连接 EOF/超时**：需要出站代理。确认 `HTTPS_PROXY` 对 workbench 进程可见（`make run` 会读取 `.env`）；日志里的 `telegram connect failed; retrying` 不会影响飞书。
+- **飞书报 `card contains invalid image keys`**：卡片 Markdown 只接受上传后的 `image_key`，外部图片 URL 会被拒绝。workbench 已把 `![alt](url)` 转成链接；如果仍出现，检查模型是否输出了原始 `<img>` 标签。
 - **审批按钮点了没反应**：确认飞书卡片回调 `card.action.trigger` 已订阅；Telegram 回调数据只包含短审批 ID，过期后会提示“审批已过期”。
 - **消息更新太频繁/429**：把 `WORKBENCH_STREAM_INTERVAL` 调到 `2s` 或 `3s`。
 - **任务卡住**：`/status` 看状态，`/stop` 中断；内核日志在 `opencode serve` 的终端或 systemd journal 里。

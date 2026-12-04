@@ -14,6 +14,7 @@ const maxBodyRunes = 3000
 
 var (
 	codeSpanRe    = regexp.MustCompile("`([^`\\n]+)`")
+	imageRe       = regexp.MustCompile(`!\[([^\]\n]*)\]\(([^)\s]+)\)`)
 	linkRe        = regexp.MustCompile(`\[([^\]\n]+)\]\(([^)\s]+)\)`)
 	boldRe        = regexp.MustCompile(`\*\*([^*\n]+)\*\*`)
 	strikeRe      = regexp.MustCompile(`~~([^~\n]+)~~`)
@@ -119,9 +120,10 @@ func renderMarkdown(s string) string {
 		if len(table) == 0 {
 			return
 		}
-		b.WriteString("<pre>")
-		b.WriteString(html.EscapeString(strings.Join(table, "\n")))
-		b.WriteString("</pre>\n")
+		if rendered := renderTable(parseTable(table)); rendered != "" {
+			b.WriteString(rendered)
+			b.WriteByte('\n')
+		}
 		table = nil
 	}
 
@@ -257,6 +259,17 @@ func inline(s string) string {
 
 	s = codeSpanRe.ReplaceAllStringFunc(s, func(m string) string {
 		return add("<code>" + html.EscapeString(m[1:len(m)-1]) + "</code>")
+	})
+	s = imageRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := imageRe.FindStringSubmatch(m)
+		if sub == nil {
+			return m
+		}
+		alt := strings.TrimSpace(sub[1])
+		if alt == "" {
+			alt = "图片"
+		}
+		return add(`🖼 <a href="` + html.EscapeString(sub[2]) + `">` + html.EscapeString(alt) + `</a>`)
 	})
 	s = linkRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := linkRe.FindStringSubmatch(m)
