@@ -1,0 +1,21 @@
+package opencode
+
+// Kernel event names. OpenCode 1.x emits message.part.* plus session.next.*;
+// 2.x keeps both and adds the permission.v2 family. The adapter accepts all of
+// them and normalizes to the small set below.
+const (
+	EventTextDelta    = "text.delta"
+	EventText         = "text"
+	EventToolCalled   = "tool.called"
+	EventToolSuccess  = "tool.success"
+	EventToolFailed   = "tool.failed"
+	EventPermission   = "permission.asked"
+	EventIdle         = "session.idle"
+	EventStatus       = "session.status"
+	EventRunError     = "session.error"
+	EventInterrupted  = "session.interrupted"
+	EventStepFailed   = "step.failed"
+	EventPrompted     = "session.prompted"
+	EventMessageDone  = "message.done"
+	EventSessionReady = "session.ready"
+)

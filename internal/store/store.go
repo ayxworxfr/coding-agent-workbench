@@ -1,0 +1,264 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schema string
+
+type Session struct {
+	ID              int64
+	Platform        string
+	UserID          string
+	ChatID          string
+	ThreadID        string
+	KernelSessionID string
+	Workdir         string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+type Run struct {
+	ID        string
+	SessionID int64
+	Status    string
+	StartedAt time.Time
+	EndedAt   *time.Time
+}
+
+type Approval struct {
+	ID           string
+	RunID        string
+	PermissionID string
+	Tool         string
+	ArgsDigest   string
+	Status       string
+	CreatedAt    time.Time
+	ResolvedAt   *time.Time
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(path string) (*Store, error) {
+	if path == "" {
+		path = "./data/workbench.db"
+	}
+	dsn := path
+	if path != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			return nil, fmt.Errorf("create database directory: %w", err)
+		}
+		dsn = "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// SQLite serializes writers; one connection avoids SQLITE_BUSY storms and
+	// keeps in-memory test databases consistent.
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) GetOrCreateSession(ctx context.Context, platform, userID, chatID, threadID, workdir string) (Session, error) {
+	now := time.Now().Unix()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO sessions (platform, user_id, chat_id, thread_id, workdir, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (platform, user_id, chat_id, thread_id)
+		DO UPDATE SET
+			updated_at = excluded.updated_at,
+			workdir = CASE WHEN sessions.workdir = '' THEN excluded.workdir ELSE sessions.workdir END`,
+		platform, userID, chatID, threadID, workdir, now, now)
+	if err != nil {
+		return Session{}, fmt.Errorf("upsert session: %w", err)
+	}
+	return s.getSession(ctx, platform, userID, chatID, threadID)
+}
+
+func (s *Store) GetSessionByKernelID(ctx context.Context, kernelID string) (Session, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, workdir, created_at, updated_at
+		FROM sessions WHERE kernel_session_id = ? LIMIT 1`, kernelID)
+	return scanSession(row)
+}
+
+func (s *Store) getSession(ctx context.Context, platform, userID, chatID, threadID string) (Session, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, workdir, created_at, updated_at
+		FROM sessions
+		WHERE platform = ? AND user_id = ? AND chat_id = ? AND thread_id = ?`,
+		platform, userID, chatID, threadID)
+	return scanSession(row)
+}
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSession(row scanner) (Session, error) {
+	var out Session
+	var created, updated int64
+	err := row.Scan(&out.ID, &out.Platform, &out.UserID, &out.ChatID, &out.ThreadID,
+		&out.KernelSessionID, &out.Workdir, &created, &updated)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Session{}, err
+		}
+		return Session{}, fmt.Errorf("scan session: %w", err)
+	}
+	out.CreatedAt = time.Unix(created, 0)
+	out.UpdatedAt = time.Unix(updated, 0)
+	return out, nil
+}
+
+func (s *Store) SetKernelSession(ctx context.Context, id int64, kernelID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET kernel_session_id = ?, updated_at = ? WHERE id = ?`,
+		kernelID, time.Now().Unix(), id)
+	return err
+}
+
+func (s *Store) ClearKernelSession(ctx context.Context, id int64) error {
+	return s.SetKernelSession(ctx, id, "")
+}
+
+func (s *Store) SetWorkdir(ctx context.Context, id int64, workdir string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET workdir = ?, kernel_session_id = '', updated_at = ? WHERE id = ?`,
+		workdir, time.Now().Unix(), id)
+	return err
+}
+
+func (s *Store) CreateRun(ctx context.Context, run Run) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO runs (id, session_id, status, started_at) VALUES (?, ?, ?, ?)`,
+		run.ID, run.SessionID, run.Status, run.StartedAt.Unix())
+	if err != nil {
+		return fmt.Errorf("create run: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) FinishRun(ctx context.Context, id, status string) error {
+	now := time.Now().Unix()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE runs SET status = ?, ended_at = ? WHERE id = ?`, status, now, id)
+	if err != nil {
+		return fmt.Errorf("finish run: %w", err)
+	}
+	return nil
+}
+
+// ResetRunningRuns marks runs left over from a previous process as aborted.
+// The kernel may still be executing, but the service can no longer render it.
+func (s *Store) ResetRunningRuns(ctx context.Context) (int64, error) {
+	now := time.Now().Unix()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE runs SET status = 'aborted', ended_at = ? WHERE status IN ('pending', 'running')`, now)
+	if err != nil {
+		return 0, fmt.Errorf("reset running runs: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+func (s *Store) CreateApproval(ctx context.Context, a Approval) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO approvals (id, run_id, permission_id, tool, args_digest, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.RunID, a.PermissionID, a.Tool, a.ArgsDigest, a.Status, a.CreatedAt.Unix())
+	if err != nil {
+		return fmt.Errorf("create approval: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ResolveApproval(ctx context.Context, id, status string) error {
+	now := time.Now().Unix()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE approvals SET status = ?, resolved_at = ? WHERE id = ?`, status, now, id)
+	if err != nil {
+		return fmt.Errorf("resolve approval: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, run_id, permission_id, tool, args_digest, status, created_at, resolved_at
+		FROM approvals WHERE id = ?`, id)
+	var out Approval
+	var created int64
+	var resolved sql.NullInt64
+	if err := row.Scan(&out.ID, &out.RunID, &out.PermissionID, &out.Tool, &out.ArgsDigest, &out.Status, &created, &resolved); err != nil {
+		return Approval{}, err
+	}
+	out.CreatedAt = time.Unix(created, 0)
+	if resolved.Valid {
+		t := time.Unix(resolved.Int64, 0)
+		out.ResolvedAt = &t
+	}
+	return out, nil
+}
+
+// MarkEventProcessed returns true when the event is new. Channel retries are
+// common (Feishu long-connection redelivery, Telegram polling), so dedupe is
+// durable rather than in-memory.
+func (s *Store) MarkEventProcessed(ctx context.Context, platform, eventID string) (bool, error) {
+	if eventID == "" {
+		return true, nil
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO processed_events (platform, event_id, created_at) VALUES (?, ?, ?)`,
+		platform, eventID, time.Now().Unix())
+	if err != nil {
+		return false, fmt.Errorf("mark event processed: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *Store) ListSessions(ctx context.Context, limit int) ([]Session, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, workdir, created_at, updated_at
+		FROM sessions ORDER BY updated_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Session
+	for rows.Next() {
+		s, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}

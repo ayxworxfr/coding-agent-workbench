@@ -1,0 +1,134 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  OPENCODE_VERSION: v2.4.4
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            asset: opencode-linux-x64.tar.gz
+            suffix: ""
+            ext: ""
+          - goos: linux
+            goarch: arm64
+            asset: opencode-linux-arm64.tar.gz
+            suffix: ""
+            ext: ""
+          - goos: linux
+            goarch: amd64
+            asset: opencode-linux-x64-musl.tar.gz
+            suffix: "-musl"
+            ext: ""
+          - goos: linux
+            goarch: arm64
+            asset: opencode-linux-arm64-musl.tar.gz
+            suffix: "-musl"
+            ext: ""
+          - goos: darwin
+            goarch: amd64
+            asset: opencode-darwin-x64.zip
+            suffix: ""
+            ext: ""
+          - goos: darwin
+            goarch: arm64
+            asset: opencode-darwin-arm64.zip
+            suffix: ""
+            ext: ""
+          - goos: windows
+            goarch: amd64
+            asset: opencode-windows-x64.zip
+            suffix: ""
+            ext: ".exe"
+          - goos: windows
+            goarch: arm64
+            asset: opencode-windows-arm64.zip
+            suffix: ""
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: build workbench
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w \
+              -X main.version=${GITHUB_REF_NAME} \
+              -X main.commit=${GITHUB_SHA::7} \
+              -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -o "dist/workbench${EXT}" ./cmd/workbench
+      - name: fetch opencode
+        env:
+          ASSET: ${{ matrix.asset }}
+          OUT: dist/opencode
+        run: |
+          chmod +x scripts/fetch-opencode.sh
+          scripts/fetch-opencode.sh "$ASSET" "$OUT"
+      - name: package
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          SUFFIX: ${{ matrix.suffix }}
+          EXT: ${{ matrix.ext }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          name="workbench-${GITHUB_REF_NAME}-${GOOS}-${GOARCH}${SUFFIX}"
+          pkg="dist/pkg/${name}"
+          mkdir -p "$pkg"
+          cp "dist/workbench${EXT}" "$pkg/"
+          cp "dist/opencode/opencode${EXT}" "$pkg/"
+          cp dist/opencode/OPENCODE_LICENSE "$pkg/" 2>/dev/null || true
+          cp README.md THIRD_PARTY_NOTICES.md .env.example "$pkg/"
+          cp deploy/workbench.env.example "$pkg/"
+          mkdir -p "$pkg/systemd"
+          cp deploy/systemd/workbench.service deploy/systemd/opencode.service "$pkg/systemd/"
+          if [ "$GOOS" = "windows" ]; then
+            (cd dist/pkg && zip -qr "../${name}.zip" "$name")
+          else
+            tar -czf "dist/${name}.tar.gz" -C dist/pkg "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }}
+          path: dist/workbench-*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.zip > checksums.txt
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

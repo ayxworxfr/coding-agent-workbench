@@ -1,0 +1,316 @@
+package opencode
+
+import (
+	"encoding/json"
+	"strings"
+
+	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
+)
+
+type object map[string]json.RawMessage
+
+func parseObject(raw json.RawMessage) object {
+	if len(raw) == 0 || string(raw) == "null" {
+		return object{}
+	}
+	var out object
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return object{}
+	}
+	return out
+}
+
+func (o object) raw(key string) json.RawMessage { return o[key] }
+
+func (o object) str(key string) string {
+	var s string
+	_ = json.Unmarshal(o[key], &s)
+	return s
+}
+
+func (o object) obj(key string) object { return parseObject(o[key]) }
+
+func (o object) number(key string) float64 {
+	var n float64
+	_ = json.Unmarshal(o[key], &n)
+	return n
+}
+
+func jsonText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var v any
+	if json.Unmarshal(raw, &v) == nil {
+		if b, err := json.Marshal(v); err == nil {
+			return string(b)
+		}
+	}
+	return string(raw)
+}
+
+func stringSlice(raw json.RawMessage) []string {
+	var out []string
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func joined(parts ...string) string {
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+// normalizeEvent accepts both the global envelope
+// {directory, payload:{id,type,properties}} and a bare event object.
+func normalizeEvent(raw []byte) (agent.Event, bool) {
+	var envelope struct {
+		Payload    json.RawMessage `json:"payload"`
+		ID         string          `json:"id"`
+		Type       string          `json:"type"`
+		Properties json.RawMessage `json:"properties"`
+		Data       json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return agent.Event{}, false
+	}
+	head := envelope
+	if len(envelope.Payload) > 0 && string(envelope.Payload) != "null" {
+		if err := json.Unmarshal(envelope.Payload, &head); err != nil {
+			return agent.Event{}, false
+		}
+	}
+	if head.Type == "" {
+		return agent.Event{}, false
+	}
+	if head.Type == "server.connected" {
+		// streamOnce emits one synthetic connected event per handshake; drop
+		// the kernel's duplicate so resync is not scheduled twice.
+		return agent.Event{}, false
+	}
+	propsRaw := head.Properties
+	if len(propsRaw) == 0 {
+		propsRaw = head.Data
+	}
+	props := parseObject(propsRaw)
+	ev := agent.Event{ID: head.ID, Type: head.Type, SessionID: props.str("sessionID"), Raw: append([]byte(nil), raw...)}
+
+	switch head.Type {
+	case "session.text.delta":
+		ev.Type = EventTextDelta
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Delta = props.str("delta")
+	case "session.text.ended":
+		ev.Type = EventText
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Text = props.str("text")
+	case "session.tool.input.started":
+		ev.Type = EventToolCalled
+		ev.Tool = props.str("name")
+		ev.ToolCallID = props.str("id")
+		ev.AssistantMessageID = props.str("assistantMessageID")
+	case "session.tool.input.ended":
+		ev.Type = EventToolCalled
+		ev.ToolCallID = props.str("id")
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Text = props.str("text")
+	case "session.tool.called":
+		ev.Type = EventToolCalled
+		ev.ToolCallID = props.str("id")
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Text = jsonText(props.raw("input"))
+	case "session.tool.success":
+		ev.Type = EventToolSuccess
+		ev.ToolCallID = props.str("id")
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Text = toolContentText(props.raw("content"))
+	case "session.tool.failed":
+		ev.Type = EventToolFailed
+		ev.ToolCallID = props.str("id")
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Error = firstNonEmpty(jsonText(props.raw("error")), toolContentText(props.raw("content")))
+	case "session.execution.started", "session.inbox.delivered":
+		ev.Type = EventPrompted
+	case "session.execution.succeeded":
+		ev.Type = EventIdle
+	case "session.execution.failed":
+		ev.Type = EventRunError
+		ev.Error = jsonText(props.raw("error"))
+	case "session.execution.interrupted":
+		ev.Type = EventInterrupted
+		ev.Status = props.str("reason")
+	case "session.next.text.delta":
+		ev.Type = EventTextDelta
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Delta = props.str("delta")
+	case "session.next.text.ended":
+		ev.Type = EventText
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Text = props.str("text")
+	case "message.part.delta":
+		if props.str("field") != "text" {
+			return agent.Event{}, false
+		}
+		ev.Type = EventTextDelta
+		ev.MessageID = props.str("messageID")
+		ev.Delta = props.str("delta")
+	case "message.part.updated":
+		part := props.obj("part")
+		if ev.SessionID == "" {
+			ev.SessionID = part.str("sessionID")
+		}
+		ev.MessageID = part.str("messageID")
+		switch part.str("type") {
+		case "text":
+			ev.Type = EventText
+			ev.Text = part.str("text")
+		case "tool":
+			ev.Type = EventToolCalled
+			ev.Tool = part.str("tool")
+			ev.ToolCallID = part.str("callID")
+			state := part.obj("state")
+			ev.Text = jsonText(state.raw("input"))
+			switch state.str("status") {
+			case "completed", "success":
+				ev.Type = EventToolSuccess
+				ev.Text = firstNonEmpty(jsonText(state.raw("output")), jsonText(state.raw("result")), ev.Text)
+			case "error", "failed":
+				ev.Type = EventToolFailed
+				ev.Error = firstNonEmpty(jsonText(state.raw("error")), jsonText(state.raw("output")))
+			}
+		default:
+			return agent.Event{}, false
+		}
+	case "session.next.tool.called":
+		ev.Type = EventToolCalled
+		ev.Tool = props.str("tool")
+		ev.ToolCallID = props.str("callID")
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Text = jsonText(props.raw("input"))
+	case "session.next.tool.success":
+		ev.Type = EventToolSuccess
+		ev.ToolCallID = props.str("callID")
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Text = firstNonEmpty(jsonText(props.raw("result")), jsonText(props.raw("structured")), jsonText(props.raw("content")))
+	case "session.next.tool.failed":
+		ev.Type = EventToolFailed
+		ev.ToolCallID = props.str("callID")
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Error = firstNonEmpty(jsonText(props.raw("error")), jsonText(props.raw("result")))
+	case "permission.asked":
+		ev.Type = EventPermission
+		if len(props.raw("action")) > 0 || len(props.raw("resources")) > 0 {
+			ev.Permission = parseV2Permission(props)
+		} else {
+			ev.Permission = parseLegacyPermission(props)
+		}
+	case "permission.v2.asked":
+		ev.Type = EventPermission
+		ev.Permission = parseV2Permission(props)
+	case "question.asked", "question.v2.asked":
+		ev.Type = "question.asked"
+		ev.Text = jsonText(props.raw("questions"))
+		ev.ID = props.str("id")
+	case "session.idle":
+		ev.Type = EventIdle
+	case "session.status":
+		ev.Type = EventStatus
+		ev.Status = props.obj("status").str("type")
+	case "session.error":
+		ev.Type = EventRunError
+		ev.Error = jsonText(props.raw("error"))
+	case "session.next.step.failed":
+		ev.Type = EventStepFailed
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Error = jsonText(props.raw("error"))
+	case "session.next.prompted", "session.next.prompt.admitted":
+		ev.Type = EventPrompted
+		ev.MessageID = props.str("messageID")
+	case "message.updated":
+		info := props.obj("info")
+		if ev.SessionID == "" {
+			ev.SessionID = info.str("sessionID")
+		}
+		ev.MessageID = info.str("id")
+		if info.str("role") == "assistant" && info.obj("time").number("completed") > 0 {
+			ev.Type = EventMessageDone
+			ev.AssistantMessageID = ev.MessageID
+		} else {
+			return agent.Event{}, false
+		}
+	default:
+		return agent.Event{}, false
+	}
+
+	if ev.SessionID == "" && ev.Permission != nil {
+		ev.SessionID = ev.Permission.SessionID
+	}
+	return ev, true
+}
+
+func parseLegacyPermission(props object) *agent.Permission {
+	p := &agent.Permission{
+		ID:        props.str("id"),
+		SessionID: props.str("sessionID"),
+		Action:    props.str("permission"),
+		Tool:      props.str("permission"),
+		Patterns:  stringSlice(props.raw("patterns")),
+	}
+	metadata := props.obj("metadata")
+	detail := firstNonEmpty(metadata.str("command"), metadata.str("filePath"), metadata.str("path"), metadata.str("description"))
+	p.Summary = joined(p.Action, strings.Join(p.Patterns, " "), detail)
+	return p
+}
+
+func parseV2Permission(props object) *agent.Permission {
+	p := &agent.Permission{
+		ID:        props.str("id"),
+		SessionID: props.str("sessionID"),
+		Action:    props.str("action"),
+		Tool:      props.str("action"),
+		Patterns:  stringSlice(props.raw("resources")),
+		V2:        true,
+	}
+	metadata := props.obj("metadata")
+	detail := firstNonEmpty(metadata.str("command"), metadata.str("filePath"), metadata.str("path"), metadata.str("description"))
+	p.Summary = joined(p.Action, strings.Join(p.Patterns, " "), detail, props.str("message"))
+	return p
+}
+
+// toolContentText flattens OpenCode 2.x tool content
+// ([{type:"text",text:"..."}]) into display text.
+func toolContentText(raw json.RawMessage) string {
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &parts); err == nil {
+		var b strings.Builder
+		for _, part := range parts {
+			if part.Text != "" {
+				b.WriteString(part.Text)
+			}
+		}
+		if b.Len() > 0 {
+			return b.String()
+		}
+	}
+	return jsonText(raw)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

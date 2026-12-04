@@ -1,0 +1,12 @@
+.env
+.env.local
+.env.*.local
+data/
+workspace/
+bin/
+dist/
+coverage.out
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

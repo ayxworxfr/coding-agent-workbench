@@ -1,0 +1,211 @@
+# workbench
+
+用飞书或 Telegram 远程指挥一个能读写文件、执行命令的编码 Agent。
+
+控制面是 Go 单二进制，执行内核是 [OpenCode](https://github.com/anomalyco/opencode) `serve`。两者同机旁挂：控制面只监听本机 HTTP，内核只监听 `127.0.0.1:4096`，手机端通过两条出站长连接接入，不需要公网域名、证书或端口映射。
+
+> `main` 是 Go 重写版本。旧的 Python + Open WebUI + Open Terminal 实现归档在 `archive/python-v1` 分支和 `python-v1.0.0` tag。
+
+## 架构
+
+```mermaid
+flowchart LR
+    F["飞书 App"] -->|WebSocket 长连接| W["workbench<br/>Go 单二进制"]
+    T["Telegram"] -->|getUpdates 长轮询| W
+    W -->|HTTP + SSE<br/>127.0.0.1:4096| O["opencode serve<br/>编码内核"]
+    O -->|HTTPS| D["DeepSeek / OpenAI 兼容模型"]
+    W --> S[("SQLite<br/>会话 / 任务 / 审批 / 去重")]
+    W -->|/healthz + REST| A["本地观测 / 后续 Web"]
+```
+
+- `internal/channel/feishu`：飞书官方 Go SDK，长连接收事件，卡片流式更新与审批按钮。
+- `internal/channel/telegram`：Telegram Bot API 长轮询，`editMessageText` 流式更新与内联键盘。
+- `internal/service`：会话映射、单轮串行、事件归一、流式节流、审批生命周期。
+- `internal/agent/opencode`：OpenCode HTTP/SSE 适配器，同时兼容 1.x 的 `permission.asked` 和 2.x 的 `permission.v2.asked`。
+- `internal/store`：纯 Go SQLite（`modernc.org/sqlite`），无 CGO。
+- `internal/httpapi`：`/healthz`、`/readyz` 和只读会话/模型接口，为后续 Web 页面预留。
+
+## 能力
+
+- 飞书和 Telegram 双入口，各自独立会话，互不串上下文。
+- 流式文本、工具调用摘要、耗时统计。
+- 工具审批：允许一次 / 总是允许 / 拒绝；超时自动拒绝。
+- `/stop` 中断当前轮，`/new` 重置内核会话，`/cwd` 切换工作目录。
+- 重启后把未完成任务标记为 aborted，不伪造“仍在运行”。
+- 事件去重持久化到 SQLite，长连接重投不会重复执行。
+- 跨平台构建：Linux / macOS / Windows × amd64 / arm64。
+- GitHub Actions 自动测试、打包 workbench + 匹配平台的 OpenCode 二进制。
+
+## 快速开始
+
+依赖：Go 1.26+、OpenCode `v2.4.4`、一个模型供应商的 API Key。
+
+```bash
+# 1. 下载当前平台的 OpenCode 到 ./bin（校验 SHA256）
+make opencode
+
+# 2. 配置
+cp .env.example .env
+chmod 600 .env
+$EDITOR .env
+
+# 3. 启动内核（另开一个终端；读取 .env 里的 OPENCODE_SERVER_PASSWORD）
+make opencode-serve
+
+# 4. 启动控制面
+make run
+```
+
+看到 `kernel ready`、`http api listening`、`channel starting` 后，在飞书或 Telegram 给机器人发消息。
+
+不配置任何 IM 渠道也能启动，此时只有 HTTP API，适合先验证内核连通性：
+
+```bash
+curl -s http://127.0.0.1:8090/healthz
+curl -s http://127.0.0.1:8090/readyz
+```
+
+## 配置
+
+所有配置来自环境变量；`.env.example` 有完整注释。
+
+| 变量 | 说明 |
+| --- | --- |
+| `WORKBENCH_LISTEN` | HTTP 监听地址，默认 `127.0.0.1:8090` |
+| `WORKBENCH_DB` | SQLite 路径，默认 `./data/workbench.db` |
+| `WORKBENCH_WORKDIR` | 内核工作目录，必须是绝对路径 |
+| `WORKBENCH_STREAM_INTERVAL` | 流式刷新间隔，默认 `1500ms` |
+| `WORKBENCH_APPROVAL_TIMEOUT` | 审批超时，默认 `10m` |
+| `WORKBENCH_RUN_TIMEOUT` | 单轮超时，默认 `30m` |
+| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书企业自建应用 |
+| `FEISHU_ALLOWED_OPEN_IDS` | 允许的飞书用户 `open_id`，逗号分隔 |
+| `TELEGRAM_BOT_TOKEN` | BotFather 给的 token |
+| `TELEGRAM_ALLOWED_USER_IDS` | 允许的 Telegram 数字用户 ID，逗号分隔 |
+| `OPENCODE_BASE_URL` | 内核地址，默认 `http://127.0.0.1:4096` |
+| `OPENCODE_USERNAME` / `OPENCODE_SERVER_PASSWORD` | 内核 Basic Auth；workbench 也接受 `OPENCODE_PASSWORD` |
+| `OPENCODE_PROVIDER` | 供应商 ID，默认 `deepseek` |
+| `OPENCODE_MODEL` | `provider/model` 或只写模型名；留空用内核默认 |
+| `OPENCODE_AUTH_PROVIDER` | 启动时写入 Key 的供应商，默认 `deepseek` |
+| `OPENCODE_API_KEY` | 供应商 Key；留空回退 `DEEPSEEK_API_KEY` |
+
+白名单为空时拒绝所有人，并回复对方的 ID，方便首次接入。生产环境不要留空运行。
+
+## 飞书接入
+
+1. 在[飞书开放平台](https://open.feishu.cn/)创建企业自建应用，启用机器人能力。
+2. 权限：接收消息、以应用身份发消息（`im:message`、`im:message:send_as_bot` 等）。
+3. 事件订阅选择**长连接**，添加 `im.message.receive_v1`；卡片交互添加 `card.action.trigger`。
+4. 发布应用版本，把 App ID / Secret 写入 `.env`。
+5. 首次给机器人发消息会收到“未授权”及你的 `open_id`，把它加入 `FEISHU_ALLOWED_OPEN_IDS`，重启 workbench。
+
+飞书消息统一用 Card 2.0 渲染，流式更新走 `PATCH /open-apis/im/v1/messages/{id}`。审批按钮的 callback value 只包含短审批 ID 和决策，不携带命令内容。
+
+## Telegram 接入
+
+1. 找 `@BotFather` 创建机器人，拿到 token。
+2. 填入 `TELEGRAM_BOT_TOKEN`。
+3. 首次私聊机器人会收到“未授权”及数字用户 ID，加入 `TELEGRAM_ALLOWED_USER_IDS`，重启。
+
+Telegram 的编辑接口有频率限制，控制面默认 1.5 秒合并一次更新；最终消息会立即刷新。
+
+## IM 内命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `/new` | 清空内核会话，下一条消息新建 |
+| `/stop` | 中断当前轮 |
+| `/status` | 查看会话 ID、内核会话、工作目录、任务状态 |
+| `/cwd /absolute/path` | 切换工作目录并新建内核会话 |
+| `/help` | 帮助 |
+
+直接发送文字就是任务。同一会话同一时间只允许一轮；运行中发新任务会被拒绝，先 `/stop`。
+
+## OpenCode 与模型
+
+控制面启动时会：
+
+1. 轮询 `GET /global/health`，超过 `OPENCODE_STARTUP_TIMEOUT` 失败退出。
+2. 如果配置了 `OPENCODE_API_KEY`，调用 `PUT /auth/{provider}` 写入供应商凭据。
+3. 连接 `GET /global/event`，断线指数退避重连；重连后拉取一次会话消息补齐文本。
+
+适配器启动时会探测内核版本：
+
+- OpenCode 2.x：`/api/info`、`/api/session`、`/api/session/{id}/prompt`、`/api/event`、`/api/session/{id}/permission/{id}/reply`。
+- OpenCode 1.x：`/global/health`、`/session`、`/session/{id}/prompt_async`、`/global/event`、`/session/{id}/permissions/{id}`。
+
+两条路径都实现了，探测失败或 404 时会自动回退；因此锁定的 2.4.4 和本地较旧的 1.x 都能跑。
+
+模型示例：
+
+```dotenv
+OPENCODE_PROVIDER=deepseek
+OPENCODE_MODEL=deepseek/deepseek-flash
+```
+
+`OPENCODE_MODEL` 留空时使用内核当前默认模型；`make run` 启动后可通过
+`GET /api/v1/providers` 查看可用模型。
+
+## 部署
+
+服务器上建议两个 systemd unit：
+
+```bash
+sudo useradd --system --create-home --home-dir /srv/workbench workbench
+sudo install -m 0755 workbench /usr/local/bin/workbench
+sudo install -m 0755 opencode /usr/local/bin/opencode
+sudo install -d -o workbench -g workbench /srv/workbench/workspace /var/lib/workbench /etc/workbench
+sudo install -m 0600 deploy/workbench.env.example /etc/workbench/env
+sudo install -m 0644 deploy/systemd/opencode.service deploy/systemd/workbench.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now opencode workbench
+```
+
+unit 里已经设置 `Restart=always`、`NoNewPrivileges=true`、`ProtectSystem=strict`，
+只允许写 `/srv/workbench` 和 `/var/lib/workbench`。`opencode` 只监听 `127.0.0.1:4096`，
+`workbench` 的 HTTP 也只监听本机。
+
+## 构建与发布
+
+```bash
+make test        # 单元测试
+make test-race   # 竞态检测
+make build       # bin/workbench
+make lint        # gofmt + go vet
+make opencode    # 下载并校验当前平台 OpenCode
+```
+
+推 `v*` tag 会触发 `.github/workflows/release.yml`：
+
+- 矩阵构建 Linux（glibc/musl）、macOS、Windows × amd64/arm64。
+- 每个包内包含 `workbench`、匹配平台的 `opencode`、README、配置样例、systemd unit 和 OpenCode LICENSE。
+- 生成 `checksums.txt` 并发布到 GitHub Release。
+
+## HTTP API
+
+当前提供：
+
+```text
+GET /healthz
+GET /readyz
+GET /api/v1/sessions
+GET /api/v1/providers
+```
+
+契约见 [`api/openapi.yaml`](api/openapi.yaml)。默认只绑定 `127.0.0.1`；后续 Web 页面通过这组接口接入，不要直接暴露 OpenCode 的 4096 端口。
+
+## 排障
+
+- **`kernel did not become ready`**：确认 `opencode serve --hostname 127.0.0.1 --port 4096` 已启动，`OPENCODE_BASE_URL` 一致；如果设置了 Basic Auth，确认 `OPENCODE_PASSWORD` 与内核的 `OPENCODE_SERVER_PASSWORD` 相同。
+- **飞书没反应**：看日志是否有 `feishu websocket ready`；确认应用版本已发布、事件订阅是长连接、机器人被拉进群；确认发送者在白名单。
+- **Telegram 一直 401/409**：token 错误，或同一个 bot 还有另一个进程在 `getUpdates`。同一 token 只能有一个长轮询消费者。
+- **审批按钮点了没反应**：确认飞书卡片回调 `card.action.trigger` 已订阅；Telegram 回调数据只包含短审批 ID，过期后会提示“审批已过期”。
+- **消息更新太频繁/429**：把 `WORKBENCH_STREAM_INTERVAL` 调到 `2s` 或 `3s`。
+- **任务卡住**：`/status` 看状态，`/stop` 中断；内核日志在 `opencode serve` 的终端或 systemd journal 里。
+
+## 安全
+
+- 白名单为空即拒绝所有人；不要把空白名单暴露在公网机器人上。
+- 只监听 `127.0.0.1`；公网入口必须加隧道/反代和鉴权。
+- `.env` / `/etc/workbench/env` 权限保持 `600`，不要提交。
+- Agent 以内核进程用户运行，能读写 `WORKBENCH_WORKDIR`；不要指向 `/` 或包含密钥的目录。
+- 审批超时默认拒绝，避免内核无限等待。

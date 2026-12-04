@@ -1,0 +1,102 @@
+openapi: 3.1.0
+info:
+  title: workbench control plane
+  version: 0.1.0
+  description: |
+    本地 HTTP API。当前用于健康检查和只读观测；后续 Web 页面通过同一组
+    接口接入，不需要绕过 IM 渠道直接访问 OpenCode。
+servers:
+  - url: http://127.0.0.1:8090
+paths:
+  /healthz:
+    get:
+      summary: Liveness
+      responses:
+        "200":
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, time]
+                properties:
+                  status: { type: string, const: ok }
+                  time: { type: string, format: date-time }
+  /readyz:
+    get:
+      summary: Kernel readiness
+      responses:
+        "200":
+          description: Kernel is reachable
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, kernel_version]
+                properties:
+                  status: { type: string, const: ready }
+                  kernel_version: { type: string }
+        "503":
+          description: Kernel is not reachable
+  /api/v1/sessions:
+    get:
+      summary: List IM session mappings
+      responses:
+        "200":
+          description: Sessions ordered by last activity
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Session"
+  /api/v1/providers:
+    get:
+      summary: List kernel providers and models
+      responses:
+        "200":
+          description: Providers reported by OpenCode
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [providers]
+                properties:
+                  providers:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Provider"
+        "502":
+          description: Kernel request failed
+components:
+  schemas:
+    Session:
+      type: object
+      properties:
+        ID: { type: integer }
+        Platform: { type: string, enum: [feishu, telegram] }
+        UserID: { type: string }
+        ChatID: { type: string }
+        ThreadID: { type: string }
+        KernelSessionID: { type: string }
+        Workdir: { type: string }
+        CreatedAt: { type: string, format: date-time }
+        UpdatedAt: { type: string, format: date-time }
+    Provider:
+      type: object
+      properties:
+        ID: { type: string }
+        Name: { type: string }
+        Models:
+          type: array
+          items:
+            $ref: "#/components/schemas/Model"
+    Model:
+      type: object
+      properties:
+        ID: { type: string }
+        Name: { type: string }

@@ -1,0 +1,23 @@
+[Unit]
+Description=OpenCode coding kernel for workbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=workbench
+Group=workbench
+WorkingDirectory=/srv/workbench/workspace
+EnvironmentFile=/etc/workbench/env
+ExecStart=/usr/local/bin/opencode serve --hostname 127.0.0.1 --port 4096
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/workbench /var/lib/workbench
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

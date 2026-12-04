@@ -1,0 +1,131 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
+)
+
+const helpText = `可用命令：
+/new          新建内核会话（下一条消息重新开始）
+/stop         停止当前任务
+/status       查看会话、工作目录和任务状态
+/cwd <绝对路径> 切换工作目录并新建会话
+/help         显示帮助
+
+直接发送文字就是任务。`
+
+func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text string) error {
+	fields := strings.Fields(text)
+	cmd := strings.ToLower(fields[0])
+	switch cmd {
+	case "/new":
+		sess, err := s.sessionFor(ctx, in)
+		if err != nil {
+			s.send(ctx, in, "初始化会话失败: "+err.Error())
+			return nil
+		}
+		sess.mu.Lock()
+		if sess.run != nil {
+			sess.mu.Unlock()
+			s.send(ctx, in, "当前任务还在执行，先 /stop。")
+			return nil
+		}
+		sess.mu.Unlock()
+		if err := s.clearKernel(ctx, sess); err != nil {
+			s.send(ctx, in, "重置会话失败: "+err.Error())
+			return nil
+		}
+		s.send(ctx, in, "已重置。下一条消息会新建内核会话。")
+	case "/stop":
+		sess, err := s.sessionFor(ctx, in)
+		if err != nil {
+			s.send(ctx, in, "初始化会话失败: "+err.Error())
+			return nil
+		}
+		sess.mu.Lock()
+		run := sess.run
+		sess.mu.Unlock()
+		if run == nil {
+			s.send(ctx, in, "当前没有执行中的任务。")
+			return nil
+		}
+		s.stopRun(ctx, sess, run)
+		s.send(ctx, in, "已停止。")
+	case "/status":
+		sess, err := s.sessionFor(ctx, in)
+		if err != nil {
+			s.send(ctx, in, "初始化会话失败: "+err.Error())
+			return nil
+		}
+		sess.mu.Lock()
+		row := sess.row
+		run := sess.run
+		status := "空闲"
+		if run != nil {
+			status = run.status
+		}
+		sess.mu.Unlock()
+		s.send(ctx, in, fmt.Sprintf("平台: %s\n会话 ID: %d\n内核会话: %s\n工作目录: %s\n任务: %s",
+			row.Platform, row.ID, fallback(row.KernelSessionID, "未创建"), row.Workdir, status))
+	case "/cwd":
+		if len(fields) < 2 {
+			s.send(ctx, in, "用法: /cwd /absolute/path")
+			return nil
+		}
+		dir := strings.Join(fields[1:], " ")
+		dir, err := filepath.Abs(dir)
+		if err != nil {
+			s.send(ctx, in, "路径无效: "+err.Error())
+			return nil
+		}
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			s.send(ctx, in, "目录不存在或不可访问: "+dir)
+			return nil
+		}
+		sess, err := s.sessionFor(ctx, in)
+		if err != nil {
+			s.send(ctx, in, "初始化会话失败: "+err.Error())
+			return nil
+		}
+		sess.mu.Lock()
+		if sess.run != nil {
+			sess.mu.Unlock()
+			s.send(ctx, in, "当前任务还在执行，先 /stop。")
+			return nil
+		}
+		sessionID := sess.row.ID
+		sess.row.Workdir = dir
+		sess.row.KernelSessionID = ""
+		sess.mu.Unlock()
+		if err := s.store.SetWorkdir(ctx, sessionID, dir); err != nil {
+			s.send(ctx, in, "保存工作目录失败: "+err.Error())
+			return nil
+		}
+		s.mu.Lock()
+		for id, st := range s.byKernel {
+			if st == sess {
+				delete(s.byKernel, id)
+			}
+		}
+		s.mu.Unlock()
+		s.send(ctx, in, "工作目录已切换:\n"+dir+"\n下一条消息会新建内核会话。")
+	case "/help", "/start":
+		s.send(ctx, in, helpText)
+	default:
+		s.send(ctx, in, "未知命令 "+cmd+"\n\n"+helpText)
+	}
+	return nil
+}
+
+func fallback(s, def string) string {
+	if strings.TrimSpace(s) == "" {
+		return def
+	}
+	return s
+}

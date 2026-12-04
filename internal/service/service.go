@@ -1,0 +1,526 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
+	"github.com/ayxworxfr/coding-agent-workbench/internal/agent/opencode"
+	"github.com/ayxworxfr/coding-agent-workbench/internal/config"
+	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
+	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
+)
+
+type Service struct {
+	cfg      config.Config
+	log      *slog.Logger
+	store    *store.Store
+	agent    agent.Agent
+	channels map[domain.Platform]domain.Channel
+
+	mu       sync.Mutex
+	sessions map[string]*sessionState
+	byKernel map[string]*sessionState
+
+	approvalsMu sync.Mutex
+	approvals   map[string]*pendingApproval
+
+	wg     sync.WaitGroup
+	cancel context.CancelFunc
+}
+
+type sessionState struct {
+	mu  sync.Mutex
+	row store.Session
+	run *runState
+}
+
+type runState struct {
+	id        string
+	sessionID int64
+	session   *sessionState
+
+	// Guarded by session.mu.
+	status      string
+	text        string
+	errText     string
+	tools       []*toolLine
+	started     time.Time
+	message     domain.MessageRef
+	hasMsg      bool
+	assistant   string
+	dirty       bool
+	final       bool
+	finalSent   bool
+	sawActivity bool
+
+	// flushMu serializes channel updates and makes the final update observe
+	// everything written before it.
+	flushMu sync.Mutex
+	done    chan struct{}
+}
+
+type toolLine struct {
+	CallID string
+	Tool   string
+	Input  string
+	Output string
+	Error  string
+	Status string
+}
+
+type pendingApproval struct {
+	id       string
+	run      *runState
+	session  *sessionState
+	perm     agent.Permission
+	message  domain.MessageRef
+	hasMsg   bool
+	created  time.Time
+	resolved bool
+}
+
+func New(cfg config.Config, log *slog.Logger, st *store.Store, ag agent.Agent, channels ...domain.Channel) *Service {
+	s := &Service{
+		cfg:       cfg,
+		log:       log,
+		store:     st,
+		agent:     ag,
+		channels:  make(map[domain.Platform]domain.Channel, len(channels)),
+		sessions:  make(map[string]*sessionState),
+		byKernel:  make(map[string]*sessionState),
+		approvals: make(map[string]*pendingApproval),
+	}
+	for _, ch := range channels {
+		s.channels[ch.Name()] = ch
+	}
+	return s
+}
+
+// Start waits for the kernel, installs provider credentials, and starts the
+// event stream plus every configured channel. It returns once the kernel is
+// ready; channel failures after that are logged and do not take down the
+// process.
+func (s *Service) Start(ctx context.Context) error {
+	if n, err := s.store.ResetRunningRuns(ctx); err != nil {
+		s.log.Warn("reset stale runs", "error", err)
+	} else if n > 0 {
+		s.log.Info("marked stale runs aborted", "count", n)
+	}
+
+	if err := s.waitForKernel(ctx); err != nil {
+		return err
+	}
+	if s.cfg.Agent.APIKey != "" {
+		if err := s.agent.SetAuth(ctx, s.cfg.Agent.AuthProvider, s.cfg.Agent.APIKey); err != nil {
+			return fmt.Errorf("install %s credentials: %w", s.cfg.Agent.AuthProvider, err)
+		}
+		s.log.Info("kernel credentials installed", "provider", s.cfg.Agent.AuthProvider)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+	s.wg.Add(1)
+	go s.eventLoop(runCtx)
+
+	for _, ch := range s.channels {
+		ch := ch
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.log.Info("channel starting", "platform", ch.Name())
+			if err := ch.Run(runCtx, s); err != nil && runCtx.Err() == nil {
+				s.log.Error("channel stopped", "platform", ch.Name(), "error", err)
+			}
+		}()
+	}
+	if len(s.channels) == 0 {
+		s.log.Warn("no IM channels configured; only the HTTP API is active")
+	}
+	return nil
+}
+
+func (s *Service) Wait() { s.wg.Wait() }
+
+func (s *Service) Close() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+func (s *Service) waitForKernel(ctx context.Context) error {
+	deadline := time.Now().Add(s.cfg.Agent.StartupTimeout)
+	var last error
+	for {
+		version, err := s.agent.Health(ctx)
+		if err == nil {
+			s.log.Info("kernel ready", "version", version, "base_url", s.cfg.Agent.BaseURL)
+			return nil
+		}
+		last = err
+		if time.Now().After(deadline) {
+			return &agent.StartupError{Err: last, Deadline: s.cfg.Agent.StartupTimeout}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s *Service) eventLoop(ctx context.Context) {
+	defer s.wg.Done()
+	for ev := range s.agent.Stream(ctx) {
+		if ev.Type == agent.EventConnected {
+			s.log.Info("kernel event stream connected")
+			go s.resync(ctx)
+			continue
+		}
+		s.handleAgentEvent(ctx, ev)
+	}
+}
+
+func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
+	if ev.SessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	sess := s.byKernel[ev.SessionID]
+	s.mu.Unlock()
+	if sess == nil {
+		s.log.Debug("event for unknown kernel session", "session", ev.SessionID, "type", ev.Type)
+		return
+	}
+
+	sess.mu.Lock()
+	run := sess.run
+	if run == nil {
+		sess.mu.Unlock()
+		return
+	}
+	switch ev.Type {
+	case opencode.EventTextDelta, opencode.EventText, opencode.EventToolCalled,
+		opencode.EventToolSuccess, opencode.EventToolFailed, opencode.EventPrompted,
+		opencode.EventMessageDone:
+		run.sawActivity = true
+	}
+	switch ev.Type {
+	case opencode.EventTextDelta:
+		if run.assistant == "" {
+			run.assistant = ev.AssistantMessageID
+		}
+		run.text += ev.Delta
+		run.dirty = true
+	case opencode.EventText:
+		if ev.Text != "" {
+			run.text = ev.Text
+			run.dirty = true
+		}
+		if ev.AssistantMessageID != "" {
+			run.assistant = ev.AssistantMessageID
+		}
+	case opencode.EventToolCalled:
+		line := findTool(run, ev.ToolCallID)
+		if line == nil {
+			line = &toolLine{CallID: ev.ToolCallID, Tool: ev.Tool, Status: "running"}
+			run.tools = append(run.tools, line)
+		}
+		if ev.Tool != "" {
+			line.Tool = ev.Tool
+		}
+		line.Input = truncate(ev.Text, 600)
+		run.dirty = true
+	case opencode.EventToolSuccess:
+		line := findTool(run, ev.ToolCallID)
+		if line == nil {
+			line = &toolLine{CallID: ev.ToolCallID, Tool: "tool"}
+			run.tools = append(run.tools, line)
+		}
+		line.Status = "done"
+		line.Output = truncate(ev.Text, 800)
+		run.dirty = true
+	case opencode.EventToolFailed:
+		line := findTool(run, ev.ToolCallID)
+		if line == nil {
+			line = &toolLine{CallID: ev.ToolCallID, Tool: "tool"}
+			run.tools = append(run.tools, line)
+		}
+		line.Status = "failed"
+		line.Error = truncate(firstNonEmpty(ev.Error, ev.Text), 800)
+		run.dirty = true
+	case opencode.EventPermission:
+		if ev.Permission != nil {
+			sess.mu.Unlock()
+			s.requestApproval(ctx, sess, run, *ev.Permission)
+			return
+		}
+	case opencode.EventIdle:
+		if !run.sawActivity && time.Since(run.started) < 2*time.Second {
+			// A late idle event from the previous turn can arrive just after a
+			// new prompt was accepted. Do not let it close the new run.
+			break
+		}
+		sess.mu.Unlock()
+		s.finishRun(ctx, sess, run, "done", "")
+		return
+	case opencode.EventStatus:
+		if ev.Status == "busy" {
+			run.sawActivity = true
+			break
+		}
+		if ev.Status == "idle" {
+			if !run.sawActivity && time.Since(run.started) < 2*time.Second {
+				break
+			}
+			sess.mu.Unlock()
+			s.finishRun(ctx, sess, run, "done", "")
+			return
+		}
+	case opencode.EventMessageDone:
+		// message.updated is only a completion hint; session.idle remains the
+		// authoritative end of a turn. Do not finish here, otherwise tool calls
+		// after the first assistant message would be cut off.
+	case opencode.EventRunError, opencode.EventStepFailed:
+		sess.mu.Unlock()
+		s.finishRun(ctx, sess, run, "error", truncate(ev.Error, 1200))
+		return
+	case opencode.EventInterrupted:
+		sess.mu.Unlock()
+		s.finishRun(ctx, sess, run, "aborted", "执行已中断")
+		return
+	case "question.asked":
+		// The kernel is waiting for a free-form answer. Surface it instead of
+		// silently hanging; an operator can reply in a later iteration.
+		run.tools = append(run.tools, &toolLine{Tool: "question", Input: truncate(ev.Text, 500), Status: "waiting"})
+		run.dirty = true
+	}
+	sess.mu.Unlock()
+}
+
+func findTool(run *runState, callID string) *toolLine {
+	for i := len(run.tools) - 1; i >= 0; i-- {
+		if callID != "" && run.tools[i].CallID == callID {
+			return run.tools[i]
+		}
+	}
+	if callID == "" && len(run.tools) > 0 {
+		return run.tools[len(run.tools)-1]
+	}
+	return nil
+}
+
+func (s *Service) resync(ctx context.Context) {
+	s.mu.Lock()
+	states := make([]*sessionState, 0, len(s.sessions))
+	for _, st := range s.sessions {
+		states = append(states, st)
+	}
+	s.mu.Unlock()
+
+	for _, sess := range states {
+		sess.mu.Lock()
+		run := sess.run
+		kernelID := sess.row.KernelSessionID
+		sess.mu.Unlock()
+		if run == nil || kernelID == "" {
+			continue
+		}
+		msgs, err := s.agent.Messages(ctx, kernelID)
+		if err != nil {
+			s.log.Debug("resync messages failed", "session", kernelID, "error", err)
+			continue
+		}
+		text := ""
+		for _, m := range msgs {
+			if m.Role == "assistant" && strings.TrimSpace(m.Text) != "" {
+				text = m.Text
+			}
+		}
+		if text == "" {
+			continue
+		}
+		sess.mu.Lock()
+		if sess.run == run && len(text) > len(run.text) {
+			run.text = text
+			run.dirty = true
+		}
+		sess.mu.Unlock()
+	}
+}
+
+func (s *Service) Handle(ctx context.Context, in domain.Inbound) error {
+	if in.EventID != "" {
+		fresh, err := s.store.MarkEventProcessed(ctx, string(in.Platform), in.EventID)
+		if err != nil {
+			s.log.Warn("dedupe failed", "error", err, "event", in.EventID)
+		} else if !fresh {
+			return nil
+		}
+	}
+	if !s.allowed(in.Platform, in.UserID) {
+		s.sendUnauthorized(ctx, in)
+		return nil
+	}
+	if in.Kind == domain.InboundApproval {
+		if in.Approval == nil {
+			return nil
+		}
+		return s.handleApproval(ctx, in)
+	}
+	text := strings.TrimSpace(in.Text)
+	if text == "" {
+		return nil
+	}
+	if strings.HasPrefix(text, "/") {
+		return s.handleCommand(ctx, in, text)
+	}
+	return s.handlePrompt(ctx, in, text)
+}
+
+func (s *Service) allowed(platform domain.Platform, userID string) bool {
+	switch platform {
+	case domain.PlatformFeishu:
+		for _, id := range s.cfg.Feishu.AllowedOpenIDs {
+			if id == userID {
+				return true
+			}
+		}
+	case domain.PlatformTelegram:
+		uid, err := strconv.ParseInt(userID, 10, 64)
+		if err != nil {
+			return false
+		}
+		for _, id := range s.cfg.Telegram.AllowedUserIDs {
+			if id == uid {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Service) sendUnauthorized(ctx context.Context, in domain.Inbound) {
+	ch := s.channels[in.Platform]
+	if ch == nil {
+		return
+	}
+	text := fmt.Sprintf("未授权。你的 %s 用户 ID 是 `%s`。请将其加入白名单后重启 workbench。", in.Platform, in.UserID)
+	_, err := ch.Send(ctx, domain.ChatRef{Platform: in.Platform, ChatID: in.ChatID, ThreadID: in.ThreadID}, domain.Outbound{Text: text, Markdown: true})
+	if err != nil {
+		s.log.Warn("send unauthorized notice failed", "platform", in.Platform, "error", err)
+	}
+}
+
+func (s *Service) channel(platform domain.Platform) (domain.Channel, error) {
+	ch := s.channels[platform]
+	if ch == nil {
+		return nil, fmt.Errorf("channel %s is not configured", platform)
+	}
+	return ch, nil
+}
+
+func (s *Service) sessionFor(ctx context.Context, in domain.Inbound) (*sessionState, error) {
+	key := sessionKey(in)
+	s.mu.Lock()
+	if st := s.sessions[key]; st != nil {
+		s.mu.Unlock()
+		return st, nil
+	}
+	s.mu.Unlock()
+
+	row, err := s.store.GetOrCreateSession(ctx, string(in.Platform), in.UserID, in.ChatID, in.ThreadID, s.cfg.Workbench.Workdir)
+	if err != nil {
+		return nil, err
+	}
+	st := &sessionState{row: row}
+	s.mu.Lock()
+	if existing := s.sessions[key]; existing != nil {
+		s.mu.Unlock()
+		return existing, nil
+	}
+	s.sessions[key] = st
+	if row.KernelSessionID != "" {
+		s.byKernel[row.KernelSessionID] = st
+	}
+	s.mu.Unlock()
+	return st, nil
+}
+
+func sessionKey(in domain.Inbound) string {
+	return strings.Join([]string{string(in.Platform), in.UserID, in.ChatID, in.ThreadID}, "|")
+}
+
+func (s *Service) setKernel(ctx context.Context, sess *sessionState, kernelID string) error {
+	sess.mu.Lock()
+	old := sess.row.KernelSessionID
+	id := sess.row.ID
+	sess.row.KernelSessionID = kernelID
+	sess.mu.Unlock()
+
+	s.mu.Lock()
+	if old != "" {
+		delete(s.byKernel, old)
+	}
+	if kernelID != "" {
+		s.byKernel[kernelID] = sess
+	}
+	s.mu.Unlock()
+	return s.store.SetKernelSession(ctx, id, kernelID)
+}
+
+func (s *Service) clearKernel(ctx context.Context, sess *sessionState) error {
+	return s.setKernel(ctx, sess, "")
+}
+
+func (s *Service) send(ctx context.Context, in domain.Inbound, text string) {
+	ch := s.channels[in.Platform]
+	if ch == nil {
+		return
+	}
+	if _, err := ch.Send(ctx, domain.ChatRef{Platform: in.Platform, ChatID: in.ChatID, ThreadID: in.ThreadID},
+		domain.Outbound{Text: text, Markdown: true}); err != nil {
+		s.log.Warn("send failed", "platform", in.Platform, "error", err)
+	}
+}
+
+func (s *Service) update(ctx context.Context, ref domain.MessageRef, msg domain.Outbound) {
+	ch := s.channels[ref.Platform]
+	if ch == nil {
+		return
+	}
+	if err := ch.Update(ctx, ref, msg); err != nil {
+		s.log.Warn("update failed", "platform", ref.Platform, "message", ref.MessageID, "error", err)
+	}
+}
+
+func (s *Service) logRun(run *runState, msg string, args ...any) {
+	args = append([]any{"run", run.id, "session", run.sessionID}, args...)
+	s.log.Info(msg, args...)
+}
+
+func truncate(s string, n int) string {
+	if n <= 0 || len(s) <= n {
+		return s
+	}
+	// Avoid splitting a UTF-8 rune.
+	cut := n
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

@@ -1,0 +1,166 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+`workbench` is a Go control plane for a remote coding agent. Feishu (WebSocket
+long connection) and Telegram (long polling) are the only inbound channels.
+OpenCode `serve` is the execution kernel; it is a separate process that listens
+on `127.0.0.1:4096` and owns tools, permissions and model calls. The Go process
+never executes model-generated commands itself.
+
+The old Python + Open WebUI + Open Terminal implementation is archived on
+`archive/python-v1` and tagged `python-v1.0.0`. Do not resurrect it.
+
+`docs/远程编码工作台 方案设计.md` is the product/architecture spec; this file is
+the implementation-oriented companion.
+
+## Commands
+
+```bash
+make test                 # all unit tests
+make test-race            # race detector (required before merging concurrency changes)
+make lint                 # gofmt check + go vet
+make build                # bin/workbench, CGO_ENABLED=0
+make run                  # go run ./cmd/workbench (auto-loads .env)
+make opencode             # download/verify pinned OpenCode for the current platform
+make opencode-serve       # run ./bin/opencode with OPENCODE_SERVER_PASSWORD from .env
+scripts/fetch-opencode.sh [asset] [outdir]  # explicit asset, used by release CI
+```
+
+CI is `.github/workflows/ci.yml` (gofmt, vet, test -race, build). Release is
+`.github/workflows/release.yml` on `v*` tags; it builds the workbench matrix,
+downloads the matching OpenCode asset, verifies SHA256, packages both binaries
+plus README/env/systemd/license, and publishes via `gh release create`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    F["Feishu channel"] --> S["service"]
+    T["Telegram channel"] --> S
+    S --> A["opencode agent adapter"]
+    A --> K["opencode serve"]
+    S --> DB[("SQLite")]
+    S --> H["httpapi"]
+```
+
+- `cmd/workbench/main.go` — config, logging, store, agent client, channel
+  construction, HTTP server, signal handling.
+- `internal/domain` — transport-neutral `Inbound`, `Outbound`, `Channel`,
+  `Handler`, `ApprovalPrompt`. Channels depend on this, not on each other.
+- `internal/channel/feishu` — official `larksuite/oapi-sdk-go/v3`; long
+  connection dispatcher (`OnP2MessageReceiveV1`, `OnP2CardActionTrigger`); Card
+  2.0 rendering and `PATCH` updates.
+- `internal/channel/telegram` — `go-telegram-bot-api/v5`; long polling, HTML
+  formatting, inline approval keyboards, `editMessageText`.
+- `internal/service` — session mapping, one active run per session, event
+  normalization, throttled stream updates, approval lifecycle, `/new`, `/stop`,
+  `/status`, `/cwd`, `/help`.
+- `internal/agent/opencode` — HTTP/SSE adapter. `normalize.go` folds
+  `message.part.*`, `session.next.*`, `permission.asked` and
+  `permission.v2.asked` into `agent.Event`.
+- `internal/store` — pure-Go SQLite (`modernc.org/sqlite`), embedded schema.
+- `internal/httpapi` — `/healthz`, `/readyz`, `/api/v1/sessions`,
+  `/api/v1/providers`; spec in `api/openapi.yaml`.
+
+## OpenCode contract
+
+The pinned kernel is `v2.4.4`. The adapter probes the generation at startup
+(`GET /api/info` first, then `GET /global/health`) and keeps a v1 fallback so a
+1.x `serve` can still be used for development.
+
+**OpenCode 2.x**
+
+- Health: `GET /api/info` -> `{version,...}`.
+- Create session: `POST /api/session` body
+  `{title, location:{directory}, model:{id,providerID}}` -> `{data:{id,...}}`.
+- Prompt: `POST /api/session/{id}/prompt` body `{text}` -> 200. The prompt
+  starts execution; it is not `prompt_async`.
+- Abort: `POST /api/session/{id}/interrupt`.
+- Permission: `POST /api/session/{id}/permission/{requestID}/reply`
+  body `{decision: once|always|reject}` -> 204.
+- Events: `GET /api/event`, SSE. Each `data:` frame is
+  `{id,type,data}`. Relevant types: `session.text.delta`,
+  `session.text.ended`, `session.tool.input.started` (carries `name`),
+  `session.tool.called` (carries `input`), `session.tool.success`,
+  `session.tool.failed`, `permission.asked`, `session.execution.started`,
+  `session.execution.succeeded|failed|interrupted`.
+- Models: `GET /api/model` -> `{data:[{modelID,providerID,name,...}]}`.
+- Credentials: `POST /api/credential` body
+  `{integrationID,label,value:{type:"key",key},activate:true}`. Existing active
+  credentials are left alone.
+- `server.connected` is dropped; `streamOnce` emits one synthetic
+  `agent.EventConnected` per handshake.
+
+**OpenCode 1.x**
+
+- Health: `GET /global/health` -> `{healthy,version}`.
+- Create session: `POST /session?directory=...` body `{title}`.
+- Prompt: `POST /session/{id}/prompt_async` body
+  `{parts:[{type:"text",text}], model?:{providerID,modelID}}` -> 204.
+- Abort: `POST /session/{id}/abort`.
+- Permission: `POST /session/{id}/permissions/{pid}`
+  `{response:once|always|reject}`; newer 1.x may use
+  `POST /permission/{pid}/reply` `{reply}`.
+- Events: `GET /global/event`, envelope `{directory,payload:{id,type,properties}}`.
+  Relevant types: `session.next.text.delta`, `session.next.text.ended`,
+  `session.next.tool.*`, `permission.asked`, `permission.v2.asked`,
+  `session.idle`, `session.status`, `session.error`.
+- Providers: `GET /config/providers`; auth: `PUT /auth/{provider}`
+  body `{type:"api",key}`.
+
+If the OpenCode shape changes, update `normalize.go`, `client.go`, the adapter
+tests, and this contract together. Do not add retries for prompt 4xx; surface
+the error to the user. Never expose port 4096 publicly. The kernel has its own
+Basic Auth, but it is still a local trust boundary.
+
+## Behavioral invariants
+
+- One active turn per `(platform,user,chat,thread)`. `handlePrompt` rejects a
+  second prompt while `sess.run != nil`.
+- Session rows are unique on `(platform,user_id,chat_id,thread_id)`;
+  `thread_id` is stored as `''` not NULL. Telegram topics are not wired yet.
+- `run.final` is the single finish guard. `finishRun` clears `sess.run`, closes
+  `run.done`, writes `runs.status`, and sends exactly one final update.
+- `flushRun` and `finishRun` share `run.flushMu`; final updates therefore
+  serialize after any in-flight stream update.
+- `pendingApproval.resolved` plus removal from `s.approvals` prevents double
+  resolution. Approval IDs are short because Telegram callback data is capped at
+  64 bytes.
+- Unauthorized users get their own ID in a reply; an empty whitelist denies
+  everyone. Never silently accept an unknown sender.
+- Inbound event IDs are deduped in `processed_events`; Telegram uses
+  `update_id`, Feishu uses the event header ID.
+- Logs must not include message bodies, tokens or API keys. Use structured
+  `slog` fields (`run`, `session`, `platform`, `approval`).
+
+## Testing
+
+- `internal/service/service_test.go` uses a fake agent/channel and a real
+  in-memory SQLite store; it covers prompt streaming, finish, approval resolve,
+  whitelist denial, `/stop` and `/new`.
+- `internal/agent/opencode` tests use `httptest`; `normalize_test.go` covers both
+  permission generations and text/tool/idle events.
+- `internal/channel/*` tests assert card JSON and callback/keyboard shapes.
+- Run `go test -race ./...` before finishing concurrency changes. The test suite
+  must not require network, a bot token or a running OpenCode.
+- If the OpenCode event/endpoint shape changes, update `normalize.go`,
+  `client.go`, the adapter tests, and this contract together.
+
+## Deployment gotchas
+
+- `WORKBENCH_WORKDIR` is resolved to an absolute path at startup. It is the
+  directory the kernel works in; `/cwd` changes it in SQLite and resets the
+  kernel session.
+- systemd units assume `/srv/workbench/workspace`, `/var/lib/workbench`, and
+  `/etc/workbench/env`. `opencode.service` needs `OPENCODE_SERVER_PASSWORD`;
+  `workbench` reads `OPENCODE_PASSWORD` or `OPENCODE_SERVER_PASSWORD`.
+- Feishu card updates require interactive card messages; the channel sends every
+  reply as a Card 2.0 message so `PATCH` remains valid.
+- Feishu long connection and Telegram polling need outbound access only. A
+  mainland server may not reach `api.telegram.org`; verify before deploying the
+  Telegram channel.
+- The pinned OpenCode release is `v2.4.4`; `scripts/fetch-opencode.sh` verifies
+  `SHA256SUMS`. Do not replace it with an unverified download.
