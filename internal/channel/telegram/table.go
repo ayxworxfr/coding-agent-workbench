@@ -1,6 +1,10 @@
 package telegram
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/ayxworxfr/coding-agent-workbench/internal/render"
+)
 
 // mdTable is a parsed Markdown pipe table. Telegram has no table entity, so a
 // table is rendered as a bold header plus one bullet per row. Rendering it in
@@ -8,6 +12,36 @@ import "strings"
 type mdTable struct {
 	header []string
 	rows   [][]string
+}
+
+// tableLineStart reports whether lines[i] begins a table. A table may omit the
+// outer pipes, in which case the separator row on the next line is the signal.
+func tableLineStart(lines []string, i int) bool {
+	line := lines[i]
+	if render.IsTableLine(line) {
+		return true
+	}
+	trimmed := strings.TrimSpace(line)
+	if !strings.Contains(trimmed, "|") || strings.HasPrefix(trimmed, ">") {
+		return false
+	}
+	return i+1 < len(lines) && isTableSeparator(splitTableRow(lines[i+1]))
+}
+
+// tableLineContinuation reports whether line belongs to the table being
+// collected. Rows whose outer pipes are omitted must keep the header width.
+func tableLineContinuation(line string, width int) bool {
+	if render.IsTableLine(line) {
+		return true
+	}
+	if !strings.Contains(line, "|") {
+		return false
+	}
+	cells := splitTableRow(line)
+	if len(cells) < 2 {
+		return false
+	}
+	return width <= 0 || len(cells) == width
 }
 
 func parseTable(lines []string) mdTable {
@@ -114,7 +148,7 @@ func renderTable(t mdTable) string {
 		b.WriteString("</b>\n")
 	}
 	for _, row := range t.rows {
-		line := tableRow(row)
+		line := tableRow(row, t.header)
 		if line == "" {
 			continue
 		}
@@ -139,13 +173,33 @@ func tableCells(cells []string) string {
 	return strings.Join(parts, " · ")
 }
 
-func tableRow(row []string) string {
+// tableRow renders one row. Two-column rows read best as "key：value". Wider
+// rows repeat the header labels so a cell stays attached to its column when
+// the mobile client wraps the line.
+func tableRow(row, header []string) string {
 	cells := make([]string, 0, len(row))
 	for _, cell := range row {
 		cells = append(cells, strings.TrimSpace(cell))
 	}
 	if len(cells) == 2 && cells[0] != "" && cells[1] != "" {
 		return "<b>" + inline(cells[0]) + "</b>：" + inline(cells[1])
+	}
+
+	if len(cells) >= 3 && len(header) >= len(cells) {
+		parts := make([]string, 0, len(cells))
+		parts = append(parts, "<b>"+inline(cells[0])+"</b>")
+		for i := 1; i < len(cells); i++ {
+			if cells[i] == "" {
+				continue
+			}
+			label := strings.TrimSpace(header[i])
+			if label == "" {
+				parts = append(parts, inline(cells[i]))
+				continue
+			}
+			parts = append(parts, inline(label)+"："+inline(cells[i]))
+		}
+		return strings.Join(parts, " ｜ ")
 	}
 
 	parts := make([]string, 0, len(cells))

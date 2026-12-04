@@ -83,6 +83,32 @@ func TestCardFormSingleFieldHasNoSubmit(t *testing.T) {
 	}
 }
 
+func TestCardWithMultiselectForm(t *testing.T) {
+	raw, err := cardJSON(domain.Outbound{
+		Title: "❓ Questions",
+		Form: &domain.FormPrompt{
+			ID:            "abc123",
+			SubmitAllowed: true,
+			Fields: []domain.FormFieldView{{
+				Title:    "回复风格",
+				Multiple: true,
+				Options: []domain.FormOptionView{
+					{Label: "简洁", Selected: true},
+					{Label: "详细"},
+				},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"（可多选）", "✅ 简洁", `"act":"submit"`, `"f":"abc123"`} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("card missing %q: %s", want, raw)
+		}
+	}
+}
+
 func TestCardWithoutApproval(t *testing.T) {
 	raw, err := cardJSON(domain.Outbound{Text: "完成"})
 	if err != nil {

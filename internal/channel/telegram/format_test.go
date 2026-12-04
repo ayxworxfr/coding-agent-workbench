@@ -38,7 +38,10 @@ func TestFormatMarkdown(t *testing.T) {
 		{"unclosed fence", "```go\nfmt.Println", []string{"</code></pre>"}},
 		{"task", "- [x] 完成\n- [ ] 未完成", []string{"☑ 完成", "☐ 未完成"}},
 		{"table", "| 名称 | 状态 |\n|---|---|\n| 构建 | 成功 |", []string{"<b>名称 · 状态</b>", "• <b>构建</b>：成功"}},
-		{"wide table", "| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |", []string{"<b>a · b · c</b>", "• <b>1</b> · 2 · 3"}},
+		{"wide table", "| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |", []string{"<b>a · b · c</b>", "• <b>1</b> ｜ b：2 ｜ c：3"}},
+		{"wide table repeats headers", "| 字段 | 类型 | 必填 |\n|---|---|---|\n| name | string | 是 |", []string{"• <b>name</b> ｜ 类型：string ｜ 必填：是"}},
+		{"five column table", "| 字段 | 类型 | 必填 | 默认值 | 说明 |\n|---|---|---|---|---|\n| name | string | 是 | 无 | 会话名称 |", []string{"<b>字段 · 类型 · 必填 · 默认值 · 说明</b>", "• <b>name</b> ｜ 类型：string ｜ 必填：是 ｜ 默认值：无 ｜ 说明：会话名称"}},
+		{"table without outer pipes", "名称 | 状态\n--- | ---\n构建 | 成功", []string{"<b>名称 · 状态</b>", "• <b>构建</b>：成功"}},
 		{"table with code span", "| `a|b` | c |\n|---|---|\n| x | y |", []string{"<b><code>a|b</code> · c</b>"}},
 		{"table escaped pipe", "| a\\|b | c |\n|---|---|\n| x | y |", []string{"<b>a|b · c</b>"}},
 	}

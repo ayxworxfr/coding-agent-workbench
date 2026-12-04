@@ -171,6 +171,9 @@ func formSection(p domain.FormPrompt) []cardElement {
 			title = "请选择"
 		}
 		heading := "**" + escapeText(truncateUTF8(title, 120)) + "**"
+		if field.Multiple {
+			heading += "（可多选）"
+		}
 		if field.Description != "" {
 			heading += "\n" + escapeText(truncateUTF8(field.Description, 400))
 		}

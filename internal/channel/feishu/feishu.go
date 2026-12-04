@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -26,6 +27,39 @@ type Bot struct {
 	requireMention bool
 	api            *lark.Client
 	log            *slog.Logger
+}
+
+// cardCallbackState collects the card update produced while handling one
+// card.action.trigger callback. Feishu must receive the new card in the
+// callback response itself: a PATCH issued before that response is sent
+// races the client's re-render of the original card and the card snaps back
+// to its previous state.
+type cardCallbackState struct {
+	messageID string
+
+	mu   sync.Mutex
+	card json.RawMessage
+}
+
+type cardCallbackKey struct{}
+
+func (s *cardCallbackState) capture(messageID, content string) bool {
+	if s == nil || s.messageID == "" || s.messageID != messageID {
+		return false
+	}
+	s.mu.Lock()
+	s.card = json.RawMessage(content)
+	s.mu.Unlock()
+	return true
+}
+
+func (s *cardCallbackState) updatedCard() *callback.Card {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.card) == 0 {
+		return nil
+	}
+	return &callback.Card{Type: "raw", Data: s.card}
 }
 
 func New(appID, appSecret string, requireMention bool, log *slog.Logger) (*Bot, error) {
@@ -164,11 +198,17 @@ func (b *Bot) onCardAction(ctx context.Context, handler domain.Handler, event *c
 		in.ChatID = event.Event.Context.OpenChatID
 		in.MessageID = event.Event.Context.OpenMessageID
 	}
+	// Updates made while handling this callback belong in the callback
+	// response, not in a PATCH that races it.
+	state := &cardCallbackState{messageID: in.MessageID}
+	ctx = context.WithValue(ctx, cardCallbackKey{}, state)
 	if err := handler.Handle(ctx, in); err != nil {
 		b.log.Warn("feishu card action failed", "error", err)
 		return toast("处理失败", "error"), nil
 	}
-	return toast(toastText, "success"), nil
+	resp := toast(toastText, "success")
+	resp.Card = state.updatedCard()
+	return resp, nil
 }
 
 func intValue(v any) int {
@@ -221,6 +261,11 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 	content, err := cardJSON(msg)
 	if err != nil {
 		return err
+	}
+	if state, ok := ctx.Value(cardCallbackKey{}).(*cardCallbackState); ok && state.capture(ref.MessageID, content) {
+		// A card callback is in flight: the updated card travels in the
+		// callback response so Feishu applies it without a client-side reset.
+		return nil
 	}
 	req := larkim.NewPatchMessageReqBuilder().
 		MessageId(ref.MessageID).

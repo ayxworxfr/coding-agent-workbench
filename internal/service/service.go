@@ -94,7 +94,7 @@ type pendingForm struct {
 	run      *runState
 	session  *sessionState
 	form     agent.Form
-	answers  map[string]int
+	answers  map[string]map[int]bool
 	message  domain.MessageRef
 	hasMsg   bool
 	created  time.Time

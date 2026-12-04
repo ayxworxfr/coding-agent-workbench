@@ -116,6 +116,8 @@ func parseFormField(o object) agent.FormField {
 		Required:    o.boolean("required"),
 		Custom:      o.boolean("custom"),
 		Hidden:      o.boolean("hidden"),
+		MinItems:    int(o.number("minItems")),
+		MaxItems:    int(o.number("maxItems")),
 		Conditional: len(o.raw("when")) > 0 && !isEmptyJSON(o.raw("when")),
 	}
 	var options []struct {
@@ -132,6 +134,14 @@ func parseFormField(o object) agent.FormField {
 			label = opt.Value
 		}
 		field.Options = append(field.Options, agent.FormOption{Value: opt.Value, Label: label})
+	}
+	// Boolean fields carry no options; the kernel's own client renders them as
+	// Yes/No, so synthesize the same choices for the button UI.
+	if field.Type == "boolean" && len(field.Options) == 0 {
+		field.Options = []agent.FormOption{
+			{Value: "true", Label: "是"},
+			{Value: "false", Label: "否"},
+		}
 	}
 	return field
 }

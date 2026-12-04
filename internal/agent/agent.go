@@ -49,9 +49,10 @@ type Permission struct {
 	V2        bool
 }
 
-// Form is an interactive form created by the kernel. Only option fields are
-// rendered by the workbench; the remaining field kinds are carried so the
-// service can reject the form instead of showing an unanswerable prompt.
+// Form is an interactive form created by the kernel. Option fields (string,
+// multiselect and boolean) are rendered by the workbench; the remaining field
+// kinds are carried so the service can reject the form instead of showing an
+// unanswerable prompt.
 type Form struct {
 	ID        string
 	SessionID string
@@ -68,6 +69,8 @@ type FormField struct {
 	Custom      bool
 	Conditional bool
 	Hidden      bool
+	MinItems    int
+	MaxItems    int
 	Options     []FormOption
 }
 

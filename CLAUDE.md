@@ -94,8 +94,9 @@ The pinned kernel is `v2.4.4`. The adapter probes the generation at startup
 - Permission: `POST /api/session/{id}/permission/{requestID}/reply`
   body `{decision: once|always|reject}` -> 204.
 - Form reply: `POST /api/session/{id}/form/{formID}/reply` body
-  `{answer:{fieldKey: optionValue}}` -> 204. Cancel:
-  `DELETE /api/session/{id}/form/{formID}`.
+  `{answer:{fieldKey: value}}` -> 204. `value` is a string for a string option
+  field, an array of option values for a multiselect field, or a bool for a
+  boolean field. Cancel: `DELETE /api/session/{id}/form/{formID}`.
 - Events: `GET /api/event`, SSE. Each `data:` frame is
   `{id,type,data}`. Relevant types: `session.text.delta`,
   `session.text.ended`, `session.tool.input.started` (carries `name`),
@@ -168,14 +169,28 @@ Basic Auth, but it is still a local trust boundary.
 - Forms are structured too: `Outbound.Form` carries field/option/selection
   views; callbacks carry the service-local form ID plus field/option indexes,
   never option values. `pendingForm.resolved` plus removal from `s.forms`
-  prevents double replies. A single-field form submits on the first choice; a
-  multi-field form shows Submit only when every required field is selected.
+  prevents double replies. Supported field kinds are `string` with options,
+  `multiselect` with options, and `boolean` (rendered as Yes/No). Multiselect
+  toggles options and honors `minItems`/`maxItems`; its answer is an array of
+  option values, a boolean field's answer is a bool, and a string field's
+  answer is one option value. A single-field single-select form submits on the
+  first choice; a multiselect form always needs an explicit Submit, and a
+  multi-field form shows Submit only when every required field is ready.
   Forms expire with `WORKBENCH_APPROVAL_TIMEOUT`, are invalidated when the run
-  finishes, and are cancelled when they cannot be rendered (fields without
-  options, conditional/hidden fields, too many fields/options, or a 1.x kernel).
-  Fields with options are rendered even when the kernel marks them `custom:
-  true`; the free-text custom path is not exposed yet. Legacy `question.asked`
-  events carry no structured fields and still take the auto-cancel path.
+  finishes, and are cancelled when they cannot be rendered (text/number fields
+  without options, conditional/hidden fields, too many fields/options, or a
+  1.x kernel). Fields with options are rendered even when the kernel marks
+  them `custom: true`; the free-text custom path is not exposed yet. Legacy
+  `question.asked` events carry no structured fields and still take the
+  auto-cancel path.
+- Feishu card updates produced while handling a `card.action.trigger` must be
+  returned in the callback response (`callback.Card`), not PATCHed before the
+  response is sent. The Feishu client re-renders the original card when the
+  callback response arrives, so an in-flight PATCH snaps the card back to its
+  previous state. `feishu.Bot.Update` captures such updates through a context
+  value installed by `onCardAction`; PATCH remains for updates outside a
+  callback (timeout, run finished, stream updates). This applies to form and
+  approval cards alike.
 - Unauthorized users get their own ID in a reply; an empty whitelist denies
   everyone. Never silently accept an unknown sender.
 - Inbound event IDs are deduped in `processed_events`; Telegram uses
@@ -198,7 +213,9 @@ Basic Auth, but it is still a local trust boundary.
 - `internal/render` tests cover labels, icons and JSON tool-argument summaries.
 - `internal/channel/feishu` tests assert card header/sections and
   `adaptMarkdown`; `card_test.go` covers approval buttons, form option rows,
-  selected state, submit visibility, and tool layout.
+  selected state, submit visibility, and tool layout; `feishu_test.go` covers
+  form callback parsing and returning the updated card in the callback
+  response.
 - `internal/channel/telegram` tests cover approval and form callback data, the
   two-row approval keyboard, form keyboards, Markdown→HTML conversion
   (headings, rules, fences, links, tables), and token redaction.

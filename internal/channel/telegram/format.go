@@ -116,6 +116,7 @@ func renderMarkdown(s string) string {
 	inFence := false
 	fenceMark := ""
 	var table []string
+	tableWidth := 0
 	flushTable := func() {
 		if len(table) == 0 {
 			return
@@ -125,6 +126,7 @@ func renderMarkdown(s string) string {
 			b.WriteByte('\n')
 		}
 		table = nil
+		tableWidth = 0
 	}
 
 	for i := 0; i < len(lines); i++ {
@@ -158,7 +160,17 @@ func renderMarkdown(s string) string {
 			continue
 		}
 
-		if render.IsTableLine(line) {
+		if len(table) > 0 && !tableLineContinuation(line, tableWidth) {
+			flushTable()
+		}
+		if tableLineStart(lines, i) {
+			if len(table) == 0 {
+				tableWidth = len(splitTableRow(line))
+			}
+			table = append(table, line)
+			continue
+		}
+		if len(table) > 0 {
 			table = append(table, line)
 			continue
 		}

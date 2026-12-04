@@ -72,6 +72,28 @@ func TestNormalizeV2Form(t *testing.T) {
 	}
 }
 
+func TestNormalizeV2MultiselectForm(t *testing.T) {
+	raw := []byte(`{"id":"evt_11","type":"form.created","data":{"form":{"id":"frm_3","sessionID":"ses_1","title":"Questions","fields":[{"key":"q0","title":"下一步意图","type":"string","required":true,"custom":true,"options":[{"value":"test","label":"测试"}]},{"key":"q1","title":"回复风格","type":"multiselect","required":true,"minItems":1,"maxItems":2,"custom":true,"options":[{"value":"concise","label":"简洁"},{"value":"detailed","label":"详细"}]},{"key":"q2","title":"继续","type":"boolean","required":true}]}}}`)
+	ev, ok := normalizeEvent(raw)
+	if !ok || ev.Form == nil || len(ev.Form.Fields) != 3 {
+		t.Fatalf("event = %+v ok=%v", ev, ok)
+	}
+	multi := ev.Form.Fields[1]
+	if multi.Type != "multiselect" || !multi.Required || multi.MinItems != 1 || multi.MaxItems != 2 {
+		t.Fatalf("multiselect field = %+v", multi)
+	}
+	if len(multi.Options) != 2 || multi.Options[1].Value != "detailed" || multi.Options[1].Label != "详细" {
+		t.Fatalf("multiselect options = %+v", multi.Options)
+	}
+	boolean := ev.Form.Fields[2]
+	if boolean.Type != "boolean" || len(boolean.Options) != 2 {
+		t.Fatalf("boolean field = %+v", boolean)
+	}
+	if boolean.Options[0].Value != "true" || boolean.Options[0].Label != "是" || boolean.Options[1].Value != "false" {
+		t.Fatalf("boolean options = %+v", boolean.Options)
+	}
+}
+
 func TestNormalizeV2FormConditionalField(t *testing.T) {
 	raw := []byte(`{"id":"evt_10","type":"form.created","data":{"form":{"id":"frm_2","sessionID":"ses_1","title":"Conditional","fields":[{"key":"choice","type":"string","when":[{"key":"x","op":"eq","value":"y"}],"options":[{"value":"a","label":"A"}]}]}}}`)
 	ev, ok := normalizeEvent(raw)

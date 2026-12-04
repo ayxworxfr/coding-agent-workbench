@@ -92,10 +92,13 @@ func (f *fakeAgent) ListProviders(context.Context) ([]agent.Provider, error)   {
 func (f *fakeAgent) SetAuth(context.Context, string, string) error             { return nil }
 func (f *fakeAgent) Stream(context.Context) <-chan agent.Event                 { return f.stream }
 
+type callbackMarkerKey struct{}
+
 type fakeChannel struct {
 	mu      sync.Mutex
 	sent    []domain.Outbound
 	updated []domain.Outbound
+	markers []bool
 	nextID  int
 }
 
@@ -111,11 +114,26 @@ func (f *fakeChannel) Send(_ context.Context, chat domain.ChatRef, msg domain.Ou
 	f.sent = append(f.sent, msg)
 	return domain.MessageRef{ChatRef: chat, MessageID: fmt.Sprintf("m%d", f.nextID)}, nil
 }
-func (f *fakeChannel) Update(_ context.Context, _ domain.MessageRef, msg domain.Outbound) error {
+func (f *fakeChannel) Update(ctx context.Context, _ domain.MessageRef, msg domain.Outbound) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	_, marked := ctx.Value(callbackMarkerKey{}).(bool)
 	f.updated = append(f.updated, msg)
+	f.markers = append(f.markers, marked)
 	return nil
+}
+
+// markerFor reports whether the update with the given title retained a value
+// from the inbound callback context.
+func (f *fakeChannel) markerFor(title string) (bool, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.updated) - 1; i >= 0; i-- {
+		if f.updated[i].Title == title {
+			return f.markers[i], true
+		}
+	}
+	return false, false
 }
 func (f *fakeChannel) lastUpdated() string {
 	f.mu.Lock()
@@ -369,6 +387,28 @@ func TestSingleFieldFormResolves(t *testing.T) {
 	}
 }
 
+func TestFormResolutionKeepsCallbackContext(t *testing.T) {
+	svc, _, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("search")); err != nil {
+		t.Fatal(err)
+	}
+	form := webSearchForm()
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	id := fc.lastSent().Form.ID
+
+	callbackCtx := context.WithValue(context.Background(), callbackMarkerKey{}, true)
+	if err := svc.Handle(callbackCtx, formChoice(id, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	marked, found := fc.markerFor("✅ 已提交")
+	if !found {
+		t.Fatal("form resolution update not sent")
+	}
+	if !marked {
+		t.Fatal("form resolution update dropped the callback context")
+	}
+}
+
 func TestMultiFieldFormSelectionAndSubmit(t *testing.T) {
 	svc, fa, fc, ctx := newTestService(t)
 	if err := svc.Handle(ctx, inbound("pick")); err != nil {
@@ -487,6 +527,114 @@ func TestCustomOptionFormIsSupported(t *testing.T) {
 	defer fa.mu.Unlock()
 	if len(fa.replies) != 1 || fa.replies[0].Answer["q0"] != "写代码 / 改功能" || fa.replies[0].Answer["q1"] != "先给方案再执行" {
 		t.Fatalf("replies = %+v", fa.replies)
+	}
+}
+
+func TestMultiselectFormToggleAndSubmit(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("ask")); err != nil {
+		t.Fatal(err)
+	}
+	form := agent.Form{
+		ID: "frm_multi", SessionID: "ses_1", Title: "Questions",
+		Fields: []agent.FormField{{
+			Key: "style", Title: "回复风格", Type: "multiselect", Required: true, MinItems: 1, MaxItems: 2,
+			Options: []agent.FormOption{
+				{Value: "a", Label: "A"},
+				{Value: "b", Label: "B"},
+				{Value: "c", Label: "C"},
+			},
+		}},
+	}
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	prompt := fc.lastSent().Form
+	if prompt == nil || !prompt.Fields[0].Multiple || prompt.SubmitAllowed {
+		t.Fatalf("prompt = %+v", prompt)
+	}
+	id := prompt.ID
+
+	choose := func(option int) {
+		t.Helper()
+		if err := svc.Handle(ctx, formChoice(id, 0, option)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	choose(0)
+	updated := fc.lastUpdatedMsg().Form
+	if updated == nil || !updated.Fields[0].Options[0].Selected || !updated.SubmitAllowed {
+		t.Fatalf("after first choice = %+v", updated)
+	}
+	fa.mu.Lock()
+	if len(fa.replies) != 0 {
+		t.Fatalf("multiselect must not auto-submit: %+v", fa.replies)
+	}
+	fa.mu.Unlock()
+
+	choose(1)
+	updated = fc.lastUpdatedMsg().Form
+	if updated == nil || !updated.Fields[0].Options[0].Selected || !updated.Fields[0].Options[1].Selected {
+		t.Fatalf("after second choice = %+v", updated)
+	}
+
+	choose(2)
+	if got := fc.lastSent().Text; !strings.Contains(got, "最多选择 2 项") {
+		t.Fatalf("maxItems notice = %q", got)
+	}
+	updated = fc.lastUpdatedMsg().Form
+	if updated.Fields[0].Options[2].Selected {
+		t.Fatalf("third option should not be selected: %+v", updated)
+	}
+
+	choose(0)
+	updated = fc.lastUpdatedMsg().Form
+	if updated.Fields[0].Options[0].Selected || !updated.Fields[0].Options[1].Selected {
+		t.Fatalf("deselect failed: %+v", updated)
+	}
+
+	submit := domain.Inbound{
+		Kind: domain.InboundForm, Platform: domain.PlatformFeishu, EventID: "multi-submit",
+		UserID: "ou_1", ChatID: "chat_1",
+		Form: &domain.FormChoice{FormID: id, Action: domain.FormSubmit},
+	}
+	if err := svc.Handle(ctx, submit); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	if len(fa.replies) != 1 {
+		t.Fatalf("replies = %+v", fa.replies)
+	}
+	values, ok := fa.replies[0].Answer["style"].([]string)
+	if !ok || len(values) != 1 || values[0] != "b" {
+		t.Fatalf("answer = %+v", fa.replies[0].Answer)
+	}
+}
+
+func TestBooleanFormAnswer(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("ask")); err != nil {
+		t.Fatal(err)
+	}
+	form := agent.Form{
+		ID: "frm_bool", SessionID: "ses_1", Title: "Confirm",
+		Fields: []agent.FormField{{
+			Key: "ok", Title: "继续", Type: "boolean", Required: true,
+			Options: []agent.FormOption{{Value: "true", Label: "是"}, {Value: "false", Label: "否"}},
+		}},
+	}
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	id := fc.lastSent().Form.ID
+	if err := svc.Handle(ctx, formChoice(id, 0, 1)); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	if len(fa.replies) != 1 {
+		t.Fatalf("replies = %+v", fa.replies)
+	}
+	if answer, ok := fa.replies[0].Answer["ok"].(bool); !ok || answer {
+		t.Fatalf("boolean answer = %+v", fa.replies[0].Answer)
 	}
 }
 

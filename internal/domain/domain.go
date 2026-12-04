@@ -96,8 +96,8 @@ type ApprovalPrompt struct {
 }
 
 // FormPrompt is a transport-neutral interactive form. Channels render the
-// fields as buttons; SubmitAllowed asks for a submit action when more than one
-// field needs an answer. A single-field form submits on the first choice.
+// fields as buttons; SubmitAllowed asks for a submit action when the form
+// cannot settle on a single click (multiple fields, or a multiselect field).
 type FormPrompt struct {
 	ID            string
 	Fields        []FormFieldView
@@ -108,6 +108,7 @@ type FormFieldView struct {
 	Title       string
 	Description string
 	Required    bool
+	Multiple    bool
 	Options     []FormOptionView
 }
 
