@@ -44,7 +44,7 @@ func formatOutbound(msg domain.Outbound) string {
 		if rendered := formatMarkdown(body); rendered != "" {
 			parts = append(parts, rendered)
 		}
-	} else if msg.Title != "" && msg.Approval == nil {
+	} else if msg.Title != "" && msg.Approval == nil && msg.Form == nil {
 		if msg.Final {
 			parts = append(parts, "（本轮没有文本输出）")
 		} else {

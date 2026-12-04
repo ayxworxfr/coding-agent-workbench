@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"strconv"
 	"strings"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -119,19 +120,42 @@ func (b *Bot) onCardAction(ctx context.Context, handler domain.Handler, event *c
 		return toast("无效操作", "error"), nil
 	}
 	value := event.Event.Action.Value
-	approvalID, _ := value["a"].(string)
-	decision, _ := value["d"].(string)
-	if approvalID == "" || decision == "" {
-		return toast("无效操作", "error"), nil
-	}
 	in := domain.Inbound{
-		Kind:     domain.InboundApproval,
 		Platform: domain.PlatformFeishu,
 		UserID:   event.Event.Operator.OpenID,
-		Approval: &domain.ApprovalDecision{
+	}
+	toastText := "已处理"
+	if formID, _ := value["f"].(string); formID != "" {
+		action := domain.FormChoose
+		if raw, _ := value["act"].(string); raw != "" {
+			action = domain.FormAction(raw)
+		}
+		switch action {
+		case domain.FormSubmit:
+			toastText = "已提交"
+		case domain.FormCancel:
+			toastText = "已取消"
+		default:
+			toastText = "已选择"
+		}
+		in.Kind = domain.InboundForm
+		in.Form = &domain.FormChoice{
+			FormID:      formID,
+			FieldIndex:  intValue(value["fi"]),
+			OptionIndex: intValue(value["oi"]),
+			Action:      action,
+		}
+	} else {
+		approvalID, _ := value["a"].(string)
+		decision, _ := value["d"].(string)
+		if approvalID == "" || decision == "" {
+			return toast("无效操作", "error"), nil
+		}
+		in.Kind = domain.InboundApproval
+		in.Approval = &domain.ApprovalDecision{
 			ApprovalID: approvalID,
 			Decision:   domain.Decision(decision),
-		},
+		}
 	}
 	if event.EventV2Base != nil && event.EventV2Base.Header != nil {
 		in.EventID = "card:" + event.EventV2Base.Header.EventID
@@ -144,7 +168,21 @@ func (b *Bot) onCardAction(ctx context.Context, handler domain.Handler, event *c
 		b.log.Warn("feishu card action failed", "error", err)
 		return toast("处理失败", "error"), nil
 	}
-	return toast("已处理", "success"), nil
+	return toast(toastText, "success"), nil
+}
+
+func intValue(v any) int {
+	switch n := v.(type) {
+	case string:
+		i, _ := strconv.Atoi(n)
+		return i
+	case float64:
+		return int(n)
+	case int:
+		return n
+	default:
+		return 0
+	}
 }
 
 func toast(content, kind string) *callback.CardActionTriggerResponse {

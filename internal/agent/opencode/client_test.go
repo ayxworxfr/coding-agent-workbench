@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,13 @@ import (
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
 )
+
+func TestV1ReplyFormUnsupported(t *testing.T) {
+	c := New(Config{BaseURL: "http://127.0.0.1:1"})
+	if err := c.ReplyForm(context.Background(), "ses_1", "form_1", map[string]any{"choice": "allow"}); !errors.Is(err, agent.ErrFormUnsupported) {
+		t.Fatalf("err = %v", err)
+	}
+}
 
 func TestHealthCreateAndPrompt(t *testing.T) {
 	var created bool

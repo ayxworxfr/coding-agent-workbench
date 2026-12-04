@@ -12,7 +12,7 @@ import (
 )
 
 func TestV2ClientLifecycle(t *testing.T) {
-	var created, prompted, interrupted, replied bool
+	var created, prompted, interrupted, replied, formReplied bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/global/health":
@@ -54,6 +54,16 @@ func TestV2ClientLifecycle(t *testing.T) {
 			}})
 		case r.URL.Path == "/api/session/ses_1/form/form_1" && r.Method == http.MethodDelete:
 			writeTestJSON(w, map[string]any{"data": true})
+		case r.URL.Path == "/api/session/ses_1/form/form_1/reply" && r.Method == http.MethodPost:
+			var body struct {
+				Answer map[string]any `json:"answer"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Answer["choice"] != "allow" {
+				t.Errorf("answer = %v", body.Answer)
+			}
+			formReplied = true
+			w.WriteHeader(http.StatusNoContent)
 		case r.URL.Path == "/api/session/ses_1/permission/per_1/reply" && r.Method == http.MethodPost:
 			var body map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -88,6 +98,9 @@ func TestV2ClientLifecycle(t *testing.T) {
 	}
 	if err := c.Abort(ctx, "ses_1"); err != nil || !interrupted {
 		t.Fatalf("abort: %v", err)
+	}
+	if err := c.ReplyForm(ctx, "ses_1", "form_1", map[string]any{"choice": "allow"}); err != nil || !formReplied {
+		t.Fatalf("reply form: %v replied=%v", err, formReplied)
 	}
 	if err := c.CancelForm(ctx, "ses_1", "form_1"); err != nil {
 		t.Fatalf("cancel form: %v", err)

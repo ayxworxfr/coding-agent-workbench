@@ -36,6 +36,12 @@ func (o object) number(key string) float64 {
 	return n
 }
 
+func (o object) boolean(key string) bool {
+	var b bool
+	_ = json.Unmarshal(o[key], &b)
+	return b
+}
+
 func jsonText(raw json.RawMessage) string {
 	if len(raw) == 0 || string(raw) == "null" {
 		return ""
@@ -67,6 +73,72 @@ func joined(parts ...string) string {
 		}
 	}
 	return strings.Join(out, " ")
+}
+
+func firstNonEmptyStr(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func parseForm(o object) *agent.Form {
+	form := &agent.Form{
+		ID:        o.str("id"),
+		SessionID: o.str("sessionID"),
+		Title:     o.str("title"),
+	}
+	var rawFields []json.RawMessage
+	if err := json.Unmarshal(o.raw("fields"), &rawFields); err != nil {
+		return form
+	}
+	for _, raw := range rawFields {
+		field := parseFormField(parseObject(raw))
+		if field.Key == "" {
+			continue
+		}
+		if field.Title == "" {
+			field.Title = field.Key
+		}
+		form.Fields = append(form.Fields, field)
+	}
+	return form
+}
+
+func parseFormField(o object) agent.FormField {
+	field := agent.FormField{
+		Key:         firstNonEmptyStr(o.str("key"), o.str("name")),
+		Title:       o.str("title"),
+		Description: o.str("description"),
+		Type:        o.str("type"),
+		Required:    o.boolean("required"),
+		Custom:      o.boolean("custom"),
+		Hidden:      o.boolean("hidden"),
+		Conditional: len(o.raw("when")) > 0 && !isEmptyJSON(o.raw("when")),
+	}
+	var options []struct {
+		Value string `json:"value"`
+		Label string `json:"label"`
+	}
+	_ = json.Unmarshal(o.raw("options"), &options)
+	for _, opt := range options {
+		if strings.TrimSpace(opt.Value) == "" {
+			continue
+		}
+		label := strings.TrimSpace(opt.Label)
+		if label == "" {
+			label = opt.Value
+		}
+		field.Options = append(field.Options, agent.FormOption{Value: opt.Value, Label: label})
+	}
+	return field
+}
+
+func isEmptyJSON(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s == "" || s == "null" || s == "[]" || s == "{}"
 }
 
 // normalizeEvent accepts both the global envelope
@@ -227,6 +299,7 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 			ev.SessionID = form.str("sessionID")
 		}
 		ev.Text = joined(form.str("title"), jsonText(form.raw("fields")))
+		ev.Form = parseForm(form)
 	case "session.idle":
 		ev.Type = EventIdle
 	case "session.status":

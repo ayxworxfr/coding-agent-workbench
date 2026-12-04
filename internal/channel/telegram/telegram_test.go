@@ -31,6 +31,61 @@ func TestRedactSecret(t *testing.T) {
 	}
 }
 
+func TestParseFormCallback(t *testing.T) {
+	choice, ok := parseFormCallback("fq:abc123:0:1")
+	if !ok || choice.FormID != "abc123" || choice.FieldIndex != 0 || choice.OptionIndex != 1 || choice.Action != domain.FormChoose {
+		t.Fatalf("choose = %+v ok=%v", choice, ok)
+	}
+	choice, ok = parseFormCallback("fq:abc123:submit")
+	if !ok || choice.Action != domain.FormSubmit {
+		t.Fatalf("submit = %+v ok=%v", choice, ok)
+	}
+	choice, ok = parseFormCallback("fq:abc123:cancel")
+	if !ok || choice.Action != domain.FormCancel {
+		t.Fatalf("cancel = %+v ok=%v", choice, ok)
+	}
+	for _, bad := range []string{"", "fq:", "fq::0:1", "fq:abc:1", "fq:abc:0", "fq:abc:0:x", "xx:abc:0:1"} {
+		if _, ok := parseFormCallback(bad); ok {
+			t.Fatalf("%q should be invalid", bad)
+		}
+	}
+}
+
+func TestFormKeyboard(t *testing.T) {
+	kb := formKeyboard(domain.FormPrompt{
+		ID:            "abc123",
+		SubmitAllowed: true,
+		Fields: []domain.FormFieldView{{
+			Options: []domain.FormOptionView{
+				{Label: "Allow search"},
+				{Label: "Disable web search", Selected: true},
+			},
+		}},
+	})
+	if len(kb.InlineKeyboard) != 4 {
+		t.Fatalf("rows = %d", len(kb.InlineKeyboard))
+	}
+	if data := kb.InlineKeyboard[0][0].CallbackData; data == nil || *data != "fq:abc123:0:0" {
+		t.Fatalf("first callback = %v", data)
+	}
+	if text := kb.InlineKeyboard[1][0].Text; !strings.HasPrefix(text, "✅ ") {
+		t.Fatalf("selected label = %q", text)
+	}
+	if data := kb.InlineKeyboard[2][0].CallbackData; data == nil || *data != "fq:abc123:submit" {
+		t.Fatalf("submit callback = %v", data)
+	}
+	if data := kb.InlineKeyboard[3][0].CallbackData; data == nil || *data != "fq:abc123:cancel" {
+		t.Fatalf("cancel callback = %v", data)
+	}
+	for _, row := range kb.InlineKeyboard {
+		for _, button := range row {
+			if button.CallbackData != nil && len(*button.CallbackData) > 64 {
+				t.Fatalf("callback data too long: %q", *button.CallbackData)
+			}
+		}
+	}
+}
+
 func TestApprovalKeyboard(t *testing.T) {
 	kb := approvalKeyboard("abc")
 	if len(kb.InlineKeyboard) != 2 || len(kb.InlineKeyboard[0]) != 2 || len(kb.InlineKeyboard[1]) != 1 {

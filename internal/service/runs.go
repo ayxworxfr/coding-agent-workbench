@@ -182,6 +182,7 @@ func (s *Service) finishRun(ctx context.Context, sess *sessionState, run *runSta
 	}
 	cancel()
 	s.cleanupApprovals(run)
+	s.cleanupForms(run)
 	s.logRun(run, "run.finished", "status", status)
 }
 

@@ -31,6 +31,58 @@ func TestCardWithApproval(t *testing.T) {
 	}
 }
 
+func TestCardWithForm(t *testing.T) {
+	raw, err := cardJSON(domain.Outbound{
+		Title: "❓ Web Search",
+		Tone:  domain.ToneWarning,
+		Form: &domain.FormPrompt{
+			ID:            "abc123",
+			SubmitAllowed: true,
+			Fields: []domain.FormFieldView{{
+				Title: "Web Search", Description: "Allow OpenCode to search the web?",
+				Options: []domain.FormOptionView{
+					{Label: "Allow search"},
+					{Label: "Disable web search", Selected: true},
+				},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card map[string]any
+	if err := json.Unmarshal([]byte(raw), &card); err != nil {
+		t.Fatalf("card is not JSON: %v", err)
+	}
+	for _, want := range []string{
+		`"f":"abc123"`, `"fi":"0"`, `"oi":"1"`, `"act":"submit"`, `"act":"cancel"`,
+		"✅ Disable web search", "提交", "取消",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("card missing %q: %s", want, raw)
+		}
+	}
+}
+
+func TestCardFormSingleFieldHasNoSubmit(t *testing.T) {
+	raw, err := cardJSON(domain.Outbound{
+		Title: "❓ Web Search",
+		Form: &domain.FormPrompt{
+			ID: "abc123",
+			Fields: []domain.FormFieldView{{
+				Title:   "Web Search",
+				Options: []domain.FormOptionView{{Label: "Allow"}, {Label: "Disable"}},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(raw, `"act":"submit"`) {
+		t.Fatalf("single-field form has a submit button: %s", raw)
+	}
+}
+
 func TestCardWithoutApproval(t *testing.T) {
 	raw, err := cardJSON(domain.Outbound{Text: "完成"})
 	if err != nil {

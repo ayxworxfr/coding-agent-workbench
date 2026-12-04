@@ -38,10 +38,11 @@ type InboundKind int
 const (
 	InboundMessage InboundKind = iota
 	InboundApproval
+	InboundForm
 )
 
 // Inbound is the normalized result of a platform event. Every channel funnels
-// both chat messages and button callbacks through this type.
+// chat messages and button callbacks through this type.
 type Inbound struct {
 	Kind      InboundKind
 	Platform  Platform
@@ -52,6 +53,7 @@ type Inbound struct {
 	MessageID string
 	Text      string
 	Approval  *ApprovalDecision
+	Form      *FormChoice
 }
 
 type Decision string
@@ -67,12 +69,51 @@ type ApprovalDecision struct {
 	Decision   Decision
 }
 
+// FormAction is the kind of interaction a form callback represents.
+type FormAction string
+
+const (
+	FormChoose FormAction = "choose"
+	FormSubmit FormAction = "submit"
+	FormCancel FormAction = "cancel"
+)
+
+// FormChoice is a platform-neutral form callback. FieldIndex and OptionIndex
+// address the pending prompt; channels never send option values back.
+type FormChoice struct {
+	FormID      string
+	FieldIndex  int
+	OptionIndex int
+	Action      FormAction
+}
+
 // ApprovalPrompt is transport-neutral. Feishu renders it as a card with
 // callback buttons; Telegram renders it as an inline keyboard.
 type ApprovalPrompt struct {
 	ID      string
 	Tool    string
 	Summary string
+}
+
+// FormPrompt is a transport-neutral interactive form. Channels render the
+// fields as buttons; SubmitAllowed asks for a submit action when more than one
+// field needs an answer. A single-field form submits on the first choice.
+type FormPrompt struct {
+	ID            string
+	Fields        []FormFieldView
+	SubmitAllowed bool
+}
+
+type FormFieldView struct {
+	Title       string
+	Description string
+	Required    bool
+	Options     []FormOptionView
+}
+
+type FormOptionView struct {
+	Label    string
+	Selected bool
 }
 
 // Tone is the visual intent of a message. Channels map it to a card header
@@ -119,6 +160,7 @@ type Outbound struct {
 	ToolCount int
 	Footer    string
 	Approval  *ApprovalPrompt
+	Form      *FormPrompt
 	Final     bool
 	// ClearKeyboard asks Telegram to remove an inline keyboard that belonged
 	// to a resolved approval. Other transports ignore it.

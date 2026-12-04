@@ -30,6 +30,9 @@ type Service struct {
 	approvalsMu sync.Mutex
 	approvals   map[string]*pendingApproval
 
+	formsMu sync.Mutex
+	forms   map[string]*pendingForm
+
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
 }
@@ -86,6 +89,18 @@ type pendingApproval struct {
 	resolved bool
 }
 
+type pendingForm struct {
+	id       string
+	run      *runState
+	session  *sessionState
+	form     agent.Form
+	answers  map[string]int
+	message  domain.MessageRef
+	hasMsg   bool
+	created  time.Time
+	resolved bool
+}
+
 func New(cfg config.Config, log *slog.Logger, st *store.Store, ag agent.Agent, channels ...domain.Channel) *Service {
 	s := &Service{
 		cfg:       cfg,
@@ -96,6 +111,7 @@ func New(cfg config.Config, log *slog.Logger, st *store.Store, ag agent.Agent, c
 		sessions:  make(map[string]*sessionState),
 		byKernel:  make(map[string]*sessionState),
 		approvals: make(map[string]*pendingApproval),
+		forms:     make(map[string]*pendingForm),
 	}
 	for _, ch := range channels {
 		s.channels[ch.Name()] = ch
@@ -297,6 +313,10 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		return
 	case opencode.EventQuestion:
 		sess.mu.Unlock()
+		if ev.Form != nil {
+			s.requestForm(ctx, sess, run, *ev.Form)
+			return
+		}
 		s.handleQuestion(ctx, sess, run, ev)
 		return
 	}
@@ -372,6 +392,12 @@ func (s *Service) Handle(ctx context.Context, in domain.Inbound) error {
 			return nil
 		}
 		return s.handleApproval(ctx, in)
+	}
+	if in.Kind == domain.InboundForm {
+		if in.Form == nil {
+			return nil
+		}
+		return s.handleFormChoice(ctx, in)
 	}
 	text := strings.TrimSpace(in.Text)
 	if text == "" {

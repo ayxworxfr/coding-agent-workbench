@@ -25,9 +25,16 @@ type fakeAgent struct {
 	aborts    []string
 	resolves  []resolveCall
 	forms     []string
+	replies   []formReply
 	stream    chan agent.Event
 	nextID    int
 	healthErr error
+}
+
+type formReply struct {
+	SessionID string
+	FormID    string
+	Answer    map[string]any
 }
 
 type resolveCall struct {
@@ -63,6 +70,13 @@ func (f *fakeAgent) ResolvePermission(_ context.Context, p agent.Permission, dec
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.resolves = append(f.resolves, resolveCall{Permission: p, Decision: decision})
+	return nil
+}
+
+func (f *fakeAgent) ReplyForm(_ context.Context, sessionID, formID string, answer map[string]any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.replies = append(f.replies, formReply{SessionID: sessionID, FormID: formID, Answer: answer})
 	return nil
 }
 
@@ -119,6 +133,14 @@ func (f *fakeChannel) lastSent() domain.Outbound {
 		return domain.Outbound{}
 	}
 	return f.sent[len(f.sent)-1]
+}
+func (f *fakeChannel) lastUpdatedMsg() domain.Outbound {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.updated) == 0 {
+		return domain.Outbound{}
+	}
+	return f.updated[len(f.updated)-1]
 }
 
 func newTestService(t *testing.T) (*Service, *fakeAgent, *fakeChannel, context.Context) {
@@ -289,6 +311,207 @@ func TestQuestionIsCancelled(t *testing.T) {
 	fa.mu.Unlock()
 	if got := fc.lastSent().Text; !strings.Contains(got, "交互输入") {
 		t.Fatalf("notice = %q", got)
+	}
+}
+
+func webSearchForm() agent.Form {
+	return agent.Form{
+		ID: "frm_1", SessionID: "ses_1", Title: "Web Search",
+		Fields: []agent.FormField{{
+			Key: "choice", Description: "Allow OpenCode to search the web?", Type: "string", Required: true,
+			Options: []agent.FormOption{
+				{Value: "allow", Label: "Allow search"},
+				{Value: "disable", Label: "Disable web search"},
+			},
+		}},
+	}
+}
+
+func formChoice(id string, field, option int) domain.Inbound {
+	return domain.Inbound{
+		Kind:     domain.InboundForm,
+		Platform: domain.PlatformFeishu,
+		EventID:  fmt.Sprintf("form-%d-%d-%d", field, option, time.Now().UnixNano()),
+		UserID:   "ou_1",
+		ChatID:   "chat_1",
+		Form: &domain.FormChoice{
+			FormID: id, FieldIndex: field, OptionIndex: option, Action: domain.FormChoose,
+		},
+	}
+}
+
+func TestSingleFieldFormResolves(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("search")); err != nil {
+		t.Fatal(err)
+	}
+	form := webSearchForm()
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+
+	sent := fc.lastSent()
+	if sent.Form == nil || len(sent.Form.Fields) != 1 {
+		t.Fatalf("form prompt = %+v", sent.Form)
+	}
+	if sent.Form.SubmitAllowed {
+		t.Fatal("single-field form should not ask for a separate submit")
+	}
+	if err := svc.Handle(ctx, formChoice(sent.Form.ID, 0, 1)); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	if len(fa.replies) != 1 || fa.replies[0].Answer["choice"] != "disable" {
+		t.Fatalf("replies = %+v", fa.replies)
+	}
+	fa.mu.Unlock()
+	updated := fc.lastUpdatedMsg()
+	if updated.Title != "✅ 已提交" || !strings.Contains(updated.Text, "Disable web search") || !updated.ClearKeyboard {
+		t.Fatalf("resolved form = %+v", updated)
+	}
+}
+
+func TestMultiFieldFormSelectionAndSubmit(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("pick")); err != nil {
+		t.Fatal(err)
+	}
+	form := agent.Form{
+		ID: "frm_2", SessionID: "ses_1", Title: "Pick options",
+		Fields: []agent.FormField{
+			{Key: "a", Title: "Field A", Type: "string", Required: true, Options: []agent.FormOption{{Value: "a1", Label: "A1"}, {Value: "a2", Label: "A2"}}},
+			{Key: "b", Title: "Field B", Type: "string", Required: true, Options: []agent.FormOption{{Value: "b1", Label: "B1"}, {Value: "b2", Label: "B2"}}},
+		},
+	}
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	id := fc.lastSent().Form.ID
+	if fc.lastSent().Form.SubmitAllowed {
+		t.Fatal("submit should be hidden before required fields are answered")
+	}
+
+	if err := svc.Handle(ctx, formChoice(id, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	partial := fc.lastUpdatedMsg().Form
+	if partial == nil || !partial.Fields[0].Options[0].Selected || partial.SubmitAllowed {
+		t.Fatalf("partial form = %+v", partial)
+	}
+	fa.mu.Lock()
+	if len(fa.replies) != 0 {
+		t.Fatalf("partial selection should not reply: %+v", fa.replies)
+	}
+	fa.mu.Unlock()
+
+	earlySubmit := domain.Inbound{
+		Kind: domain.InboundForm, Platform: domain.PlatformFeishu, EventID: "form-early-submit",
+		UserID: "ou_1", ChatID: "chat_1",
+		Form: &domain.FormChoice{FormID: id, Action: domain.FormSubmit},
+	}
+	if err := svc.Handle(ctx, earlySubmit); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.lastSent().Text; !strings.Contains(got, "必填项") {
+		t.Fatalf("early submit notice = %q", got)
+	}
+	fa.mu.Lock()
+	if len(fa.replies) != 0 {
+		t.Fatalf("early submit should not reply: %+v", fa.replies)
+	}
+	fa.mu.Unlock()
+
+	if err := svc.Handle(ctx, formChoice(id, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	ready := fc.lastUpdatedMsg().Form
+	if ready == nil || !ready.SubmitAllowed || !ready.Fields[1].Options[1].Selected {
+		t.Fatalf("ready form = %+v", ready)
+	}
+
+	submit := domain.Inbound{
+		Kind: domain.InboundForm, Platform: domain.PlatformFeishu, EventID: "form-submit",
+		UserID: "ou_1", ChatID: "chat_1",
+		Form: &domain.FormChoice{FormID: id, Action: domain.FormSubmit},
+	}
+	if err := svc.Handle(ctx, submit); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	if len(fa.replies) != 1 {
+		t.Fatalf("replies = %+v", fa.replies)
+	}
+	answer := fa.replies[0].Answer
+	if answer["a"] != "a1" || answer["b"] != "b2" {
+		t.Fatalf("answer = %+v", answer)
+	}
+}
+
+func TestUnsupportedFormIsCancelled(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("ask")); err != nil {
+		t.Fatal(err)
+	}
+	form := agent.Form{
+		ID: "frm_3", SessionID: "ses_1", Title: "Text input",
+		Fields: []agent.FormField{{Key: "name", Title: "Name", Type: "string", Required: true}},
+	}
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	fa.mu.Lock()
+	if len(fa.forms) != 1 || fa.forms[0] != "ses_1:frm_3" {
+		t.Fatalf("cancel calls = %+v", fa.forms)
+	}
+	fa.mu.Unlock()
+	if got := fc.lastSent().Text; !strings.Contains(got, "暂不支持") {
+		t.Fatalf("notice = %q", got)
+	}
+}
+
+func TestFormTimeoutCancels(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	svc.cfg.Workbench.ApprovalTimeout = 150 * time.Millisecond
+	if err := svc.Handle(ctx, inbound("search")); err != nil {
+		t.Fatal(err)
+	}
+	form := webSearchForm()
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if fc.lastUpdatedMsg().Title == "⌛ 表单已超时" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if title := fc.lastUpdatedMsg().Title; title != "⌛ 表单已超时" {
+		t.Fatalf("timeout card = %q", title)
+	}
+	fa.mu.Lock()
+	cancelled := len(fa.forms) > 0
+	fa.mu.Unlock()
+	if !cancelled {
+		t.Fatal("form was not cancelled on timeout")
+	}
+}
+
+func TestFormInvalidatedWhenRunFinishes(t *testing.T) {
+	svc, _, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("search")); err != nil {
+		t.Fatal(err)
+	}
+	form := webSearchForm()
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+
+	sess := svc.sessions["feishu|ou_1|chat_1|"]
+	if sess == nil {
+		t.Fatal("session missing")
+	}
+	sess.mu.Lock()
+	run := sess.run
+	sess.mu.Unlock()
+	if run == nil {
+		t.Fatal("run missing")
+	}
+	svc.finishRun(ctx, sess, run, "done", "")
+	if title := fc.lastUpdatedMsg().Title; title != "⏹ 表单已失效" {
+		t.Fatalf("cleanup card = %q", title)
 	}
 }
 

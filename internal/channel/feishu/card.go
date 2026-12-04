@@ -3,6 +3,7 @@ package feishu
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
@@ -71,9 +72,9 @@ func cardJSON(msg domain.Outbound) (string, error) {
 
 	var elements []cardElement
 	text := strings.TrimSpace(msg.Text)
-	if text != "" {
+	if text != "" && msg.Form == nil {
 		elements = append(elements, markdownElement(adaptMarkdown(truncateUTF8(text, 12000))))
-	} else if msg.Approval == nil && len(msg.Tools) == 0 {
+	} else if msg.Approval == nil && msg.Form == nil && len(msg.Tools) == 0 {
 		switch {
 		case msg.Title != "" && msg.Final:
 			elements = append(elements, markdownElement("（本轮没有文本输出）"))
@@ -95,6 +96,9 @@ func cardJSON(msg domain.Outbound) (string, error) {
 	if msg.Approval != nil {
 		addSection(markdownElement(approvalMarkdown(*msg.Approval)))
 		elements = append(elements, approvalButtons(msg.Approval.ID))
+	}
+	if msg.Form != nil {
+		addSection(formSection(*msg.Form)...)
 	}
 	if msg.Footer != "" {
 		elements = append(elements, noteElement(msg.Footer))
@@ -136,6 +140,10 @@ func approvalButtons(approvalID string) cardElement {
 }
 
 func buttonColumn(label, kind, approvalID, decision string) cardColumn {
+	return actionButtonColumn(label, kind, map[string]string{"a": approvalID, "d": decision})
+}
+
+func actionButtonColumn(label, kind string, value map[string]string) cardColumn {
 	return cardColumn{
 		Tag:    "column",
 		Width:  "weighted",
@@ -146,10 +154,53 @@ func buttonColumn(label, kind, approvalID, decision string) cardColumn {
 			Type: kind,
 			Behaviors: []cardAction{{
 				Type:  "callback",
-				Value: map[string]string{"a": approvalID, "d": decision},
+				Value: value,
 			}},
 		}},
 	}
+}
+
+// formSection renders one full-width row per option. Option labels such as
+// "Allow search via Exa, Firecrawl, Parallel, Tavily, TinyFish" do not fit in a
+// three-column layout, so each button gets its own row.
+func formSection(p domain.FormPrompt) []cardElement {
+	var out []cardElement
+	for fieldIndex, field := range p.Fields {
+		title := strings.TrimSpace(field.Title)
+		if title == "" {
+			title = "请选择"
+		}
+		heading := "**" + escapeText(truncateUTF8(title, 120)) + "**"
+		if field.Description != "" {
+			heading += "\n" + escapeText(truncateUTF8(field.Description, 400))
+		}
+		out = append(out, markdownElement(heading))
+		for optionIndex, option := range field.Options {
+			label := truncateUTF8(option.Label, 120)
+			kind := "default"
+			if option.Selected {
+				label = "✅ " + label
+				kind = "primary"
+			}
+			value := map[string]string{
+				"f":  p.ID,
+				"fi": strconv.Itoa(fieldIndex),
+				"oi": strconv.Itoa(optionIndex),
+			}
+			out = append(out, cardElement{
+				Tag:     "column_set",
+				Columns: []cardColumn{actionButtonColumn(label, kind, value)},
+			})
+		}
+	}
+
+	actions := make([]cardColumn, 0, 2)
+	if p.SubmitAllowed {
+		actions = append(actions, actionButtonColumn("提交", "primary", map[string]string{"f": p.ID, "act": "submit"}))
+	}
+	actions = append(actions, actionButtonColumn("取消", "danger", map[string]string{"f": p.ID, "act": "cancel"}))
+	out = append(out, cardElement{Tag: "column_set", FlexMode: "bisect", Columns: actions})
+	return out
 }
 
 func toolsMarkdown(tools []domain.ToolView, total int) string {

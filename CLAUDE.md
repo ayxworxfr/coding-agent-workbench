@@ -55,7 +55,8 @@ flowchart LR
 - `cmd/workbench/main.go` — config, logging, store, agent client, channel
   construction, HTTP server, signal handling.
 - `internal/domain` — transport-neutral `Inbound`, structured `Outbound`
-  (`Title`/`Tone`/`Text`/`Tools`/`Footer`/`Approval`), `Channel`, `Handler`.
+  (`Title`/`Tone`/`Text`/`Tools`/`Footer`/`Approval`/`Form`), `Channel`,
+  `Handler`.
   Channels depend on this, not on each other.
 - `internal/render` — shared tool labels, status icons, tool-argument summaries
   and Markdown scan primitives used by both channels.
@@ -67,7 +68,7 @@ flowchart LR
   retry, long polling, Markdown→Telegram-HTML conversion (`format.go`), inline
   approval keyboards, `editMessageText`. SDK logs and errors are redacted.
 - `internal/service` — session mapping, one active run per session, event
-  normalization, throttled stream updates, approval lifecycle, `/new`, `/stop`,
+  normalization, throttled stream updates, approval and form lifecycles, `/new`, `/stop`,
   `/status`, `/cwd`, `/help`; `buildOutbound` fills the structured sections.
 - `internal/agent/opencode` — HTTP/SSE adapter. `normalize.go` folds
   `message.part.*`, `session.next.*`, `permission.asked` and
@@ -92,11 +93,15 @@ The pinned kernel is `v2.4.4`. The adapter probes the generation at startup
 - Abort: `POST /api/session/{id}/interrupt`.
 - Permission: `POST /api/session/{id}/permission/{requestID}/reply`
   body `{decision: once|always|reject}` -> 204.
+- Form reply: `POST /api/session/{id}/form/{formID}/reply` body
+  `{answer:{fieldKey: optionValue}}` -> 204. Cancel:
+  `DELETE /api/session/{id}/form/{formID}`.
 - Events: `GET /api/event`, SSE. Each `data:` frame is
   `{id,type,data}`. Relevant types: `session.text.delta`,
   `session.text.ended`, `session.tool.input.started` (carries `name`),
   `session.tool.called` (carries `input`), `session.tool.success`,
-  `session.tool.failed`, `permission.asked`, `session.execution.started`,
+  `session.tool.failed`, `permission.asked`, `form.created` (carries
+  `form` with `id`, `title`, `fields`, and `options`), `session.execution.started`,
   `session.execution.succeeded|failed|interrupted`.
 - Models: `GET /api/model` -> `{data:[{modelID,providerID,name,...}]}`.
 - Credentials: `POST /api/credential` body
@@ -121,6 +126,8 @@ The pinned kernel is `v2.4.4`. The adapter probes the generation at startup
   `session.idle`, `session.status`, `session.error`.
 - Providers: `GET /config/providers`; auth: `PUT /auth/{provider}`
   body `{type:"api",key}`.
+- Form replies are 2.x-only; `ReplyForm` returns `agent.ErrFormUnsupported`
+  on 1.x, and the service cancels the form instead of blocking the kernel.
 
 If the OpenCode shape changes, update `normalize.go`, `client.go`, the adapter
 tests, and this contract together. Do not add retries for prompt 4xx; surface
@@ -158,6 +165,15 @@ Basic Auth, but it is still a local trust boundary.
 - `pendingApproval.resolved` plus removal from `s.approvals` prevents double
   resolution. Approval IDs are short because Telegram callback data is capped at
   64 bytes.
+- Forms are structured too: `Outbound.Form` carries field/option/selection
+  views; callbacks carry the service-local form ID plus field/option indexes,
+  never option values. `pendingForm.resolved` plus removal from `s.forms`
+  prevents double replies. A single-field form submits on the first choice; a
+  multi-field form shows Submit only when every required field is selected.
+  Forms expire with `WORKBENCH_APPROVAL_TIMEOUT`, are invalidated when the run
+  finishes, and are cancelled when they cannot be rendered (non-option fields,
+  too many fields/options, or a 1.x kernel). Legacy `question.asked` events
+  carry no structured fields and still take the auto-cancel path.
 - Unauthorized users get their own ID in a reply; an empty whitelist denies
   everyone. Never silently accept an unknown sender.
 - Inbound event IDs are deduped in `processed_events`; Telegram uses
@@ -173,15 +189,17 @@ Basic Auth, but it is still a local trust boundary.
 
 - `internal/service/service_test.go` uses a fake agent/channel and a real
   in-memory SQLite store; it covers prompt streaming, finish, approval resolve,
-  whitelist denial, `/stop`, `/new`, and structured `buildOutbound` sections.
+  form selection/submit/timeout/invalidation, whitelist denial, `/stop`,
+  `/new`, and structured `buildOutbound` sections.
 - `internal/agent/opencode` tests use `httptest`; `normalize_test.go` covers both
   permission generations and text/tool/idle events.
 - `internal/render` tests cover labels, icons and JSON tool-argument summaries.
 - `internal/channel/feishu` tests assert card header/sections and
-  `adaptMarkdown`; `card_test.go` covers approval buttons and tool layout.
-- `internal/channel/telegram` tests cover callback data, the two-row keyboard,
-  Markdown→HTML conversion (headings, rules, fences, links, tables), and token
-  redaction.
+  `adaptMarkdown`; `card_test.go` covers approval buttons, form option rows,
+  selected state, submit visibility, and tool layout.
+- `internal/channel/telegram` tests cover approval and form callback data, the
+  two-row approval keyboard, form keyboards, Markdown→HTML conversion
+  (headings, rules, fences, links, tables), and token redaction.
 - Run `go test -race ./...` before finishing concurrency changes. The test suite
   must not require network, a bot token or a running OpenCode.
 - If the OpenCode event/endpoint shape changes, update `normalize.go`,

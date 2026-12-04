@@ -52,13 +52,34 @@ func TestNormalizeV2PermissionAndExecution(t *testing.T) {
 }
 
 func TestNormalizeV2Form(t *testing.T) {
-	raw := []byte(`{"id":"evt_9","type":"form.created","data":{"form":{"id":"form_1","sessionID":"ses_1","title":"Pick one","fields":[{"name":"choice"}]}}}`)
+	raw := []byte(`{"id":"evt_9","type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"Web Search","metadata":{"kind":"websearch.provider"},"fields":[{"key":"choice","description":"Allow OpenCode to search the web?","type":"string","required":true,"custom":false,"options":[{"value":"allow","label":"Allow"},{"value":"disable","label":"Disable"}]}]}}}`)
 	ev, ok := normalizeEvent(raw)
-	if !ok || ev.Type != EventQuestion || ev.ID != "form_1" || ev.SessionID != "ses_1" {
+	if !ok || ev.Type != EventQuestion || ev.ID != "frm_1" || ev.SessionID != "ses_1" {
 		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
 	}
 	if ev.Text == "" {
 		t.Fatal("form text is empty")
+	}
+	if ev.Form == nil || ev.Form.ID != "frm_1" || ev.Form.Title != "Web Search" || len(ev.Form.Fields) != 1 {
+		t.Fatalf("form = %+v", ev.Form)
+	}
+	field := ev.Form.Fields[0]
+	if field.Key != "choice" || field.Type != "string" || !field.Required || len(field.Options) != 2 {
+		t.Fatalf("field = %+v", field)
+	}
+	if field.Options[1].Value != "disable" || field.Options[1].Label != "Disable" {
+		t.Fatalf("options = %+v", field.Options)
+	}
+}
+
+func TestNormalizeV2FormConditionalField(t *testing.T) {
+	raw := []byte(`{"id":"evt_10","type":"form.created","data":{"form":{"id":"frm_2","sessionID":"ses_1","title":"Conditional","fields":[{"key":"choice","type":"string","when":[{"key":"x","op":"eq","value":"y"}],"options":[{"value":"a","label":"A"}]}]}}}`)
+	ev, ok := normalizeEvent(raw)
+	if !ok || ev.Form == nil || len(ev.Form.Fields) != 1 {
+		t.Fatalf("event = %+v ok=%v", ev, ok)
+	}
+	if !ev.Form.Fields[0].Conditional {
+		t.Fatalf("field should be conditional: %+v", ev.Form.Fields[0])
 	}
 }
 

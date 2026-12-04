@@ -151,26 +151,41 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 func (b *Bot) dispatch(ctx context.Context, handler domain.Handler, api *tgbotapi.BotAPI, update tgbotapi.Update) error {
 	if update.CallbackQuery != nil {
 		cb := update.CallbackQuery
-		id, decision, ok := parseCallback(cb.Data)
-		if !ok {
-			_, _ = api.Request(tgbotapi.NewCallback(cb.ID, "无效操作"))
-			return nil
-		}
-		_, _ = api.Request(tgbotapi.NewCallback(cb.ID, "已收到"))
 		chatID, messageID := "", ""
 		if cb.Message != nil {
 			chatID = strconv.FormatInt(cb.Message.Chat.ID, 10)
 			messageID = strconv.Itoa(cb.Message.MessageID)
 		}
-		return handler.Handle(ctx, domain.Inbound{
-			Kind:      domain.InboundApproval,
+		in := domain.Inbound{
 			Platform:  domain.PlatformTelegram,
 			EventID:   "cb:" + cb.ID,
 			UserID:    strconv.FormatInt(cb.From.ID, 10),
 			ChatID:    chatID,
 			MessageID: messageID,
-			Approval:  &domain.ApprovalDecision{ApprovalID: id, Decision: decision},
-		})
+		}
+		toastText := "已收到"
+		if choice, ok := parseFormCallback(cb.Data); ok {
+			in.Kind = domain.InboundForm
+			in.Form = &choice
+			switch choice.Action {
+			case domain.FormSubmit:
+				toastText = "已提交"
+			case domain.FormCancel:
+				toastText = "已取消"
+			default:
+				toastText = "已选择"
+			}
+		} else {
+			id, decision, ok := parseCallback(cb.Data)
+			if !ok {
+				_, _ = api.Request(tgbotapi.NewCallback(cb.ID, "无效操作"))
+				return nil
+			}
+			in.Kind = domain.InboundApproval
+			in.Approval = &domain.ApprovalDecision{ApprovalID: id, Decision: decision}
+		}
+		_, _ = api.Request(tgbotapi.NewCallback(cb.ID, toastText))
+		return handler.Handle(ctx, in)
 	}
 	if update.Message == nil || update.Message.From == nil || update.Message.From.IsBot {
 		return nil
@@ -203,6 +218,38 @@ func parseCallback(data string) (string, domain.Decision, bool) {
 	}
 }
 
+// parseFormCallback accepts "fq:<id>:<field>:<option>", "fq:<id>:submit" and
+// "fq:<id>:cancel". Indexes keep the payload well below Telegram's 64-byte
+// callback_data limit even for long option labels.
+func parseFormCallback(data string) (domain.FormChoice, bool) {
+	parts := strings.Split(data, ":")
+	if len(parts) < 3 || parts[0] != "fq" || parts[1] == "" {
+		return domain.FormChoice{}, false
+	}
+	choice := domain.FormChoice{FormID: parts[1]}
+	if len(parts) == 4 {
+		fieldIndex, err1 := strconv.Atoi(parts[2])
+		optionIndex, err2 := strconv.Atoi(parts[3])
+		if err1 != nil || err2 != nil || fieldIndex < 0 || optionIndex < 0 {
+			return domain.FormChoice{}, false
+		}
+		choice.Action = domain.FormChoose
+		choice.FieldIndex = fieldIndex
+		choice.OptionIndex = optionIndex
+		return choice, true
+	}
+	if len(parts) != 3 {
+		return domain.FormChoice{}, false
+	}
+	switch domain.FormAction(parts[2]) {
+	case domain.FormSubmit, domain.FormCancel:
+		choice.Action = domain.FormAction(parts[2])
+		return choice, true
+	default:
+		return domain.FormChoice{}, false
+	}
+}
+
 func (b *Bot) Send(ctx context.Context, chat domain.ChatRef, msg domain.Outbound) (domain.MessageRef, error) {
 	api, err := b.client()
 	if err != nil {
@@ -217,6 +264,9 @@ func (b *Bot) Send(ctx context.Context, chat domain.ChatRef, msg domain.Outbound
 	out.DisableWebPagePreview = true
 	if msg.Approval != nil {
 		out.ReplyMarkup = approvalKeyboard(msg.Approval.ID)
+	}
+	if msg.Form != nil {
+		out.ReplyMarkup = formKeyboard(*msg.Form)
 	}
 	sent, err := api.Send(out)
 	if err != nil {
@@ -244,20 +294,28 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 	edit := tgbotapi.NewEditMessageText(chatID, messageID, formatOutbound(msg))
 	edit.ParseMode = tgbotapi.ModeHTML
 	edit.DisableWebPagePreview = true
-	if _, err := api.Send(edit); err != nil {
+	if _, err := api.Send(edit); err != nil && !isNotModified(err) {
 		return b.wrapError(err)
 	}
-	if msg.ClearKeyboard {
-		// Remove stale inline buttons after the approval is resolved. A
-		// "message is not modified" error is harmless here.
+	if msg.Form != nil {
+		markup := tgbotapi.NewEditMessageReplyMarkup(chatID, messageID, formKeyboard(*msg.Form))
+		if _, err := api.Send(markup); err != nil && !isNotModified(err) {
+			return b.wrapError(err)
+		}
+	} else if msg.ClearKeyboard {
+		// Remove stale inline buttons after the approval or form is resolved.
 		clear := tgbotapi.NewEditMessageReplyMarkup(chatID, messageID, tgbotapi.InlineKeyboardMarkup{
 			InlineKeyboard: [][]tgbotapi.InlineKeyboardButton{},
 		})
-		if _, err := api.Send(clear); err != nil && !strings.Contains(strings.ToLower(err.Error()), "not modified") {
+		if _, err := api.Send(clear); err != nil && !isNotModified(err) {
 			b.log.Debug("clear telegram keyboard failed", "error", b.wrapError(err))
 		}
 	}
 	return nil
+}
+
+func isNotModified(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "not modified")
 }
 
 func (b *Bot) wrapError(err error) error {
@@ -277,4 +335,31 @@ func approvalKeyboard(id string) tgbotapi.InlineKeyboardMarkup {
 			tgbotapi.NewInlineKeyboardButtonData("总是允许", "ap:"+id+":always"),
 		),
 	)
+}
+
+func formKeyboard(p domain.FormPrompt) tgbotapi.InlineKeyboardMarkup {
+	var rows [][]tgbotapi.InlineKeyboardButton
+	for fieldIndex, field := range p.Fields {
+		for optionIndex, option := range field.Options {
+			label := truncateRunes(option.Label, 60)
+			if option.Selected {
+				label = "✅ " + label
+			}
+			// Keep the button text within Telegram's limit after the prefix.
+			label = truncateRunes(label, 60)
+			data := fmt.Sprintf("fq:%s:%d:%d", p.ID, fieldIndex, optionIndex)
+			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData(label, data),
+			))
+		}
+	}
+	if p.SubmitAllowed {
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("提交", "fq:"+p.ID+":submit"),
+		))
+	}
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("取消", "fq:"+p.ID+":cancel"),
+	))
+	return tgbotapi.NewInlineKeyboardMarkup(rows...)
 }

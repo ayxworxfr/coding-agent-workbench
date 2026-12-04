@@ -3,8 +3,13 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 )
+
+// ErrFormUnsupported is returned when the kernel generation cannot reply to
+// interactive forms. The service falls back to cancelling the form.
+var ErrFormUnsupported = errors.New("kernel does not support form replies")
 
 // Event is a normalized kernel event. The OpenCode adapter is responsible for
 // collapsing the different event generations (message.part.* and
@@ -23,6 +28,7 @@ type Event struct {
 	Status             string
 	Error              string
 	Permission         *Permission
+	Form               *Form
 	Raw                json.RawMessage
 }
 
@@ -41,6 +47,33 @@ type Permission struct {
 	Summary   string
 	Patterns  []string
 	V2        bool
+}
+
+// Form is an interactive form created by the kernel. Only option fields are
+// rendered by the workbench; the remaining field kinds are carried so the
+// service can reject the form instead of showing an unanswerable prompt.
+type Form struct {
+	ID        string
+	SessionID string
+	Title     string
+	Fields    []FormField
+}
+
+type FormField struct {
+	Key         string
+	Title       string
+	Description string
+	Type        string
+	Required    bool
+	Custom      bool
+	Conditional bool
+	Hidden      bool
+	Options     []FormOption
+}
+
+type FormOption struct {
+	Value string
+	Label string
 }
 
 type Session struct {
@@ -74,8 +107,9 @@ type Agent interface {
 	Prompt(ctx context.Context, sessionID, text string) error
 	Abort(ctx context.Context, sessionID string) error
 	ResolvePermission(ctx context.Context, permission Permission, decision string) error
-	// CancelForm dismisses an interactive question/form. The workbench has no
-	// form UI yet; cancelling is preferable to blocking the kernel forever.
+	// ReplyForm answers an interactive form with field key -> option value.
+	ReplyForm(ctx context.Context, sessionID, formID string, answer map[string]any) error
+	// CancelForm dismisses a form that the workbench cannot or will not render.
 	CancelForm(ctx context.Context, sessionID, formID string) error
 	Messages(ctx context.Context, sessionID string) ([]Message, error)
 	ListProviders(ctx context.Context) ([]Provider, error)

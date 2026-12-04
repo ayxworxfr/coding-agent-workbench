@@ -360,6 +360,14 @@ type apiMessage struct {
 	} `json:"parts"`
 }
 
+func (c *Client) ReplyForm(ctx context.Context, sessionID, formID string, answer map[string]any) error {
+	if !c.isV2() {
+		return agent.ErrFormUnsupported
+	}
+	path := "/api/session/" + url.PathEscape(sessionID) + "/form/" + url.PathEscape(formID) + "/reply"
+	return c.do(ctx, http.MethodPost, path, nil, map[string]any{"answer": answer}, nil)
+}
+
 func (c *Client) CancelForm(ctx context.Context, sessionID, formID string) error {
 	escapedSession, escapedForm := url.PathEscape(sessionID), url.PathEscape(formID)
 	if c.isV2() {
