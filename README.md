@@ -122,6 +122,8 @@ curl -s http://127.0.0.1:8090/readyz
 
 Telegram 消息用 HTML 模式渲染：标题加粗、代码块用 `<pre><code>`、表格放在等宽块里、任务列表转 ☑/☐、分隔线转 `────────`，其余文本全部转义，避免模型输出破坏 HTML。审批键盘分两行：第一行「允许一次 / 拒绝」，第二行「总是允许」。
 
+Telegram 连接失败不会让整个进程退出：控制面会记录警告并每 5 秒重试，连接成功后才开始长轮询；飞书和 HTTP API 不受影响。SDK 的错误日志会脱敏 `bot<token>`，不会把 token 写进日志。中国大陆网络通常需要给进程设置 `HTTPS_PROXY`，`.env` 里已给出本机示例。
+
 Telegram 的编辑接口有频率限制，控制面默认 1.5 秒合并一次更新；最终消息会立即刷新。
 
 ## IM 内命令
@@ -225,6 +227,7 @@ GET /api/v1/providers
 - **`kernel did not become ready`**：确认 `opencode serve --hostname 127.0.0.1 --port 4096` 已启动，`OPENCODE_BASE_URL` 一致；如果设置了 Basic Auth，确认 `OPENCODE_PASSWORD` 与内核的 `OPENCODE_SERVER_PASSWORD` 相同。
 - **飞书没反应**：看日志是否有 `feishu websocket ready`；确认应用版本已发布、事件订阅是长连接、机器人被拉进群；确认发送者在白名单。
 - **Telegram 一直 401/409**：token 错误，或同一个 bot 还有另一个进程在 `getUpdates`。同一 token 只能有一个长轮询消费者。
+- **Telegram 连接 EOF/超时**：需要出站代理。确认 `HTTPS_PROXY` 对 workbench 进程可见（`make run` 会读取 `.env`）；日志里的 `telegram connect failed; retrying` 不会影响飞书。
 - **审批按钮点了没反应**：确认飞书卡片回调 `card.action.trigger` 已订阅；Telegram 回调数据只包含短审批 ID，过期后会提示“审批已过期”。
 - **消息更新太频繁/429**：把 `WORKBENCH_STREAM_INTERVAL` 调到 `2s` 或 `3s`。
 - **任务卡住**：`/status` 看状态，`/stop` 中断；内核日志在 `opencode serve` 的终端或 systemd journal 里。

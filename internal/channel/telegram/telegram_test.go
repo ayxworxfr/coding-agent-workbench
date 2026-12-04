@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
@@ -15,6 +16,18 @@ func TestParseCallback(t *testing.T) {
 		if _, _, ok := parseCallback(bad); ok {
 			t.Fatalf("%q should be invalid", bad)
 		}
+	}
+}
+
+func TestRedactSecret(t *testing.T) {
+	token := "123456:ABC-DEF"
+	message := `Post "https://api.telegram.org/bot` + token + `/getMe": EOF`
+	got := redactSecret(message, token)
+	if strings.Contains(got, token) {
+		t.Fatalf("token was not redacted: %q", got)
+	}
+	if !strings.Contains(got, "<telegram-token>") {
+		t.Fatalf("redaction marker missing: %q", got)
 	}
 }
 

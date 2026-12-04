@@ -63,9 +63,9 @@ flowchart LR
   connection dispatcher (`OnP2MessageReceiveV1`, `OnP2CardActionTrigger`); Card
   2.0 header/tone, sectioned body, `hr` separators and `PATCH` updates.
   `markdown.go` adapts model output for Feishu's renderer.
-- `internal/channel/telegram` — `go-telegram-bot-api/v5`; long polling,
-  Markdown→Telegram-HTML conversion (`format.go`), inline approval keyboards,
-  `editMessageText`.
+- `internal/channel/telegram` — `go-telegram-bot-api/v5`; lazy connection with
+  retry, long polling, Markdown→Telegram-HTML conversion (`format.go`), inline
+  approval keyboards, `editMessageText`. SDK logs and errors are redacted.
 - `internal/service` — session mapping, one active run per session, event
   normalization, throttled stream updates, approval lifecycle, `/new`, `/stop`,
   `/status`, `/cwd`, `/help`; `buildOutbound` fills the structured sections.
@@ -157,7 +157,11 @@ Basic Auth, but it is still a local trust boundary.
 - Inbound event IDs are deduped in `processed_events`; Telegram uses
   `update_id`, Feishu uses the event header ID.
 - Logs must not include message bodies, tokens or API keys. Use structured
-  `slog` fields (`run`, `session`, `platform`, `approval`).
+  `slog` fields (`run`, `session`, `platform`, `approval`). Telegram SDK errors
+  embed the bot token in request URLs; always pass them through
+  `telegram.redactSecret` and never let the SDK's default logger print them.
+- Telegram's channel connects lazily and retries every 5 seconds. A network or
+  proxy failure must never prevent Feishu or the HTTP API from starting.
 
 ## Testing
 
@@ -170,7 +174,8 @@ Basic Auth, but it is still a local trust boundary.
 - `internal/channel/feishu` tests assert card header/sections and
   `adaptMarkdown`; `card_test.go` covers approval buttons and tool layout.
 - `internal/channel/telegram` tests cover callback data, the two-row keyboard,
-  and Markdown→HTML conversion (headings, rules, fences, links, tables).
+  Markdown→HTML conversion (headings, rules, fences, links, tables), and token
+  redaction.
 - Run `go test -race ./...` before finishing concurrency changes. The test suite
   must not require network, a bot token or a running OpenCode.
 - If the OpenCode event/endpoint shape changes, update `normalize.go`,
