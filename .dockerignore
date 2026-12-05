@@ -1,0 +1,14 @@
+.git
+.github
+.vscode
+bin
+dist
+data
+workspace
+.env
+.env.*
+coverage.out
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

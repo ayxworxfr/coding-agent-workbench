@@ -39,7 +39,8 @@ if [[ -z "$ASSET" ]]; then
   esac
 fi
 
-BASE="https://github.com/anomalyco/opencode/releases/download/${VERSION}"
+BASE="${OPENCODE_BASE_URL:-https://github.com/anomalyco/opencode/releases/download}"
+BASE="${BASE%/}/${VERSION}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 

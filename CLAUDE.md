@@ -26,6 +26,8 @@ make build                # bin/workbench, CGO_ENABLED=0
 make run                  # go run ./cmd/workbench (auto-loads .env)
 make opencode             # download/verify pinned OpenCode for the current platform
 make opencode-serve       # run ./bin/opencode with OPENCODE_SERVER_PASSWORD from .env
+make docker               # build the workbench + OpenCode container image
+make docker-run           # run that image with .env and workspace/
 scripts/fetch-opencode.sh [asset] [outdir]  # explicit asset, used by release CI
 ```
 
@@ -35,10 +37,11 @@ current-package test config, and an opt-in `TestOpenCodeEndToEnd` config.
 `opencode: fetch` and `opencode: serve`. `.vscode/settings.json` defaults the
 Go test command to `-race` and excludes generated directories.
 
-CI is `.github/workflows/ci.yml` (gofmt, vet, test -race, build). Release is
-`.github/workflows/release.yml` on `v*` tags; it builds the workbench matrix,
-downloads the matching OpenCode asset, verifies SHA256, packages both binaries
-plus README/env/systemd/license, and publishes via `gh release create`.
+CI is `.github/workflows/ci.yml` (gofmt, vet, test -race, build, image build).
+Release is `.github/workflows/release.yml` on `v*` tags; it builds the
+workbench matrix, downloads the matching OpenCode asset, verifies SHA256,
+packages both binaries plus README/env/systemd/license, publishes via
+`gh release create`, and pushes multi-arch images to GHCR.
 
 ## Architecture
 
@@ -324,3 +327,13 @@ Basic Auth, but it is still a local trust boundary.
   Telegram channel.
 - The pinned OpenCode release is `v2.4.4`; `scripts/fetch-opencode.sh` verifies
   `SHA256SUMS`. Do not replace it with an unverified download.
+- The Docker image runs both processes in one container: `docker/entrypoint.sh`
+  starts `opencode serve` on loopback and `workbench` in the foreground, and
+  forwards TERM to both. `WORKBENCH_LISTEN` defaults to `0.0.0.0:8090` inside
+  the image, `WORKBENCH_WORKDIR` to `/workspace`, and `WORKBENCH_DB` to
+  `/data/workbench.db`. The image runs as non-root `workbench` (UID 1000);
+  bind-mounted workspaces must be writable by that UID. Do not publish 8090
+  beyond the host loopback. The Dockerfile cross-compiles Go on
+  `$BUILDPLATFORM` and downloads the OpenCode asset matching `$TARGETARCH`, so
+  multi-arch builds do not need QEMU for the Go stage. CI builds the image;
+  release pushes `linux/amd64` and `linux/arm64` to GHCR.

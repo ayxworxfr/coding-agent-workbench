@@ -40,7 +40,7 @@ flowchart LR
 - 重启后把未完成任务标记为 aborted，不伪造“仍在运行”。
 - 事件去重持久化到 SQLite，长连接重投不会重复执行。
 - 跨平台构建：Linux / macOS / Windows × amd64 / arm64。
-- GitHub Actions 自动测试、打包 workbench + 匹配平台的 OpenCode 二进制。
+- GitHub Actions 自动测试、打包 workbench + 匹配平台的 OpenCode 二进制，并构建容器镜像。
 
 ## 快速开始
 
@@ -96,6 +96,46 @@ curl -s http://127.0.0.1:8090/readyz
 | `OPENCODE_API_KEY` | 供应商 Key；留空回退 `DEEPSEEK_API_KEY` |
 
 白名单为空时拒绝所有人，并回复对方的 ID，方便首次接入。生产环境不要留空运行。
+
+## Docker
+
+镜像内同时包含 workbench 和匹配架构的 OpenCode 内核，不需要再装 Go、OpenCode 或 systemd。
+
+```bash
+cp .env.example .env
+chmod 600 .env
+$EDITOR .env
+
+# 构建并后台启动（首次会下载 OpenCode）
+docker compose up -d --build
+
+# 查看日志 / 停止
+docker compose logs -f workbench
+docker compose down
+```
+
+发布版本会推送多架构（amd64 / arm64）镜像到 GitHub Container Registry，也可以直接用：
+
+```bash
+docker pull ghcr.io/ayxworxfr/coding-agent-workbench:latest
+
+docker run -d --name workbench \
+  --env-file .env \
+  -e WORKBENCH_LISTEN=0.0.0.0:8090 \
+  -e WORKBENCH_WORKDIR=/workspace \
+  -e WORKBENCH_DB=/data/workbench.db \
+  -p 127.0.0.1:8090:8090 \
+  -v "$PWD/workspace:/workspace" \
+  -v workbench-data:/data \
+  ghcr.io/ayxworxfr/coding-agent-workbench:latest
+```
+
+- 容器内跑两个进程：`opencode serve` 只监听 `127.0.0.1:4096`，`workbench` 监听 `0.0.0.0:8090`；它自己等待内核就绪。
+- 容器默认用非 root 用户 `workbench`（UID 1000）。`/workspace` 是 Agent 的工作目录，`/data` 保存 SQLite；`docker compose down` 不会删命名卷。
+- 端口只映射到宿主机回环地址，不要 `0.0.0.0:8090:8090` 暴露到公网。
+- 容器里访问宿主机代理用 `host.docker.internal`（compose 已配置 `host-gateway`），例如 `.env` 里写 `HTTPS_PROXY=http://host.docker.internal:7897`，而不是 `127.0.0.1`。
+- Linux 宿主机用户 UID 不是 1000 时，给 `./workspace` 对应 UID 的写权限，或用 `--user` 运行并准备可写的主目录。
+- 本地开发也可以用 `make docker` 构建、`make docker-run` 用当前 `.env` 和 `workspace` 后台启动；`make docker-stop` 停止，`make docker-restart` 重新构建并重建容器，`make docker-logs` 看日志。用 compose 时对应 `docker compose stop` / `restart` / `down`。
 
 ## 飞书接入
 
@@ -206,6 +246,8 @@ make test-race   # 竞态检测
 make build       # bin/workbench
 make lint        # gofmt + go vet
 make opencode    # 下载并校验当前平台 OpenCode
+make docker      # 构建 workbench + OpenCode 容器镜像
+make docker-run  # 用 .env 和 workspace 运行镜像
 ```
 
 推 `v*` tag 会触发 `.github/workflows/release.yml`：
@@ -213,6 +255,7 @@ make opencode    # 下载并校验当前平台 OpenCode
 - 矩阵构建 Linux（glibc）和 macOS 的 amd64/arm64；musl 与 Windows 条目保留在 workflow 中但默认注释。
 - 每个包内包含 `workbench`、匹配平台的 `opencode`、README、配置样例、systemd unit 和 OpenCode LICENSE。
 - 生成 `checksums.txt` 并发布到 GitHub Release。
+- 同时构建并推送 `linux/amd64`、`linux/arm64` 镜像到 `ghcr.io/<owner>/<repo>`；标签为版本号、`major.minor` 和 `latest`（预发布标签不更新 `latest`）。
 
 ## HTTP API
 

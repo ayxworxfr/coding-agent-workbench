@@ -1,0 +1,89 @@
+# syntax=docker/dockerfile:1
+
+# Build the control plane without requiring the target platform's toolchain,
+# then fetch the matching OpenCode release for the runtime architecture.
+ARG GO_VERSION=1.26
+ARG OPENCODE_VERSION=v2.4.4
+
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS build
+WORKDIR /src
+
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
+ARG GOPROXY
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    GOPROXY="${GOPROXY:-https://proxy.golang.org,direct}" go mod download
+
+COPY . .
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=dev
+ARG COMMIT=none
+ARG DATE=unknown
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-$(go env GOHOSTARCH)} \
+    go build -trimpath \
+      -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
+      -o /out/workbench ./cmd/workbench
+
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS opencode
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
+ARG OPENCODE_VERSION
+ARG OPENCODE_BASE_URL
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl tar \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY scripts/fetch-opencode.sh scripts/fetch-opencode.sh
+RUN arch="${TARGETARCH:-$(uname -m)}"; \
+    case "${arch}" in \
+      amd64|x86_64) asset=opencode-linux-x64.tar.gz ;; \
+      arm64|aarch64) asset=opencode-linux-arm64.tar.gz ;; \
+      *) echo "unsupported TARGETARCH: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    chmod +x scripts/fetch-opencode.sh; \
+    OPENCODE_VERSION="${OPENCODE_VERSION}" OPENCODE_BASE_URL="${OPENCODE_BASE_URL}" \
+      scripts/fetch-opencode.sh "${asset}" /out; \
+    touch /out/OPENCODE_LICENSE
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      bash ca-certificates curl git jq less openssh-client procps ripgrep tini tzdata \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --home-dir /home/workbench --shell /bin/bash workbench \
+ && mkdir -p /workspace /data \
+ && chown -R workbench:workbench /home/workbench /workspace /data
+
+COPY --from=build /out/workbench /usr/local/bin/workbench
+COPY --from=opencode /out/opencode /usr/local/bin/opencode
+COPY --from=opencode /out/OPENCODE_LICENSE /usr/share/licenses/opencode/LICENSE
+COPY README.md THIRD_PARTY_NOTICES.md /usr/share/doc/workbench/
+COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
+
+ENV HOME=/home/workbench \
+    XDG_CONFIG_HOME=/home/workbench/.config \
+    XDG_DATA_HOME=/home/workbench/.local/share \
+    XDG_CACHE_HOME=/home/workbench/.cache \
+    WORKBENCH_LISTEN=0.0.0.0:8090 \
+    WORKBENCH_DB=/data/workbench.db \
+    WORKBENCH_WORKDIR=/workspace \
+    OPENCODE_BASE_URL=http://127.0.0.1:4096 \
+    OPENCODE_USERNAME=opencode
+
+USER workbench
+WORKDIR /workspace
+EXPOSE 8090
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8090/healthz || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
