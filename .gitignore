@@ -5,6 +5,7 @@ data/
 workspace/*
 !workspace/.gitkeep
 !workspace/AGENTS.md
+!workspace/opencode.json
 !workspace/.claude/
 skills/*
 !skills/.gitkeep

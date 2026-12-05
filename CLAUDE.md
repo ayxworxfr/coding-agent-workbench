@@ -324,10 +324,15 @@ index at startup, so restart it after changing skills.
 - `workspace/AGENTS.md` is the project instruction file. It tells the agent to
   load `assisting-as-xiaoka` before answering; the skill lives at
   `workspace/.claude/skills/assisting-as-xiaoka/SKILL.md`.
-- Keep the persona in `soul.md`, not in `SKILL.md`. The main skill is the
-  workflow (answer gate, forbidden outputs, reply skeleton) and links to
-  `soul.md`; the persona file is loaded on demand (progressive disclosure).
-  Editing `soul.md` changes the persona without touching the workflow.
+- Keep the persona in `references/soul.md` under the skill directory, not in
+  `SKILL.md`. The main skill is the workflow (answer gate, forbidden outputs,
+  reply skeleton) and links to the persona; the persona file is a static
+  reference (progressive disclosure). Editing `references/soul.md` changes the
+  persona without touching the workflow.
+- `workspace/opencode.json` declares the persona in `instructions`, so OpenCode
+  injects the full file into every session. Do not rely on the model reading a
+  referenced file on demand: the skill index exposes only `SKILL.md`, and the
+  model can answer from the index description without opening references.
 - `make skills-sync` merges `$HOME/.claude/skills` and `$HOME/.agents/skills`
   into `./skills`, dereferencing symlinks; `docker-run` and compose mount that
   directory read-only at `/home/workbench/.claude/skills`. `skills/` is
