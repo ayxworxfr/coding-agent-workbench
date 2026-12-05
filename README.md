@@ -160,8 +160,9 @@ Dockerfile、`make docker` 和 `docker compose build` 都默认使用 `mirrors.t
 
 OpenCode 会从工作目录和容器 home 读取 skills。镜像本身不包含任何个人 skill。
 
-- **项目级（零配置）**：`workspace/.claude/skills/`、`workspace/.agents/skills/`、`workspace/.opencode/skills/` 都会被索引。仓库自带 `workspace/.claude/skills/assisting-users/`（默认人设叫小卡）和 `workspace/AGENTS.md`，后者要求每次回答前先加载这个 skill。项目级 skill 随 `./workspace` 挂载进容器，其他人克隆仓库即可复用。
-- 人设放在 `workspace/.claude/skills/assisting-users/references/soul.md`，由 `workspace/opencode.json` 的 `instructions` 自动加载；`SKILL.md` 只保留回答流程和禁止项，改名字、语气、性格只需要改 `soul.md`。skill 名和人设解耦，换一套人设不用改 skill 名。
+- **项目级（零配置）**：`workspace/.claude/skills/`、`workspace/.agents/skills/`、`workspace/.opencode/skills/` 都会被索引。仓库自带 `workspace/.claude/skills/inhabiting-persona/`（人格驻留：人格卡、跨会话记忆、主动开口与动作闸门）和 `workspace/AGENTS.md`，后者说明角色由该 skill 管理、按触发词进入。项目级 skill 随 `./workspace` 挂载进容器，其他人克隆仓库即可复用。
+- 人格卡在 `workspace/.claude/skills/inhabiting-persona/assets/persona-card.md`；`SKILL.md` 只保留触发、铁律和主流程，`references/` 按需读取。记忆和状态默认写到 `~/.local/share/inhabiting-persona/`（`PERSONA_HOME` 可覆盖），不随仓库提交。
+- 该 skill 的脚本是 Node.js（`.mjs`，仅用标准库）。容器镜像没有 Node，脚本流程只在宿主机有 `node` 时可用（例如 `make run`）；没有 Node 时退化为按人格卡和 `references/` 口头执行。
 - **全局级**：`make skills-sync` 会把 `~/.claude/skills` 和 `~/.agents/skills` 解引用合并到 `./skills`，容器把它只读挂到 `/home/workbench/.claude/skills`。compose 可以用 `WORKBENCH_SKILLS_DIR` 覆盖，默认 `./skills`。
 - 直接 bind mount 不会跟随 symlink；`skills-sync` 会解引用。不使用同步时也可以直接把 skill 放进 `./skills`；再次执行 `make skills-sync` 会先清空该目录（保留 `.gitkeep`）。
 - 修改 skills 后重新执行 `make skills-sync` 并重启容器，内核会在启动时重新建索引。容器路径固定为 `/home/workbench/.claude/skills`；`.claude` 和 `.agents` 两个来源在同步时已经合并。

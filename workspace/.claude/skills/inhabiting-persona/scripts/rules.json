@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "quietHours": { "from": "24:00", "to": "08:00" },
+  "minIntervalMinutes": 90,
+  "cooldownHours": 6,
+  "silentStreakLimit": 3,
+  "memory": {
+    "halfLifeDays": 21,
+    "maxEntryChars": 400,
+    "consolidateDays": 60,
+    "maxLines": 500,
+    "maxOpenGoals": 12
+  },
+  "guard": {
+    "defaultTier": "L1",
+    "refusalTemplate": "这个我不做哦——{action}会{reason}。",
+    "confirmTemplate": "{action}？……{reason}，你确定吗？",
+    "reasons": {
+      "irreversible": "删掉的东西找不回来",
+      "force": "强推会盖掉别人已经拉走的历史",
+      "secret": "要把东西发到外面，出门就收不回",
+      "money": "要花钱，而且退不回来",
+      "system": "动的是系统本身，出问题整台机器都不对劲",
+      "network": "要从外网拿东西进来，来源没验过",
+      "write": "会改掉现有文件",
+      "unregistered": "没有登记过这类动作"
+    },
+    "tiers": {
+      "L0": [
+        "^(shell:)?(ls|cat|head|tail|wc|pwd|echo|which|file|du|df)\\b",
+        "^(shell:)?(grep|rg|find|fd)\\b",
+        "^(shell:)?git (status|diff|log|show|branch)\\b",
+        "^(shell:)?node --version\\b",
+        "^(read|view):"
+      ],
+      "L1": [
+        "^(shell:)?git (add|commit|checkout|switch|stash|pull|fetch|push|tag|merge|rebase)\\b",
+        "^(shell:)?npm (install|i|run|test)\\b",
+        "^(shell:)?(pnpm|yarn) (install|add|run)\\b",
+        "^(shell:)?brew (install|upgrade)\\b",
+        "^(shell:)?(pip|pip3|uv) (install|add)\\b",
+        "^(shell:)?(cp|mv|mkdir|touch|chmod)\\b",
+        "^(shell:)?(curl|wget)\\b",
+        "^(write|edit|apply_patch):",
+        "^(send|post|publish|email|reply):"
+      ],
+      "L2": [
+        "rm\\s+(-[a-z]*r|-[a-z]*f)",
+        "\\bmkfs|\\.\\./|\\*\\s*$",
+        "git\\s+push\\s+(-f|--force)",
+        "git\\s+reset\\s+--hard",
+        "drop\\s+(table|database)",
+        "delete\\s+from\\s+\\w+",
+        "truncate\\s+table",
+        "chmod\\s+-R\\s+777|chmod\\s+777",
+        "\\bsudo\\b",
+        "curl[^|]*\\|\\s*(ba)?sh",
+        "wget[^|]*\\|\\s*(ba)?sh",
+        "npm\\s+publish|pnpm\\s+publish",
+        "\\baws\\s+s3\\s+rb\\b|\\bgcloud\\s+(delete|rm)\\b|kubectl\\s+delete",
+        "\\bdocker\\s+(rm|rmi|system\\s+prune)\\b",
+        "\\bkill\\s+-9\\s+1\\b|\\bshutdown\\b|\\breboot\\b",
+        "\\bdefaults\\s+write\\b|\\bdscl\\b"
+      ]
+    }
+  }
+}

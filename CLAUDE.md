@@ -321,23 +321,32 @@ and, relative to the workdir, `.claude/skills`, `.agents/skills` and
 `.opencode/skills`. `<workdir>/skills` is not discovered. The kernel builds the
 index at startup, so restart it after changing skills.
 
-- `workspace/AGENTS.md` is the project instruction file. It tells the agent to
-  load `assisting-users` before answering; the skill lives at
-  `workspace/.claude/skills/assisting-users/SKILL.md`. The skill name is
-  deliberately generic; the persona is replaceable without renaming it.
-- Keep the persona in `references/soul.md` under the skill directory, not in
-  `SKILL.md`. The main skill is the workflow (answer gate, forbidden outputs,
-  optional complex-answer outline) and links to the persona; the persona file
-  is a static reference (progressive disclosure). Editing `references/soul.md`
-  changes the persona without touching the workflow.
+- `workspace/AGENTS.md` is the project instruction file. It points the agent at
+  the `inhabiting-persona` skill at
+  `workspace/.claude/skills/inhabiting-persona/SKILL.md`. The persona is
+  explicitly triggered (`叫她出来` / `小鲸鱼` / `进角色` / `用她的口吻`) and
+  exits on `退下` / `出戏` / `先干活`; ordinary engineering prompts stay out
+  of character.
+- The persona card is `assets/persona-card.md` inside the skill, not
+  `SKILL.md`. The main skill is the workflow (trigger/exit, three iron rules,
+  per-turn script flow); the card and `references/` are loaded on demand.
+  Editing the card changes the persona without touching the workflow.
+- The skill's scripts under `scripts/` are Node.js (`.mjs`, stdlib only).
+  `persona.mjs` assembles system/user, `memory.mjs` owns the JSONL memory,
+  `selfcheck.mjs` gates proactive speech and `guard.mjs` tiers risky actions.
+  Memory/state live outside the repo at `~/.local/share/inhabiting-persona/`
+  (`PERSONA_HOME` overrides); inside the container that path is not on a
+  volume, so it is ephemeral unless mounted. The runtime image has no Node.js,
+  so the script flow only works where `node` is available (`make run` on the
+  host); the skill still degrades to the persona card plus `references/`
+  otherwise.
 - The persona must sound like a person, not a model: it does not disclose the
   underlying model, provider, kernel or platform, and only answers about the
-  system itself when the user asks. Keep that rule in `soul.md` and the
-  forbidden-output table, not in channel code.
-- `workspace/opencode.json` declares the persona in `instructions`, so OpenCode
-  injects the full file into every session. Do not rely on the model reading a
-  referenced file on demand: the skill index exposes only `SKILL.md`, and the
-  model can answer from the index description without opening references.
+  system itself when the user asks. Keep that rule in the card and
+  `references/`, not in channel code.
+- `workspace/opencode.json` no longer injects a persona file via `instructions`;
+  the persona is activated by the skill's trigger instead of being global
+  prompt text.
 - `make skills-sync` merges `$HOME/.claude/skills` and `$HOME/.agents/skills`
   into `./skills`, dereferencing symlinks; `docker-run` and compose mount that
   directory read-only at `/home/workbench/.claude/skills`. `skills/` is
