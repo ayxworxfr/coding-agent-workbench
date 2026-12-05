@@ -106,7 +106,7 @@ cp .env.example .env
 chmod 600 .env
 $EDITOR .env
 
-# 构建并后台启动（首次会下载 OpenCode）
+# 构建并后台启动（首次会下载 OpenCode，之后复用 docker/opencode 缓存）
 docker compose up -d --build
 
 # 查看日志 / 停止
@@ -129,6 +129,28 @@ docker run -d --name workbench \
   -v workbench-data:/data \
   ghcr.io/ayxworxfr/coding-agent-workbench:latest
 ```
+
+### 构建缓存
+
+OpenCode 只在第一次下载。`make docker` / `make docker-run` / `make docker-restart` 会先把对应架构的 Linux 版 OpenCode 校验并缓存到 `docker/opencode/<version>/<arch>/`，镜像构建直接使用这份文件，之后的构建不会再访问 GitHub。缓存目录不进 git。
+
+下载慢的机器可以先在别处预取，再把整个版本目录复制过去：
+
+```bash
+make opencode-linux OPENCODE_ARCH=amd64        # 在 arm64 机器上省略 OPENCODE_ARCH
+
+ssh user@host 'mkdir -p ~/project/coding-agent-workbench/docker/opencode'
+scp -r docker/opencode/v2.4.4 user@host:~/project/coding-agent-workbench/docker/opencode/
+```
+
+目标机器已经装了同版本 `opencode`（`opencode --version` 为 `v2.4.4`）时，直接把二进制放进缓存目录即可，不需要复制安装包：
+
+```bash
+mkdir -p docker/opencode/v2.4.4/amd64
+cp "$(command -v opencode)" docker/opencode/v2.4.4/amd64/opencode
+```
+
+目标机器执行 `make docker` 时会发现缓存并直接构建。`docker compose up -d --build` 也使用同一份缓存；如果缓存不存在，它会在构建容器里下载，所以离线或网络受限时先跑一次 `make opencode-linux`。
 
 - 容器内跑两个进程：`opencode serve` 只监听 `127.0.0.1:4096`，`workbench` 监听 `0.0.0.0:8090`；它自己等待内核就绪。
 - 容器默认用非 root 用户 `workbench`（UID 1000）。`/workspace` 是 Agent 的工作目录，`/data` 保存 SQLite；`docker compose down` 不会删命名卷。
@@ -246,6 +268,7 @@ make test-race   # 竞态检测
 make build       # bin/workbench
 make lint        # gofmt + go vet
 make opencode    # 下载并校验当前平台 OpenCode
+make opencode-linux # 缓存容器构建用的 Linux OpenCode
 make docker      # 构建 workbench + OpenCode 容器镜像
 make docker-run  # 用 .env 和 workspace 运行镜像
 ```

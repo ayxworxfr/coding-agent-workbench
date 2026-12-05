@@ -5,6 +5,7 @@ bin
 dist
 data
 workspace
+docker/opencode/dl
 .env
 .env.*
 coverage.out

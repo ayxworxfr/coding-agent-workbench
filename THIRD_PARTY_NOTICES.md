@@ -9,7 +9,8 @@ license as `OPENCODE_LICENSE`.
 - Project: https://github.com/anomalyco/opencode
 - Pinned release: `v2.4.4`
 - License: MIT
-- Release archives include the upstream `LICENSE` file.
+- Release archives include the upstream `LICENSE` file. The container image
+  copies the upstream license vendored at `third_party/opencode/LICENSE`.
 
 ## Go dependencies
 

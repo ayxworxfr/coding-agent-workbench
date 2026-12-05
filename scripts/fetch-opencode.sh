@@ -45,8 +45,10 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "downloading ${VERSION}/${ASSET}"
-curl -fL --retry 3 --retry-delay 2 -o "$TMP/$ASSET" "$BASE/$ASSET"
-curl -fL --retry 3 --retry-delay 2 -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS"
+curl -fL --retry 3 --retry-all-errors --retry-delay 2 --connect-timeout 15 \
+  -o "$TMP/$ASSET" "$BASE/$ASSET"
+curl -fL --retry 3 --retry-all-errors --retry-delay 2 --connect-timeout 15 \
+  -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS"
 
 EXPECTED="$(awk -v a="$ASSET" '$2 == a {print $1}' "$TMP/SHA256SUMS")"
 if [[ -z "$EXPECTED" ]]; then
@@ -91,7 +93,11 @@ else
 fi
 
 # Keep the kernel license next to the binary for redistributable packages.
-if curl -fsSL --retry 2 -o "$OUT/OPENCODE_LICENSE" \
+# Docker builds use the license vendored in third_party/ and set this to 1 so
+# a blocked raw.githubusercontent.com cannot stall the build.
+if [[ "${OPENCODE_SKIP_LICENSE:-0}" == "1" ]]; then
+  :
+elif curl -fsSL --retry 2 --connect-timeout 10 -o "$OUT/OPENCODE_LICENSE" \
   "https://raw.githubusercontent.com/anomalyco/opencode/${VERSION}/LICENSE"; then
   :
 else

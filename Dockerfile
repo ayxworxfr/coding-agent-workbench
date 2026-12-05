@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Build the control plane without requiring the target platform's toolchain,
-# then fetch the matching OpenCode release for the runtime architecture.
+# then use a cached OpenCode release or download the matching one.
 ARG GO_VERSION=1.26
 ARG OPENCODE_VERSION=v2.4.4
 
@@ -41,16 +41,26 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY scripts/fetch-opencode.sh scripts/fetch-opencode.sh
+# Release binaries cached by `make opencode-linux`, or copied in with scp.
+# A clean checkout only has .gitkeep here, so CI still downloads the release.
+COPY docker/opencode/ /assets/
 RUN arch="${TARGETARCH:-$(uname -m)}"; \
     case "${arch}" in \
-      amd64|x86_64) asset=opencode-linux-x64.tar.gz ;; \
-      arm64|aarch64) asset=opencode-linux-arm64.tar.gz ;; \
+      amd64|x86_64) arch=amd64; asset=opencode-linux-x64.tar.gz ;; \
+      arm64|aarch64) arch=arm64; asset=opencode-linux-arm64.tar.gz ;; \
       *) echo "unsupported TARGETARCH: ${arch}" >&2; exit 1 ;; \
     esac; \
+    mkdir -p /out; \
     chmod +x scripts/fetch-opencode.sh; \
-    OPENCODE_VERSION="${OPENCODE_VERSION}" OPENCODE_BASE_URL="${OPENCODE_BASE_URL}" \
-      scripts/fetch-opencode.sh "${asset}" /out; \
-    touch /out/OPENCODE_LICENSE
+    cached="/assets/${OPENCODE_VERSION}/${arch}/opencode"; \
+    if [ -f "${cached}" ]; then \
+      echo "using cached OpenCode ${OPENCODE_VERSION} for ${arch}"; \
+      install -m 0755 "${cached}" /out/opencode; \
+    else \
+      echo "no cached OpenCode ${OPENCODE_VERSION} for ${arch}; downloading ${asset}"; \
+      OPENCODE_VERSION="${OPENCODE_VERSION}" OPENCODE_BASE_URL="${OPENCODE_BASE_URL}" \
+        OPENCODE_SKIP_LICENSE=1 scripts/fetch-opencode.sh "${asset}" /out; \
+    fi
 
 FROM debian:bookworm-slim AS runtime
 
@@ -64,7 +74,7 @@ RUN apt-get update \
 
 COPY --from=build /out/workbench /usr/local/bin/workbench
 COPY --from=opencode /out/opencode /usr/local/bin/opencode
-COPY --from=opencode /out/OPENCODE_LICENSE /usr/share/licenses/opencode/LICENSE
+COPY third_party/opencode/LICENSE /usr/share/licenses/opencode/LICENSE
 COPY README.md THIRD_PARTY_NOTICES.md /usr/share/doc/workbench/
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh

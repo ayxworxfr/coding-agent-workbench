@@ -25,6 +25,7 @@ make lint                 # gofmt check + go vet
 make build                # bin/workbench, CGO_ENABLED=0
 make run                  # go run ./cmd/workbench (auto-loads .env)
 make opencode             # download/verify pinned OpenCode for the current platform
+make opencode-linux       # cache the Linux OpenCode release used by docker builds
 make opencode-serve       # run ./bin/opencode with OPENCODE_SERVER_PASSWORD from .env
 make docker               # build the workbench + OpenCode container image
 make docker-run           # run that image with .env and workspace/
@@ -334,6 +335,11 @@ Basic Auth, but it is still a local trust boundary.
   `/data/workbench.db`. The image runs as non-root `workbench` (UID 1000);
   bind-mounted workspaces must be writable by that UID. Do not publish 8090
   beyond the host loopback. The Dockerfile cross-compiles Go on
-  `$BUILDPLATFORM` and downloads the OpenCode asset matching `$TARGETARCH`, so
-  multi-arch builds do not need QEMU for the Go stage. CI builds the image;
-  release pushes `linux/amd64` and `linux/arm64` to GHCR.
+  `$BUILDPLATFORM` and uses `docker/opencode/<version>/<arch>/opencode` when
+  present, otherwise it downloads the asset matching `$TARGETARCH`, so
+  multi-arch builds do not need QEMU for the Go stage. `make opencode-linux`
+  populates that cache; it is gitignored and can be scp'd to a machine with a
+  slow GitHub connection. The image uses the MIT license vendored in
+  `third_party/opencode/LICENSE`. CI builds the image from a clean checkout
+  (cache absent, download path); release pushes `linux/amd64` and
+  `linux/arm64` to GHCR.

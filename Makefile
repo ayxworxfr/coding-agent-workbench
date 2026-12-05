@@ -3,6 +3,10 @@ GO ?= go
 BIN := bin/workbench
 IMAGE ?= coding-agent-workbench:dev
 CONTAINER ?= coding-agent-workbench
+OPENCODE_VERSION ?= v2.4.4
+OPENCODE_ARCH ?= $(shell uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+OPENCODE_ASSET ?= $(if $(filter amd64,$(OPENCODE_ARCH)),opencode-linux-x64.tar.gz,opencode-linux-arm64.tar.gz)
+OPENCODE_CACHE := docker/opencode/$(OPENCODE_VERSION)/$(OPENCODE_ARCH)
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 BUILT ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -11,7 +15,7 @@ LDFLAGS := -s -w \
 	-X main.commit=$(COMMIT) \
 	-X main.date=$(BUILT)
 
-.PHONY: all build test test-race vet fmt fmt-check lint run opencode opencode-serve tidy clean docker docker-run docker-stop docker-restart docker-logs
+.PHONY: all build test test-race vet fmt fmt-check lint run opencode opencode-linux opencode-serve tidy clean docker docker-run docker-stop docker-restart docker-logs
 
 all: test build
 
@@ -46,13 +50,27 @@ tidy:
 opencode:
 	./scripts/fetch-opencode.sh
 
+# Download the Linux OpenCode release used by the container image. The result
+# is cached under docker/opencode/<version>/<arch>/ and reused by every build,
+# so a slow network only pays for it once. Copy that directory to another
+# machine (scp) to build there without downloading.
+opencode-linux:
+	@if [ "$(OPENCODE_ARCH)" != amd64 ] && [ "$(OPENCODE_ARCH)" != arm64 ]; then \
+	  echo "unsupported OPENCODE_ARCH: $(OPENCODE_ARCH)" >&2; exit 1; \
+	fi; \
+	if [ ! -f "$(OPENCODE_CACHE)/opencode" ]; then \
+	  echo "fetching $(OPENCODE_ASSET) into $(OPENCODE_CACHE)"; \
+	  ./scripts/fetch-opencode.sh "$(OPENCODE_ASSET)" "$(OPENCODE_CACHE)"; \
+	fi
+
 # Run the kernel with OPENCODE_SERVER_PASSWORD from .env.
 opencode-serve:
 	./scripts/run-opencode.sh
 
 # Build the container image (workbench + OpenCode kernel).
-docker:
+docker: opencode-linux
 	docker build \
+		--build-arg OPENCODE_VERSION=$(OPENCODE_VERSION) \
 		--build-arg VERSION=$(VERSION) \
 		--build-arg COMMIT=$(COMMIT) \
 		--build-arg DATE=$(BUILT) \
@@ -78,7 +96,7 @@ docker-stop:
 	-docker stop $(CONTAINER)
 
 # Rebuild the image, then recreate the container so a new build takes effect.
-docker-restart: docker
+docker-restart:
 	-docker stop $(CONTAINER)
 	-docker rm -f $(CONTAINER)
 	$(DOCKER_RUN)
