@@ -85,6 +85,45 @@ func TestFormatChunksFitsTelegramLimit(t *testing.T) {
 	}
 }
 
+func TestSplitHTMLKeepsShortMultilineIntact(t *testing.T) {
+	chunks := splitHTML("<b>标题</b>\n\n第一行\n第二行", telegramBudget)
+	if len(chunks) != 1 {
+		t.Fatalf("short multiline text should not be split, got %d chunks: %#v", len(chunks), chunks)
+	}
+}
+
+func TestFormatChunksKeepsShortTableInOneMessage(t *testing.T) {
+	msg := domain.Outbound{
+		Title: "✅ DeepSeek Flash · 2% · 会话 <$0.001",
+		Text: "会，但集中在 **12 月 6 日傍晚到 7 日凌晨**。\n\n" +
+			"| 日期 | 温度 | 降雪 |\n|---|---|---|\n" +
+			"| 12-05 今天 | 3–5°C | 基本无雪，局部小雨 |\n" +
+			"| 12-06 | 0–4°C | 中午零星小雪，18:00 中雪 43%，21:00 大雪 65% |\n" +
+			"| 12-07 | -1–2°C | 凌晨大雪 57%，白天转阴霾 |\n\n" +
+			"累计约 **2.4 cm**。",
+		Footer: "上下文 12K/1M · 缓存 95% · 本轮 <$0.001 · 用时 13s",
+		Final:  true,
+	}
+	chunks := formatChunks(msg)
+	if len(chunks) != 1 {
+		t.Fatalf("short table should stay in one message, got %d chunks: %#v", len(chunks), chunks)
+	}
+	if !strings.Contains(chunks[0], "12-06") || !strings.Contains(chunks[0], "累计约") {
+		t.Fatalf("single chunk lost content: %q", chunks[0])
+	}
+}
+
+func TestInitialRunMessageStaysOneMessage(t *testing.T) {
+	chunks := formatChunks(domain.Outbound{
+		Title:    "⏳ DeepSeek Flash · 2% · 会话 <$0.001",
+		Text:     "已收到，正在处理…",
+		Markdown: true,
+	})
+	if len(chunks) != 1 {
+		t.Fatalf("initial run message must stay one message, got %d chunks: %#v", len(chunks), chunks)
+	}
+}
+
 func TestFormatChunksKeepsCodeFenceBalanced(t *testing.T) {
 	body := "```go\n" + strings.Repeat("fmt.Println(\"hello\")\n", 800) + "```"
 	msg := domain.Outbound{Title: "✅ 已完成", Text: body, Markdown: true}

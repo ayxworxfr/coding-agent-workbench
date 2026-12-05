@@ -543,7 +543,10 @@ func cutHTMLText(text string, room int) (string, string) {
 		_, size := utf8.DecodeRuneInString(text)
 		return text[:size], text[size:]
 	}
-	if breakCut > 0 && breakCut < len(text) && units-breakUnits <= 300 {
+	// Only trade the hard cut for a newline when the text does not fit; doing
+	// this for text that already fits would flush every short multi-line
+	// message at its last newline.
+	if cut < len(text) && breakCut > 0 && breakCut < len(text) && units-breakUnits <= 300 {
 		cut = breakCut
 	}
 	return text[:cut], text[cut:]
