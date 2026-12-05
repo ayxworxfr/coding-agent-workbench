@@ -98,6 +98,11 @@ The pinned kernel is `v2.4.4`. The adapter probes the generation at startup
   field, an array of option values for a multiselect field, or a bool for a
   boolean field. List pending forms: `GET /api/session/{id}/form` ->
   `{data:[form,...]}`. Cancel: `DELETE /api/session/{id}/form/{formID}`.
+- Session usage: `GET /api/session/{id}` -> `{data:{cost,tokens,model,...}}`.
+  `cost` and `tokens` are cumulative for the kernel session; `model` is the
+  session model. The service uses `cost` as the per-run baseline and `model`
+  to resolve the title's model/context limit. 1.x kernels return
+  `agent.ErrUsageUnsupported` and the run cost is omitted.
 - Events: `GET /api/event`, SSE. Each `data:` frame is
   `{id,type,data}`. Relevant types: `session.text.delta`,
   `session.text.ended` (carries `assistantMessageID`, `ordinal`, `text`; a
@@ -106,8 +111,15 @@ The pinned kernel is `v2.4.4`. The adapter probes the generation at startup
   `session.tool.called` (carries `input`), `session.tool.success`,
   `session.tool.failed`, `permission.asked`, `form.created` (carries
   `form` with `id`, `title`, `fields`, and `options`), `session.execution.started`,
-  `session.execution.succeeded|failed|interrupted`.
-- Models: `GET /api/model` -> `{data:[{modelID,providerID,name,...}]}`.
+  `session.execution.succeeded|failed|interrupted`, `session.usage.updated`
+  (carries cumulative `cost` and `tokens`), `session.step.ended|failed`
+  (carries the step's `cost` and `tokens`; in 2.4.4 this is the reliable
+  per-step usage source), and `message.updated` (when emitted, completed
+  assistant messages carry `info.cost`, `info.tokens` and
+  `info.model{providerID,id}`).
+- Models: `GET /api/model` ->
+  `{data:[{modelID,providerID,name,limit:{context,output},cost:[{input,output,cache}],...}]}`.
+  `limit.context` powers the context percentage and `cost` marks free models.
 - Credentials: `POST /api/credential` body
   `{integrationID,label,value:{type:"key",key},activate:true}`. Existing active
   credentials are left alone.
@@ -147,6 +159,19 @@ Basic Auth, but it is still a local trust boundary.
 - `toolViews` keeps only the most recent six tools and reports the total in
   `ToolCount`. Tool labels and argument summaries belong in `internal/render`,
   not in a channel.
+- Run title/footer stats are part of `Outbound.Title`/`Footer`, built by
+  `internal/service/usage.go`. The title is
+  `{icon} {model} · {contextPercent} · 会话 {sessionCost}`; running and done
+  rely on the icon, while error/timeout/aborted keep their status word. The
+  footer is `上下文 used/limit · 缓存 rate% · 本轮 cost`, plus `用时` when
+  final. Context and cache come from the latest `session.step.ended` tokens
+  (the model comes from the `SessionInfo` baseline; `message.updated` is used
+  when the kernel emits it); session cost is the cumulative
+  `session.usage.updated` value; run cost is that total minus the baseline
+  captured via `SessionInfo` before each prompt. Omit unknown fields instead
+  of printing placeholders. Free models show `免费` only when the actual cost
+  is zero. Context percent uses the latest step's `Total()` over the
+  model's `limit.context`; below 1% it shows `<1%`.
 - Feishu Markdown must pass through `adaptMarkdown`: `---` becomes `<hr>`,
   headings get a space after the hashes, task items become ☑/☐, tables get
   blank-line padding, and an unclosed streaming fence is closed for display.
@@ -239,9 +264,15 @@ Basic Auth, but it is still a local trust boundary.
   multi-text-block accumulation, resync, finish, approval resolve,
   form selection/submit/timeout/invalidation, Telegram's one-field-at-a-time
   sequence, clearing orphan kernel forms on start and before a prompt,
-  whitelist denial, `/stop`, `/new`, and structured `buildOutbound` sections.
+  whitelist denial, `/stop`, `/new`, structured `buildOutbound` sections, and
+  usage-driven titles/footers including the `/new` reset.
+- `internal/service/usage_test.go` covers token/cost formatting, context and
+  cache percentages, fallback titles, failure wording and free models.
 - `internal/agent/opencode` tests use `httptest`; `normalize_test.go` covers both
-  permission generations and text/tool/idle events.
+  permission generations and text/tool/idle events, and `normalize_v2_test.go`
+  covers per-block text identity, `session.usage.updated`,
+  `session.step.ended`, and completed `message.updated` cost/tokens/model.
+- `internal/agent` tests cover `TokenUsage.Total`/`CacheRate`.
 - `internal/render` tests cover labels, icons and JSON tool-argument summaries.
 - `internal/channel/feishu` tests assert card header/sections and
   `adaptMarkdown`; `card_test.go` covers approval buttons, form option rows,

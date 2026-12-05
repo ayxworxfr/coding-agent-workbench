@@ -70,6 +70,30 @@ func textOrdinal(props object) string {
 	return "text:" + jsonText(raw)
 }
 
+// tokenUsage reads the kernel's token counters. Both 2.x message info and
+// session usage events use the same {input,output,reasoning,cache} shape.
+func tokenUsage(o object) agent.TokenUsage {
+	return agent.TokenUsage{
+		Input:     int64(o.number("input")),
+		Output:    int64(o.number("output")),
+		Reasoning: int64(o.number("reasoning")),
+		Cache: agent.CacheUsage{
+			Read:  int64(o.obj("cache").number("read")),
+			Write: int64(o.obj("cache").number("write")),
+		},
+	}
+}
+
+// messageModel prefers the 2.x nested model object and falls back to the flat
+// 1.x providerID/modelID fields.
+func messageModel(info object) agent.ModelRef {
+	model := info.obj("model")
+	return agent.ModelRef{
+		ProviderID: firstNonEmptyStr(model.str("providerID"), info.str("providerID")),
+		ID:         firstNonEmptyStr(model.str("id"), info.str("modelID")),
+	}
+}
+
 func stringSlice(raw json.RawMessage) []string {
 	var out []string
 	_ = json.Unmarshal(raw, &out)
@@ -351,9 +375,23 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 		if info.str("role") == "assistant" && info.obj("time").number("completed") > 0 {
 			ev.Type = EventMessageDone
 			ev.AssistantMessageID = ev.MessageID
+			ev.Cost = info.number("cost")
+			ev.Tokens = tokenUsage(info.obj("tokens"))
+			ev.Model = messageModel(info)
 		} else {
 			return agent.Event{}, false
 		}
+	case "session.usage.updated":
+		ev.Type = EventUsage
+		ev.Cost = props.number("cost")
+		ev.Tokens = tokenUsage(props.obj("tokens"))
+	case "session.step.ended", "session.step.failed":
+		// The step event is the reliable per-step usage source; the 2.4.4
+		// stream does not emit message.updated for every completed step.
+		ev.Type = EventStepUsage
+		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.Cost = props.number("cost")
+		ev.Tokens = tokenUsage(props.obj("tokens"))
 	default:
 		return agent.Event{}, false
 	}

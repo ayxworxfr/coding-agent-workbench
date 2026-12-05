@@ -4,12 +4,63 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 )
 
 // ErrFormUnsupported is returned when the kernel generation cannot reply to
 // interactive forms. The service falls back to cancelling the form.
 var ErrFormUnsupported = errors.New("kernel does not support form replies")
+
+// ErrUsageUnsupported is returned when the kernel generation cannot report
+// session cost or token usage. The service then omits the affected stats
+// instead of showing a wrong baseline.
+var ErrUsageUnsupported = errors.New("kernel does not expose session usage")
+
+// TokenUsage mirrors the kernel's token counters for one assistant message or
+// a whole session.
+type TokenUsage struct {
+	Input     int64      `json:"input"`
+	Output    int64      `json:"output"`
+	Reasoning int64      `json:"reasoning"`
+	Cache     CacheUsage `json:"cache"`
+}
+
+type CacheUsage struct {
+	Read  int64 `json:"read"`
+	Write int64 `json:"write"`
+}
+
+// Total is the number of tokens the kernel counts against the context window.
+// It matches OpenCode's own context usage calculation.
+func (t TokenUsage) Total() int64 {
+	return t.Input + t.Output + t.Reasoning + t.Cache.Read + t.Cache.Write
+}
+
+// CacheRate is the share of prompt tokens served from the cache, in percent.
+// The denominator matches OpenCode's cost panel (input + cache only).
+func (t TokenUsage) CacheRate() (int, bool) {
+	denom := t.Input + t.Cache.Read + t.Cache.Write
+	if denom <= 0 {
+		return 0, false
+	}
+	return int(math.Round(float64(t.Cache.Read) / float64(denom) * 100)), true
+}
+
+// ModelRef identifies the model that produced a message.
+type ModelRef struct {
+	ProviderID string `json:"providerID"`
+	ID         string `json:"id"`
+}
+
+func (m ModelRef) Empty() bool { return m.ID == "" && m.ProviderID == "" }
+
+// SessionUsage is the kernel's cumulative usage for one session.
+type SessionUsage struct {
+	Cost   float64
+	Tokens TokenUsage
+	Model  ModelRef
+}
 
 // Event is a normalized kernel event. The OpenCode adapter is responsible for
 // collapsing the different event generations (message.part.* and
@@ -31,6 +82,9 @@ type Event struct {
 	Text       string
 	Status     string
 	Error      string
+	Cost       float64
+	Tokens     TokenUsage
+	Model      ModelRef
 	Permission *Permission
 	Form       *Form
 	Raw        json.RawMessage
@@ -92,6 +146,12 @@ type Session struct {
 type Model struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// ContextLimit is the model's context window in tokens; zero means the
+	// kernel did not report one.
+	ContextLimit int64 `json:"contextLimit,omitempty"`
+	// Free is true when the kernel reports a pricing table whose input,
+	// output and cache prices are all zero.
+	Free bool `json:"free,omitempty"`
 }
 
 type Provider struct {
@@ -121,6 +181,10 @@ type Agent interface {
 	// PendingForms lists forms the kernel is still waiting on. The service
 	// uses it to clear prompts orphaned by a previous process.
 	PendingForms(ctx context.Context, sessionID string) ([]Form, error)
+	// SessionInfo reports the session's cumulative cost and tokens. The
+	// service uses it as a per-run cost baseline and to restore stats after a
+	// restart. Kernels that cannot report usage return ErrUsageUnsupported.
+	SessionInfo(ctx context.Context, sessionID string) (SessionUsage, error)
 	Messages(ctx context.Context, sessionID string) ([]Message, error)
 	ListProviders(ctx context.Context) ([]Provider, error)
 	SetAuth(ctx context.Context, providerID, apiKey string) error

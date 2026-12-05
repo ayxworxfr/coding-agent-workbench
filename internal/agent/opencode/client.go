@@ -411,6 +411,27 @@ func (c *Client) PendingForms(ctx context.Context, sessionID string) ([]agent.Fo
 	return forms, nil
 }
 
+// SessionInfo reports the kernel's cumulative cost and tokens for a session.
+// It is the cost baseline for the current run and restores stats after a
+// workbench restart.
+func (c *Client) SessionInfo(ctx context.Context, sessionID string) (agent.SessionUsage, error) {
+	if !c.isV2() {
+		return agent.SessionUsage{}, agent.ErrUsageUnsupported
+	}
+	path := "/api/session/" + url.PathEscape(sessionID)
+	var raw struct {
+		Data struct {
+			Cost   float64          `json:"cost"`
+			Tokens agent.TokenUsage `json:"tokens"`
+			Model  agent.ModelRef   `json:"model"`
+		} `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, path, nil, nil, &raw); err != nil {
+		return agent.SessionUsage{}, err
+	}
+	return agent.SessionUsage{Cost: raw.Data.Cost, Tokens: raw.Data.Tokens, Model: raw.Data.Model}, nil
+}
+
 func (c *Client) Messages(ctx context.Context, sessionID string) ([]agent.Message, error) {
 	escaped := url.PathEscape(sessionID)
 	if c.isV2() {
@@ -501,6 +522,15 @@ func (c *Client) ListProviders(ctx context.Context) ([]agent.Provider, error) {
 	return providers, nil
 }
 
+type modelCost struct {
+	Input  float64 `json:"input"`
+	Output float64 `json:"output"`
+	Cache  struct {
+		Read  float64 `json:"read"`
+		Write float64 `json:"write"`
+	} `json:"cache"`
+}
+
 func (c *Client) listProvidersV2(ctx context.Context) ([]agent.Provider, error) {
 	var raw struct {
 		Data []struct {
@@ -509,6 +539,10 @@ func (c *Client) listProvidersV2(ctx context.Context) ([]agent.Provider, error) 
 			ProviderID string `json:"providerID"`
 			Name       string `json:"name"`
 			Enabled    bool   `json:"enabled"`
+			Limit      struct {
+				Context int64 `json:"context"`
+			} `json:"limit"`
+			Cost []modelCost `json:"cost"`
 		} `json:"data"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/api/model", nil, nil, &raw); err != nil {
@@ -520,7 +554,12 @@ func (c *Client) listProvidersV2(ctx context.Context) ([]agent.Provider, error) 
 		if id == "" {
 			id = m.ID
 		}
-		byProvider[m.ProviderID] = append(byProvider[m.ProviderID], agent.Model{ID: id, Name: m.Name})
+		byProvider[m.ProviderID] = append(byProvider[m.ProviderID], agent.Model{
+			ID:           id,
+			Name:         m.Name,
+			ContextLimit: m.Limit.Context,
+			Free:         isFreeCost(m.Cost),
+		})
 	}
 	providers := make([]agent.Provider, 0, len(byProvider))
 	for id, models := range byProvider {
@@ -529,6 +568,18 @@ func (c *Client) listProvidersV2(ctx context.Context) ([]agent.Provider, error) 
 	}
 	sort.Slice(providers, func(i, j int) bool { return providers[i].ID < providers[j].ID })
 	return providers, nil
+}
+
+func isFreeCost(cost []modelCost) bool {
+	if len(cost) == 0 {
+		return false
+	}
+	for _, c := range cost {
+		if c.Input != 0 || c.Output != 0 || c.Cache.Read != 0 || c.Cache.Write != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) SetAuth(ctx context.Context, providerID, apiKey string) error {

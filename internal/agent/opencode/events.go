@@ -18,5 +18,7 @@ const (
 	EventStepFailed   = "step.failed"
 	EventPrompted     = "session.prompted"
 	EventMessageDone  = "message.done"
+	EventUsage        = "session.usage"
+	EventStepUsage    = "step.usage"
 	EventSessionReady = "session.ready"
 )

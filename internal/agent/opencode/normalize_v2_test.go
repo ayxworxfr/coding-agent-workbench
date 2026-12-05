@@ -102,6 +102,48 @@ func TestNormalizeV2MultiselectForm(t *testing.T) {
 	}
 }
 
+func TestNormalizeV2SessionUsage(t *testing.T) {
+	raw := []byte(`{"id":"evt_u","type":"session.usage.updated","data":{"sessionID":"ses_1","cost":0.024,"tokens":{"input":32214,"output":13351,"reasoning":11833,"cache":{"read":1354496,"write":0}}}}`)
+	ev, ok := normalizeEvent(raw)
+	if !ok || ev.Type != EventUsage || ev.SessionID != "ses_1" {
+		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
+	}
+	if ev.Cost != 0.024 {
+		t.Fatalf("cost = %v", ev.Cost)
+	}
+	if ev.Tokens.Input != 32214 || ev.Tokens.Cache.Read != 1354496 {
+		t.Fatalf("tokens = %+v", ev.Tokens)
+	}
+}
+
+func TestNormalizeV2StepUsage(t *testing.T) {
+	raw := []byte(`{"id":"evt_s","type":"session.step.ended","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","cost":0.000054372,"tokens":{"input":138,"output":3,"reasoning":0,"cache":{"read":10624,"write":0}},"finish":"stop"}}`)
+	ev, ok := normalizeEvent(raw)
+	if !ok || ev.Type != EventStepUsage || ev.AssistantMessageID != "msg_1" {
+		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
+	}
+	if ev.Cost != 0.000054372 || ev.Tokens.Input != 138 || ev.Tokens.Cache.Read != 10624 {
+		t.Fatalf("usage = cost %v tokens %+v", ev.Cost, ev.Tokens)
+	}
+}
+
+func TestNormalizeV2MessageUsage(t *testing.T) {
+	raw := []byte(`{"id":"evt_m","type":"message.updated","data":{"sessionID":"ses_1","info":{"id":"msg_1","role":"assistant","time":{"completed":1796401923840},"cost":0.00089505,"tokens":{"input":2103,"output":448,"reasoning":438,"cache":{"read":16000,"write":0}},"model":{"id":"deepseek-flash","providerID":"deepseek","variant":"default"}}}}`)
+	ev, ok := normalizeEvent(raw)
+	if !ok || ev.Type != EventMessageDone || ev.SessionID != "ses_1" {
+		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
+	}
+	if ev.Cost != 0.00089505 {
+		t.Fatalf("cost = %v", ev.Cost)
+	}
+	if ev.Model.ProviderID != "deepseek" || ev.Model.ID != "deepseek-flash" {
+		t.Fatalf("model = %+v", ev.Model)
+	}
+	if ev.Tokens.Total() != 18989 {
+		t.Fatalf("tokens = %+v", ev.Tokens)
+	}
+}
+
 func TestNormalizeV2FormConditionalField(t *testing.T) {
 	raw := []byte(`{"id":"evt_10","type":"form.created","data":{"form":{"id":"frm_2","sessionID":"ses_1","title":"Conditional","fields":[{"key":"choice","type":"string","when":[{"key":"x","op":"eq","value":"y"}],"options":[{"value":"a","label":"A"}]}]}}}`)
 	ev, ok := normalizeEvent(raw)

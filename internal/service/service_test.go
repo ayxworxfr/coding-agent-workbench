@@ -31,6 +31,9 @@ type fakeAgent struct {
 	healthErr    error
 	pendingForms []agent.Form
 	msgs         []agent.Message
+	providers    []agent.Provider
+	sessionUsage agent.SessionUsage
+	usageErr     error
 }
 
 type formReply struct {
@@ -100,9 +103,21 @@ func (f *fakeAgent) Messages(context.Context, string) ([]agent.Message, error) {
 	defer f.mu.Unlock()
 	return append([]agent.Message(nil), f.msgs...), nil
 }
-func (f *fakeAgent) ListProviders(context.Context) ([]agent.Provider, error) { return nil, nil }
-func (f *fakeAgent) SetAuth(context.Context, string, string) error           { return nil }
-func (f *fakeAgent) Stream(context.Context) <-chan agent.Event               { return f.stream }
+
+func (f *fakeAgent) SessionInfo(context.Context, string) (agent.SessionUsage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sessionUsage, f.usageErr
+}
+
+func (f *fakeAgent) ListProviders(context.Context) ([]agent.Provider, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]agent.Provider(nil), f.providers...), nil
+}
+
+func (f *fakeAgent) SetAuth(context.Context, string, string) error { return nil }
+func (f *fakeAgent) Stream(context.Context) <-chan agent.Event     { return f.stream }
 
 type callbackMarkerKey struct{}
 
@@ -459,6 +474,101 @@ func TestResyncKeepsEveryAssistantMessageOfTheTurn(t *testing.T) {
 	}
 	if !strings.Contains(text, "我先看一下") || !strings.Contains(text, "改好了") {
 		t.Fatalf("resync lost an assistant message: %q", text)
+	}
+}
+
+func TestRunStatsInTitleAndFooter(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	fa.mu.Lock()
+	fa.providers = []agent.Provider{{
+		ID: "deepseek",
+		Models: []agent.Model{{
+			ID: "deepseek-flash", Name: "DeepSeek Flash", ContextLimit: 1_000_000,
+		}},
+	}}
+	fa.sessionUsage = agent.SessionUsage{
+		Cost:  0.020,
+		Model: agent.ModelRef{ProviderID: "deepseek", ID: "deepseek-flash"},
+	}
+	fa.mu.Unlock()
+
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	// The live 2.4.4 stream reports per-step tokens on session.step.ended;
+	// message.updated is not emitted for every step.
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventStepUsage, SessionID: "ses_1", AssistantMessageID: "msg_1",
+		Tokens: agent.TokenUsage{
+			Input: 2000, Output: 400, Reasoning: 400,
+			Cache: agent.CacheUsage{Read: 16000},
+		},
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventUsage, SessionID: "ses_1", Cost: 0.023,
+	})
+
+	sess := svc.sessions["feishu|ou_1|chat_1|"]
+	if sess == nil {
+		t.Fatal("session state missing")
+	}
+	sess.mu.Lock()
+	run := sess.run
+	sess.mu.Unlock()
+	if run == nil {
+		t.Fatal("run missing")
+	}
+	svc.flushRun(ctx, run)
+	updated := fc.lastUpdatedMsg()
+	if updated.Title != "⏳ DeepSeek Flash · 2% · 会话 $0.023" {
+		t.Fatalf("running title = %q", updated.Title)
+	}
+	if updated.Footer != "上下文 18.8K/1M · 缓存 89% · 本轮 $0.003" {
+		t.Fatalf("running footer = %q", updated.Footer)
+	}
+
+	sess.mu.Lock()
+	run.started = time.Now().Add(-2 * time.Second)
+	sess.mu.Unlock()
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, SessionID: "ses_1"})
+	final := fc.lastUpdatedMsg()
+	if final.Title != "✅ DeepSeek Flash · 2% · 会话 $0.023" {
+		t.Fatalf("final title = %q", final.Title)
+	}
+	if !strings.Contains(final.Footer, "本轮 $0.003") || !strings.Contains(final.Footer, "用时 2s") {
+		t.Fatalf("final footer = %q", final.Footer)
+	}
+}
+
+func TestNewKernelResetsUsageStats(t *testing.T) {
+	svc, fa, _, ctx := newTestService(t)
+	fa.mu.Lock()
+	fa.providers = []agent.Provider{{
+		ID: "deepseek",
+		Models: []agent.Model{{
+			ID: "deepseek-flash", Name: "DeepSeek Flash", ContextLimit: 1_000_000,
+		}},
+	}}
+	fa.mu.Unlock()
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventMessageDone, SessionID: "ses_1", AssistantMessageID: "msg_1",
+		Model:  agent.ModelRef{ProviderID: "deepseek", ID: "deepseek-flash"},
+		Tokens: agent.TokenUsage{Input: 100, Output: 50},
+	})
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventUsage, SessionID: "ses_1", Cost: 0.01})
+
+	sess := svc.sessions["feishu|ou_1|chat_1|"]
+	if err := svc.clearKernel(ctx, sess); err != nil {
+		t.Fatalf("clear kernel: %v", err)
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.usageKnown || sess.lastTokensKnown || sess.modelName != "" || sess.contextMax != 0 {
+		t.Fatalf("usage was not reset: usage=%+v tokens=%+v model=%q max=%d",
+			sess.usage, sess.lastTokens, sess.modelName, sess.contextMax)
 	}
 }
 

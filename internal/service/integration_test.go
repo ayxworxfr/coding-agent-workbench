@@ -62,7 +62,15 @@ func TestOpenCodeEndToEnd(t *testing.T) {
 	}
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(ch.lastUpdated(), "完成") {
+		out := ch.lastUpdatedMsg()
+		if out.Final {
+			t.Logf("final title=%q footer=%q", out.Title, out.Footer)
+			if !strings.Contains(strings.ToLower(out.Title), "deepseek") {
+				t.Fatalf("final title is missing the model: %q", out.Title)
+			}
+			if !strings.Contains(out.Footer, "上下文") || !strings.Contains(out.Footer, "本轮") {
+				t.Fatalf("final footer is missing usage: %q", out.Footer)
+			}
 			return
 		}
 		time.Sleep(250 * time.Millisecond)

@@ -51,6 +51,7 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 		}
 	}
 	s.clearOrphanForms(ctx, kernelID)
+	s.loadModels(ctx)
 
 	run := &runState{
 		id:        uuid.NewString(),
@@ -73,6 +74,7 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 
 	sess.mu.Lock()
 	sess.run = run
+	initialTitle, initialTone := buildTitle("running", usageStatsFor(sess, nil))
 	sess.mu.Unlock()
 
 	ch, err := s.channel(in.Platform)
@@ -81,7 +83,7 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 		return err
 	}
 	ref, err := ch.Send(ctx, domain.ChatRef{Platform: in.Platform, ChatID: in.ChatID, ThreadID: in.ThreadID},
-		domain.Outbound{Title: "⏳ 执行中", Tone: domain.ToneRunning, Text: "已收到，正在处理…", Markdown: true})
+		domain.Outbound{Title: initialTitle, Tone: initialTone, Text: "已收到，正在处理…", Markdown: true})
 	if err != nil {
 		s.finishRun(ctx, sess, run, "error", "发送消息失败: "+err.Error())
 		return err
@@ -92,6 +94,33 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 	run.dirty = false
 	sess.mu.Unlock()
 	s.logRun(run, "run.started", "platform", in.Platform)
+
+	// Capture the cumulative session cost before this prompt. The run cost is
+	// the difference between the latest total and this baseline. The kernel
+	// reports usage for calls made before the prompt (session title, earlier
+	// turns), so this must happen before Prompt. The session model also comes
+	// from here; a null model is left for the first step to fill in.
+	baseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	usage, usageErr := s.agent.SessionInfo(baseCtx, kernelID)
+	cancel()
+	if usageErr != nil {
+		s.log.Debug("session usage baseline unavailable", "kernel_session", kernelID, "error", usageErr)
+	} else {
+		info := s.lookupModel(usage.Model)
+		sess.mu.Lock()
+		run.costBase = usage.Cost
+		run.costBaseKnown = true
+		sess.usage = usage
+		sess.usageKnown = true
+		if !usage.Model.Empty() {
+			sess.modelRef = usage.Model
+			sess.modelName = info.name
+			sess.contextMax = info.contextLimit
+			sess.free = info.free
+		}
+		run.dirty = true
+		sess.mu.Unlock()
+	}
 
 	go s.flushLoop(ctx, run)
 	go s.runTimeout(ctx, run)
@@ -299,7 +328,8 @@ func (s *Service) stopRun(ctx context.Context, sess *sessionState, run *runState
 }
 
 func buildOutbound(run *runState) domain.Outbound {
-	title, tone := statusTitle(run.status)
+	stats := usageStatsFor(run.session, run)
+	title, tone := buildTitle(run.status, stats)
 	body := strings.TrimSpace(run.text)
 	if run.errText != "" {
 		if body != "" {
@@ -311,19 +341,13 @@ func buildOutbound(run *runState) domain.Outbound {
 		body = "正在处理…"
 	}
 	tools, total := toolViews(run.tools)
-	footer := ""
-	if run.final {
-		if elapsed := time.Since(run.started).Round(time.Second); elapsed >= time.Second {
-			footer = "用时 " + elapsed.String()
-		}
-	}
 	return domain.Outbound{
 		Title:     title,
 		Tone:      tone,
 		Text:      body,
 		Tools:     tools,
 		ToolCount: total,
-		Footer:    footer,
+		Footer:    buildFooter(run, stats),
 		Final:     run.final,
 		Markdown:  true,
 	}
@@ -370,19 +394,4 @@ func toolStatus(status string) domain.ToolStatus {
 func oneLine(s string, max int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	return truncate(s, max)
-}
-
-func statusTitle(status string) (string, domain.Tone) {
-	switch status {
-	case "done":
-		return "✅ 已完成", domain.ToneSuccess
-	case "aborted":
-		return "⛔ 已停止", domain.ToneMuted
-	case "error":
-		return "❌ 执行失败", domain.ToneError
-	case "timeout":
-		return "⌛ 执行超时", domain.ToneWarning
-	default:
-		return "⏳ 执行中", domain.ToneRunning
-	}
 }

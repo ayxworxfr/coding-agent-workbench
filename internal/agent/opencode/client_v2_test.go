@@ -52,6 +52,15 @@ func TestV2ClientLifecycle(t *testing.T) {
 					{"type": "text", "text": "hello"},
 				}},
 			}})
+		case r.URL.Path == "/api/session/ses_1" && r.Method == http.MethodGet:
+			writeTestJSON(w, map[string]any{"data": map[string]any{
+				"cost":  0.024,
+				"model": map[string]any{"id": "deepseek-flash", "providerID": "deepseek"},
+				"tokens": map[string]any{
+					"input": 32214, "output": 13351, "reasoning": 11833,
+					"cache": map[string]any{"read": 1354496, "write": 0},
+				},
+			}})
 		case r.URL.Path == "/api/session/ses_1/form" && r.Method == http.MethodGet:
 			writeTestJSON(w, map[string]any{"data": []map[string]any{{
 				"id": "form_1", "sessionID": "ses_1", "title": "Questions",
@@ -84,6 +93,11 @@ func TestV2ClientLifecycle(t *testing.T) {
 			writeTestJSON(w, map[string]any{"data": []map[string]any{{
 				"id": "deepseek-flash", "modelID": "deepseek-flash",
 				"providerID": "deepseek", "name": "DeepSeek Flash", "enabled": true,
+				"limit": map[string]any{"context": 1048576, "output": 393216},
+				"cost": []map[string]any{{
+					"input": 0.15, "output": 0.6,
+					"cache": map[string]any{"read": 0.003, "write": 0},
+				}},
 			}}})
 		default:
 			http.NotFound(w, r)
@@ -124,12 +138,35 @@ func TestV2ClientLifecycle(t *testing.T) {
 	if err != nil || len(msgs) != 2 || msgs[1].Text != "hello" {
 		t.Fatalf("messages: %+v err=%v", msgs, err)
 	}
+	usage, err := c.SessionInfo(ctx, "ses_1")
+	if err != nil || usage.Cost != 0.024 || usage.Tokens.Cache.Read != 1354496 {
+		t.Fatalf("session usage: %+v err=%v", usage, err)
+	}
+	if usage.Model.ID != "deepseek-flash" || usage.Model.ProviderID != "deepseek" {
+		t.Fatalf("session model = %+v", usage.Model)
+	}
 	if err := c.ResolvePermission(ctx, agent.Permission{ID: "per_1", SessionID: "ses_1", V2: true}, "once"); err != nil || !replied {
 		t.Fatalf("resolve: %v replied=%v", err, replied)
 	}
 	providers, err := c.ListProviders(ctx)
 	if err != nil || len(providers) != 1 || len(providers[0].Models) != 1 {
 		t.Fatalf("providers: %+v err=%v", providers, err)
+	}
+	model := providers[0].Models[0]
+	if model.Name != "DeepSeek Flash" || model.ContextLimit != 1048576 || model.Free {
+		t.Fatalf("model = %+v", model)
+	}
+}
+
+func TestIsFreeCost(t *testing.T) {
+	if isFreeCost(nil) {
+		t.Fatal("an absent price table is not proof of a free model")
+	}
+	if !isFreeCost([]modelCost{{}}) {
+		t.Fatal("all-zero prices should mark a model free")
+	}
+	if isFreeCost([]modelCost{{Input: 0.15}}) {
+		t.Fatal("a paid model must not be marked free")
 	}
 }
 

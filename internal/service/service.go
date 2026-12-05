@@ -27,6 +27,10 @@ type Service struct {
 	sessions map[string]*sessionState
 	byKernel map[string]*sessionState
 
+	modelsMu     sync.Mutex
+	catalog      *modelCatalog
+	modelsLoaded bool
+
 	approvalsMu sync.Mutex
 	approvals   map[string]*pendingApproval
 
@@ -42,6 +46,17 @@ type sessionState struct {
 	row      store.Session
 	run      *runState
 	starting bool
+
+	// Guarded by mu. Usage is the kernel's cumulative session usage; the
+	// remaining fields describe the latest assistant message and its model.
+	usage           agent.SessionUsage
+	usageKnown      bool
+	lastTokens      agent.TokenUsage
+	lastTokensKnown bool
+	modelRef        agent.ModelRef
+	modelName       string
+	contextMax      int64
+	free            bool
 }
 
 type runState struct {
@@ -66,6 +81,13 @@ type runState struct {
 	final       bool
 	finalSent   bool
 	sawActivity bool
+
+	// Cost baseline captured when the run starts; the run cost is the session
+	// total minus this baseline.
+	costBase      float64
+	costBaseKnown bool
+	runCost       float64
+	runCostKnown  bool
 
 	// flushMu serializes channel updates and makes the final update observe
 	// everything written before it.
@@ -168,6 +190,9 @@ func (s *Service) Start(ctx context.Context) error {
 		}
 		s.log.Info("kernel credentials installed", "provider", s.cfg.Agent.AuthProvider)
 	}
+	// Model names and context windows are display-only; a failure here must
+	// not keep the channels from starting.
+	s.loadModels(ctx)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
@@ -244,6 +269,22 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		return
 	}
 
+	// Usage events also matter between runs: the session's cumulative cost is
+	// cached so the next run's title starts with the right total.
+	if ev.Type == opencode.EventUsage {
+		sess.mu.Lock()
+		sess.applyUsage(ev.Cost, ev.Tokens)
+		sess.mu.Unlock()
+		return
+	}
+	if ev.Type == opencode.EventMessageDone || ev.Type == opencode.EventStepUsage {
+		if ev.Tokens.Total() > 0 {
+			sess.mu.Lock()
+			s.applyTokenUsage(sess, ev)
+			sess.mu.Unlock()
+		}
+	}
+
 	sess.mu.Lock()
 	run := sess.run
 	if run == nil {
@@ -253,7 +294,7 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 	switch ev.Type {
 	case opencode.EventTextDelta, opencode.EventText, opencode.EventToolCalled,
 		opencode.EventToolSuccess, opencode.EventToolFailed, opencode.EventPrompted,
-		opencode.EventMessageDone:
+		opencode.EventMessageDone, opencode.EventStepUsage:
 		run.sawActivity = true
 	}
 	switch ev.Type {
@@ -611,6 +652,10 @@ func (s *Service) setKernel(ctx context.Context, sess *sessionState, kernelID st
 	sess.mu.Lock()
 	old := sess.row.KernelSessionID
 	id := sess.row.ID
+	if old != kernelID {
+		// Cost and context belong to the previous kernel session.
+		sess.resetUsageLocked()
+	}
 	sess.row.KernelSessionID = kernelID
 	sess.mu.Unlock()
 

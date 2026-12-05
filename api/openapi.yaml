@@ -100,3 +100,9 @@ components:
       properties:
         id: { type: string }
         name: { type: string }
+        contextLimit:
+          type: integer
+          description: Context window in tokens; 0 when the kernel did not report one
+        free:
+          type: boolean
+          description: True when the kernel reports an all-zero price table

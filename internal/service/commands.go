@@ -109,6 +109,7 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 		sessionID := sess.row.ID
 		sess.row.Workdir = dir
 		sess.row.KernelSessionID = ""
+		sess.resetUsageLocked()
 		sess.mu.Unlock()
 		if err := s.store.SetWorkdir(ctx, sessionID, dir); err != nil {
 			s.send(ctx, in, "保存工作目录失败: "+err.Error())
