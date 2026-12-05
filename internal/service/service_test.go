@@ -23,6 +23,8 @@ type fakeAgent struct {
 	sessions     []string
 	prompts      []string
 	aborts       []string
+	compacts     []string
+	compactErr   error
 	resolves     []resolveCall
 	forms        []string
 	replies      []formReply
@@ -69,6 +71,13 @@ func (f *fakeAgent) Abort(_ context.Context, sessionID string) error {
 	defer f.mu.Unlock()
 	f.aborts = append(f.aborts, sessionID)
 	return nil
+}
+
+func (f *fakeAgent) Compact(_ context.Context, sessionID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.compacts = append(f.compacts, sessionID)
+	return f.compactErr
 }
 
 func (f *fakeAgent) ResolvePermission(_ context.Context, p agent.Permission, decision string) error {
@@ -1146,6 +1155,156 @@ func TestUnauthorizedIsDenied(t *testing.T) {
 	sent := fc.lastSent()
 	if got := sent.Title + sent.Text; !strings.Contains(got, "未授权") {
 		t.Fatalf("notice = %q", got)
+	}
+}
+
+func TestCompactCommand(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("/stop")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("/compact")); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	if len(fa.compacts) != 1 || fa.compacts[0] != "ses_1" {
+		t.Fatalf("compacts = %+v", fa.compacts)
+	}
+	prompts := len(fa.prompts)
+	fa.mu.Unlock()
+	if got := fc.lastSent().Text; !strings.Contains(got, "已开始压缩") {
+		t.Fatalf("ack = %q", got)
+	}
+
+	// Prompts must wait while the kernel summarizes; otherwise the
+	// compaction execution's idle event can close the new run.
+	if err := svc.Handle(ctx, inbound("blocked")); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	if len(fa.prompts) != prompts {
+		t.Fatalf("prompt was forwarded during compaction: %+v", fa.prompts)
+	}
+	fa.mu.Unlock()
+	if got := fc.lastSent().Text; !strings.Contains(got, "正在压缩") {
+		t.Fatalf("busy notice = %q", got)
+	}
+
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventCompactionStarted, SessionID: "ses_1"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventCompactionEnded, SessionID: "ses_1"})
+	if got := fc.lastSent().Text; !strings.Contains(got, "压缩完成") {
+		t.Fatalf("completion notice = %q", got)
+	}
+	// The compaction execution emits its own idle; consuming it opens the
+	// prompt gate without touching the next turn.
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, Status: "execution.succeeded", SessionID: "ses_1"})
+	if err := svc.Handle(ctx, inbound("after")); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	if len(fa.prompts) != prompts+1 {
+		t.Fatalf("prompt after compaction was not forwarded: %+v", fa.prompts)
+	}
+	fa.mu.Unlock()
+}
+
+func TestCompactFailures(t *testing.T) {
+	t.Run("no kernel session", func(t *testing.T) {
+		svc, fa, fc, ctx := newTestService(t)
+		if err := svc.Handle(ctx, inbound("/compact")); err != nil {
+			t.Fatal(err)
+		}
+		fa.mu.Lock()
+		defer fa.mu.Unlock()
+		if len(fa.compacts) != 0 {
+			t.Fatalf("compacts = %+v", fa.compacts)
+		}
+		if got := fc.lastSent().Text; !strings.Contains(got, "没有可压缩") {
+			t.Fatalf("notice = %q", got)
+		}
+	})
+
+	t.Run("running run", func(t *testing.T) {
+		svc, fa, fc, ctx := newTestService(t)
+		if err := svc.Handle(ctx, inbound("hello")); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Handle(ctx, inbound("/compact")); err != nil {
+			t.Fatal(err)
+		}
+		fa.mu.Lock()
+		defer fa.mu.Unlock()
+		if len(fa.compacts) != 0 {
+			t.Fatalf("compacts = %+v", fa.compacts)
+		}
+		if got := fc.lastSent().Text; !strings.Contains(got, "还在执行") {
+			t.Fatalf("notice = %q", got)
+		}
+	})
+
+	t.Run("kernel unsupported", func(t *testing.T) {
+		svc, fa, fc, ctx := newTestService(t)
+		if err := svc.Handle(ctx, inbound("hello")); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Handle(ctx, inbound("/stop")); err != nil {
+			t.Fatal(err)
+		}
+		fa.mu.Lock()
+		fa.compactErr = agent.ErrCompactUnsupported
+		fa.mu.Unlock()
+		if err := svc.Handle(ctx, inbound("/compact")); err != nil {
+			t.Fatal(err)
+		}
+		if got := fc.lastSent().Text; !strings.Contains(got, "不支持") {
+			t.Fatalf("notice = %q", got)
+		}
+		sess := svc.sessions["feishu|ou_1|chat_1|"]
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		if sess.compacting {
+			t.Fatal("compaction gate stayed closed after a request error")
+		}
+	})
+
+	t.Run("nothing to compact", func(t *testing.T) {
+		svc, _, fc, ctx := newTestService(t)
+		if err := svc.Handle(ctx, inbound("hello")); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Handle(ctx, inbound("/stop")); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Handle(ctx, inbound("/compact")); err != nil {
+			t.Fatal(err)
+		}
+		svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventCompactionStarted, SessionID: "ses_1"})
+		svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventCompactionFailed, SessionID: "ses_1", Error: "Nothing to compact yet"})
+		if got := fc.lastSent().Text; !strings.Contains(got, "不需要压缩") {
+			t.Fatalf("failure notice = %q", got)
+		}
+	})
+}
+
+func TestClearCommandResetsKernelSession(t *testing.T) {
+	svc, _, _, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("/stop")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("/clear")); err != nil {
+		t.Fatal(err)
+	}
+	sess := svc.sessions["feishu|ou_1|chat_1|"]
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.row.KernelSessionID != "" {
+		t.Fatalf("kernel session was not cleared: %q", sess.row.KernelSessionID)
 	}
 }
 

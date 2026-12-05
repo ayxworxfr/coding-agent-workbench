@@ -59,6 +59,29 @@ func TestNormalizeV2PermissionAndExecution(t *testing.T) {
 	}
 }
 
+func TestNormalizeV2Compaction(t *testing.T) {
+	started := []byte(`{"id":"evt_c1","type":"session.compaction.started","data":{"sessionID":"ses_1","reason":"manual","inputID":"msg_1"}}`)
+	ev, ok := normalizeEvent(started)
+	if !ok || ev.Type != EventCompactionStarted || ev.SessionID != "ses_1" || ev.Status != "manual" {
+		t.Fatalf("unexpected started event: %+v ok=%v", ev, ok)
+	}
+	ended := []byte(`{"id":"evt_c2","type":"session.compaction.ended","data":{"sessionID":"ses_1","reason":"manual","cost":0.0001,"tokens":{"input":10,"output":2,"reasoning":0,"cache":{"read":3,"write":0}}}}`)
+	ev, ok = normalizeEvent(ended)
+	if !ok || ev.Type != EventCompactionEnded || ev.SessionID != "ses_1" || ev.Cost != 0.0001 || ev.Tokens.Input != 10 || ev.Tokens.Cache.Read != 3 {
+		t.Fatalf("unexpected ended event: %+v ok=%v", ev, ok)
+	}
+	failed := []byte(`{"id":"evt_c3","type":"session.compaction.failed","data":{"sessionID":"ses_1","reason":"manual","error":{"type":"compaction.unavailable","message":"Nothing to compact yet"}}}`)
+	ev, ok = normalizeEvent(failed)
+	if !ok || ev.Type != EventCompactionFailed || ev.Error != "Nothing to compact yet" {
+		t.Fatalf("unexpected failed event: %+v ok=%v", ev, ok)
+	}
+	done := []byte(`{"id":"evt_c4","type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}`)
+	ev, ok = normalizeEvent(done)
+	if !ok || ev.Type != EventIdle || ev.Status != "execution.succeeded" {
+		t.Fatalf("execution idle marker = %+v ok=%v", ev, ok)
+	}
+}
+
 func TestNormalizeV2Form(t *testing.T) {
 	raw := []byte(`{"id":"evt_9","type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"Web Search","metadata":{"kind":"websearch.provider"},"fields":[{"key":"choice","description":"Allow OpenCode to search the web?","type":"string","required":true,"custom":false,"options":[{"value":"allow","label":"Allow"},{"value":"disable","label":"Disable"}]}]}}}`)
 	ev, ok := normalizeEvent(raw)

@@ -2,16 +2,21 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 )
 
 const helpText = `可用命令：
 /new          新建内核会话（下一条消息重新开始）
+/clear        同 /new，清空当前上下文
+/compact      压缩当前会话上下文（保留摘要）
 /stop         停止当前任务
 /status       查看会话、工作目录和任务状态
 /cwd <绝对路径> 切换工作目录并新建会话
@@ -23,7 +28,7 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 	fields := strings.Fields(text)
 	cmd := strings.ToLower(fields[0])
 	switch cmd {
-	case "/new":
+	case "/new", "/clear":
 		sess, err := s.sessionFor(ctx, in)
 		if err != nil {
 			s.send(ctx, in, "初始化会话失败: "+err.Error())
@@ -35,12 +40,61 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			s.send(ctx, in, "当前任务还在执行，先 /stop。")
 			return nil
 		}
+		if sess.isCompacting() {
+			sess.mu.Unlock()
+			s.send(ctx, in, "正在压缩上下文，请稍候。")
+			return nil
+		}
 		sess.mu.Unlock()
 		if err := s.clearKernel(ctx, sess); err != nil {
 			s.send(ctx, in, "重置会话失败: "+err.Error())
 			return nil
 		}
 		s.send(ctx, in, "已重置。下一条消息会新建内核会话。")
+	case "/compact":
+		sess, err := s.sessionFor(ctx, in)
+		if err != nil {
+			s.send(ctx, in, "初始化会话失败: "+err.Error())
+			return nil
+		}
+		sess.mu.Lock()
+		if sess.run != nil || sess.starting {
+			sess.mu.Unlock()
+			s.send(ctx, in, "当前任务还在执行，等它完成再 /compact；急停可以用 /stop。")
+			return nil
+		}
+		if sess.isCompacting() {
+			sess.mu.Unlock()
+			s.send(ctx, in, "正在压缩上下文，请稍候。")
+			return nil
+		}
+		kernelID := sess.row.KernelSessionID
+		if kernelID == "" {
+			sess.mu.Unlock()
+			s.send(ctx, in, "当前还没有内核会话，没有可压缩的上下文。直接发送任务会新建会话。")
+			return nil
+		}
+		sess.compacting = true
+		sess.compactStartedAt = time.Now()
+		sess.compactSeenStart = false
+		sess.compactResultSeen = false
+		sess.mu.Unlock()
+
+		compactCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = s.agent.Compact(compactCtx, kernelID)
+		cancel()
+		if err != nil {
+			sess.mu.Lock()
+			sess.clearCompactionLocked()
+			sess.mu.Unlock()
+			if errors.Is(err, agent.ErrCompactUnsupported) {
+				s.send(ctx, in, "当前内核不支持压缩上下文，可以用 /clear 清空会话。")
+			} else {
+				s.send(ctx, in, "请求压缩上下文失败: "+err.Error())
+			}
+			return nil
+		}
+		s.send(ctx, in, "已开始压缩上下文，完成后会通知你。")
 	case "/stop":
 		sess, err := s.sessionFor(ctx, in)
 		if err != nil {
@@ -73,6 +127,8 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 		status := "空闲"
 		if run != nil {
 			status = run.status
+		} else if sess.isCompacting() {
+			status = "压缩上下文中"
 		} else if sess.starting {
 			status = "启动中"
 		}
@@ -104,6 +160,11 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 		if sess.run != nil || sess.starting {
 			sess.mu.Unlock()
 			s.send(ctx, in, "当前任务还在执行，先 /stop。")
+			return nil
+		}
+		if sess.isCompacting() {
+			sess.mu.Unlock()
+			s.send(ctx, in, "正在压缩上下文，请稍候。")
 			return nil
 		}
 		sessionID := sess.row.ID

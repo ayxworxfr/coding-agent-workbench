@@ -27,6 +27,11 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 		s.send(ctx, in, "上一轮还在执行。先发送 /stop，或等待完成。")
 		return nil
 	}
+	if sess.isCompacting() {
+		sess.mu.Unlock()
+		s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
+		return nil
+	}
 	sess.starting = true
 	sessionID := sess.row.ID
 	kernelID := sess.row.KernelSessionID

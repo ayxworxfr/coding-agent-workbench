@@ -305,6 +305,18 @@ func (c *Client) Abort(ctx context.Context, sessionID string) error {
 	return c.do(ctx, http.MethodPost, path, nil, nil, nil)
 }
 
+// Compact asks the kernel to summarize the session history in place. The
+// kernel queues the work and returns immediately; completion arrives as
+// session.compaction.* events. The endpoint requires a JSON object, not an
+// empty body.
+func (c *Client) Compact(ctx context.Context, sessionID string) error {
+	if !c.isV2() {
+		return agent.ErrCompactUnsupported
+	}
+	path := "/api/session/" + url.PathEscape(sessionID) + "/compact"
+	return c.do(ctx, http.MethodPost, path, nil, struct{}{}, nil)
+}
+
 func (c *Client) ResolvePermission(ctx context.Context, p agent.Permission, decision string) error {
 	switch decision {
 	case "allow", "approve", "approved":

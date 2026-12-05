@@ -260,12 +260,27 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 		ev.Type = EventPrompted
 	case "session.execution.succeeded":
 		ev.Type = EventIdle
+		// Compaction runs as its own execution; the service consumes this
+		// idle instead of treating it as the end of a user turn.
+		ev.Status = "execution.succeeded"
 	case "session.execution.failed":
 		ev.Type = EventRunError
 		ev.Error = jsonText(props.raw("error"))
 	case "session.execution.interrupted":
 		ev.Type = EventInterrupted
 		ev.Status = props.str("reason")
+	case "session.compaction.started":
+		ev.Type = EventCompactionStarted
+		ev.Status = props.str("reason")
+	case "session.compaction.ended":
+		ev.Type = EventCompactionEnded
+		ev.Status = props.str("reason")
+		ev.Cost = props.number("cost")
+		ev.Tokens = tokenUsage(props.obj("tokens"))
+	case "session.compaction.failed":
+		ev.Type = EventCompactionFailed
+		ev.Status = props.str("reason")
+		ev.Error = firstNonEmpty(props.obj("error").str("message"), jsonText(props.raw("error")))
 	case "session.next.text.delta":
 		ev.Type = EventTextDelta
 		ev.AssistantMessageID = props.str("assistantMessageID")

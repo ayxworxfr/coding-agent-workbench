@@ -103,6 +103,15 @@ The pinned kernel is `v2.4.4`. The adapter probes the generation at startup
   session model. The service uses `cost` as the per-run baseline and `model`
   to resolve the title's model/context limit. 1.x kernels return
   `agent.ErrUsageUnsupported` and the run cost is omitted.
+- Compact: `POST /api/session/{id}/compact` body `{}` (an empty body is a 400;
+  the JSON object is required) -> `{data:{id,sessionID,type:"compaction",...}}`.
+  The endpoint queues the summary and returns before it runs. Progress arrives
+  as `session.compaction.started` (`reason`, `inputID`),
+  `session.compaction.ended` (`text`, `tokens`, `cost`) and
+  `session.compaction.failed` (`error`). Compaction is its own execution and
+  ends with `session.execution.succeeded`; that event must not be mistaken for
+  the end of a user turn. 1.x has no compaction; `Compact` returns
+  `agent.ErrCompactUnsupported` and the service points at `/clear`.
 - Events: `GET /api/event`, SSE. Each `data:` frame is
   `{id,type,data}`. Relevant types: `session.text.delta`,
   `session.text.ended` (carries `assistantMessageID`, `ordinal`, `text`; a
@@ -201,6 +210,14 @@ Basic Auth, but it is still a local trust boundary.
   message instead of keeping only the last one.
 - One active turn per `(platform,user,chat,thread)`. `handlePrompt` rejects a
   second prompt while `sess.run != nil`.
+- `/compact` is accepted only while the session is idle, and `/new` / `/cwd`
+  are rejected while a compaction is pending. The kernel runs compaction as
+  its own execution, so the compaction execution's `session.execution.succeeded`
+  is consumed instead of finishing a later user turn, and `handlePrompt` waits
+  until that idle arrives. The result is reported as a new message. A lost
+  terminal event must not block prompts forever: the gate clears after a short
+  grace following the result event, or after a hard timeout from the request.
+  `/clear` is an alias for `/new`.
 - Session rows are unique on `(platform,user_id,chat_id,thread_id)`;
   `thread_id` is stored as `''` not NULL. Telegram topics are not wired yet.
 - `run.final` is the single finish guard. `finishRun` clears `sess.run`, closes
@@ -264,14 +281,17 @@ Basic Auth, but it is still a local trust boundary.
   multi-text-block accumulation, resync, finish, approval resolve,
   form selection/submit/timeout/invalidation, Telegram's one-field-at-a-time
   sequence, clearing orphan kernel forms on start and before a prompt,
-  whitelist denial, `/stop`, `/new`, structured `buildOutbound` sections, and
-  usage-driven titles/footers including the `/new` reset.
+  whitelist denial, `/stop`, `/new`, `/clear`, `/compact` (busy, unsupported,
+  empty-history and prompt-gating paths), structured `buildOutbound` sections,
+  and usage-driven titles/footers including the `/new` reset.
 - `internal/service/usage_test.go` covers token/cost formatting, context and
   cache percentages, fallback titles, failure wording and free models.
 - `internal/agent/opencode` tests use `httptest`; `normalize_test.go` covers both
   permission generations and text/tool/idle events, and `normalize_v2_test.go`
   covers per-block text identity, `session.usage.updated`,
-  `session.step.ended`, and completed `message.updated` cost/tokens/model.
+  `session.step.ended`, completed `message.updated` cost/tokens/model, and the
+  `session.compaction.*` lifecycle. `client_v2_test.go` covers the compact
+  request path and required `{}` body.
 - `internal/agent` tests cover `TokenUsage.Total`/`CacheRate`.
 - `internal/render` tests cover labels, icons and JSON tool-argument summaries.
 - `internal/channel/feishu` tests assert card header/sections and

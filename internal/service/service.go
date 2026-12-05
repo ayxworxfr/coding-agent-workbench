@@ -41,11 +41,27 @@ type Service struct {
 	cancel context.CancelFunc
 }
 
+const (
+	// A manual compaction blocks new prompts until its own execution idle
+	// arrives. The timeouts only guard against a lost kernel event; they are
+	// not the expected duration of compaction.
+	compactTimeout   = 2 * time.Minute
+	compactIdleGrace = 5 * time.Second
+)
+
 type sessionState struct {
 	mu       sync.Mutex
 	row      store.Session
 	run      *runState
 	starting bool
+
+	// Manual compaction state, guarded by mu. The kernel runs compaction as
+	// its own execution; prompts are held until that execution's idle event.
+	compacting        bool
+	compactStartedAt  time.Time
+	compactSeenStart  bool
+	compactResultSeen bool
+	compactResultAt   time.Time
 
 	// Guarded by mu. Usage is the kernel's cumulative session usage; the
 	// remaining fields describe the latest assistant message and its model.
@@ -57,6 +73,30 @@ type sessionState struct {
 	modelName       string
 	contextMax      int64
 	free            bool
+}
+
+// isCompacting reports whether a manual compaction still owns the session.
+// It clears state whose kernel events are overdue so a lost event cannot
+// block prompts forever. Caller holds sess.mu.
+func (sess *sessionState) isCompacting() bool {
+	if !sess.compacting {
+		return false
+	}
+	if time.Since(sess.compactStartedAt) >= compactTimeout ||
+		(sess.compactResultSeen && time.Since(sess.compactResultAt) >= compactIdleGrace) {
+		sess.clearCompactionLocked()
+		return false
+	}
+	return true
+}
+
+// clearCompactionLocked resets the manual compaction gate. Caller holds
+// sess.mu.
+func (sess *sessionState) clearCompactionLocked() {
+	sess.compacting = false
+	sess.compactSeenStart = false
+	sess.compactResultSeen = false
+	sess.compactResultAt = time.Time{}
 }
 
 type runState struct {
@@ -269,6 +309,27 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		return
 	}
 
+	// Compaction is an independent kernel execution, so its lifecycle must be
+	// handled before the run checks. While a manual compaction is pending
+	// there is no run, and its execution idle must not close a later turn.
+	if ev.Type == opencode.EventCompactionStarted ||
+		ev.Type == opencode.EventCompactionEnded ||
+		ev.Type == opencode.EventCompactionFailed {
+		s.handleCompactionEvent(ctx, sess, ev)
+		return
+	}
+	if ev.Type == opencode.EventIdle && ev.Status == "execution.succeeded" {
+		sess.mu.Lock()
+		consume := sess.isCompacting() && sess.compactSeenStart
+		if consume {
+			sess.clearCompactionLocked()
+		}
+		sess.mu.Unlock()
+		if consume {
+			return
+		}
+	}
+
 	// Usage events also matter between runs: the session's cumulative cost is
 	// cached so the next run's title starts with the right total.
 	if ev.Type == opencode.EventUsage {
@@ -385,6 +446,57 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		return
 	}
 	sess.mu.Unlock()
+}
+
+// handleCompactionEvent reports a manual compaction's result. The prompt gate
+// stays closed until the compaction execution's idle arrives (or the grace
+// timer expires), so a queued message cannot be mistaken for that execution's
+// turn.
+func (s *Service) handleCompactionEvent(ctx context.Context, sess *sessionState, ev agent.Event) {
+	sess.mu.Lock()
+	if ev.Type == opencode.EventCompactionStarted {
+		if sess.compacting {
+			sess.compactSeenStart = true
+		}
+		sess.mu.Unlock()
+		return
+	}
+	if !sess.compacting || sess.compactResultSeen {
+		sess.mu.Unlock()
+		return
+	}
+	sess.compactResultSeen = true
+	sess.compactResultAt = time.Now()
+	row := sess.row
+	sess.mu.Unlock()
+
+	text := "✅ 上下文压缩完成。"
+	if ev.Type == opencode.EventCompactionFailed {
+		s.log.Warn("context compaction failed", "kernel_session", ev.SessionID, "error", ev.Error)
+		switch {
+		case strings.Contains(strings.ToLower(ev.Error), "nothing to compact"):
+			text = "当前上下文还很短，不需要压缩。"
+		case strings.TrimSpace(ev.Error) != "":
+			text = "❌ 上下文压缩失败: " + truncate(ev.Error, 300)
+		default:
+			text = "❌ 上下文压缩失败。"
+		}
+	} else {
+		s.log.Info("context compaction finished", "kernel_session", ev.SessionID)
+	}
+
+	ch := s.channels[domain.Platform(row.Platform)]
+	if ch == nil {
+		return
+	}
+	_, err := ch.Send(ctx, domain.ChatRef{
+		Platform: domain.Platform(row.Platform),
+		ChatID:   row.ChatID,
+		ThreadID: row.ThreadID,
+	}, domain.Outbound{Text: text, Markdown: true})
+	if err != nil {
+		s.log.Warn("send compaction result failed", "platform", row.Platform, "error", err)
+	}
 }
 
 func findTool(run *runState, callID string) *toolLine {

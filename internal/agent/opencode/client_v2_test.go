@@ -158,6 +158,38 @@ func TestV2ClientLifecycle(t *testing.T) {
 	}
 }
 
+func TestV2Compact(t *testing.T) {
+	var compacted bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/info":
+			writeTestJSON(w, map[string]any{"version": "2.4.4"})
+		case "/api/session/ses_1/compact":
+			if r.Method != http.MethodPost {
+				t.Errorf("method = %s", r.Method)
+			}
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body == nil || len(body) != 0 {
+				t.Errorf("body = %v err=%v", body, err)
+			}
+			compacted = true
+			writeTestJSON(w, map[string]any{"data": map[string]any{"id": "msg_c"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(Config{BaseURL: srv.URL, Provider: "deepseek", Model: "deepseek/deepseek-flash", RequestTimeout: 5 * time.Second})
+	ctx := context.Background()
+	if _, err := c.Health(ctx); err != nil {
+		t.Fatalf("health: %v", err)
+	}
+	if err := c.Compact(ctx, "ses_1"); err != nil || !compacted {
+		t.Fatalf("compact: err=%v called=%v", err, compacted)
+	}
+}
+
 func TestIsFreeCost(t *testing.T) {
 	if isFreeCost(nil) {
 		t.Fatal("an absent price table is not proof of a free model")

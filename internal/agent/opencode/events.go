@@ -21,4 +21,11 @@ const (
 	EventUsage        = "session.usage"
 	EventStepUsage    = "step.usage"
 	EventSessionReady = "session.ready"
+
+	// Compaction is an asynchronous kernel execution of its own. The service
+	// uses these to keep prompts out while the history is being summarized
+	// and to report the result back to the chat.
+	EventCompactionStarted = "compaction.started"
+	EventCompactionEnded   = "compaction.ended"
+	EventCompactionFailed  = "compaction.failed"
 )

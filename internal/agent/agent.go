@@ -17,6 +17,10 @@ var ErrFormUnsupported = errors.New("kernel does not support form replies")
 // instead of showing a wrong baseline.
 var ErrUsageUnsupported = errors.New("kernel does not expose session usage")
 
+// ErrCompactUnsupported is returned when the kernel generation cannot
+// summarize a session in place. The service then points the user at /new.
+var ErrCompactUnsupported = errors.New("kernel does not support context compaction")
+
 // TokenUsage mirrors the kernel's token counters for one assistant message or
 // a whole session.
 type TokenUsage struct {
@@ -185,6 +189,10 @@ type Agent interface {
 	// service uses it as a per-run cost baseline and to restore stats after a
 	// restart. Kernels that cannot report usage return ErrUsageUnsupported.
 	SessionInfo(ctx context.Context, sessionID string) (SessionUsage, error)
+	// Compact queues a summary of the session's history. The kernel runs it
+	// asynchronously and reports progress through compaction events; kernels
+	// without compaction return ErrCompactUnsupported.
+	Compact(ctx context.Context, sessionID string) error
 	Messages(ctx context.Context, sessionID string) ([]Message, error)
 	ListProviders(ctx context.Context) ([]Provider, error)
 	SetAuth(ctx context.Context, providerID, apiKey string) error
