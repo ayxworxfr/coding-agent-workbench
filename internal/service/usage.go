@@ -49,6 +49,7 @@ func (s *Service) loadModels(ctx context.Context) {
 		byModel: make(map[string]modelInfo),
 		byID:    make(map[string]modelInfo),
 	}
+	modelCount := 0
 	for _, provider := range providers {
 		for _, model := range provider.Models {
 			name := strings.TrimSpace(model.Name)
@@ -61,7 +62,15 @@ func (s *Service) loadModels(ctx context.Context) {
 			}
 			catalog.byModel[modelCatalogKey(provider.ID, model.ID)] = info
 			catalog.byID[model.ID] = info
+			modelCount++
 		}
+	}
+	// The kernel can report healthy before its provider registry is populated.
+	// Caching that empty answer would drop the context window (and the title's
+	// percentage) for the rest of the process, so retry on the next run.
+	if modelCount == 0 {
+		s.log.Warn("model catalog is empty; run stats will retry on the next run")
+		return
 	}
 	s.modelsMu.Lock()
 	s.catalog = catalog
@@ -105,12 +114,17 @@ func (sess *sessionState) applyUsage(cost float64, tokens agent.TokenUsage) {
 // carries one) so the title/footer can show context and cache stats. Caller
 // holds sess.mu.
 func (s *Service) applyTokenUsage(sess *sessionState, ev agent.Event) {
-	if !ev.Model.Empty() && ev.Model != sess.modelRef {
-		info := s.lookupModel(ev.Model)
-		sess.modelRef = ev.Model
-		sess.modelName = info.name
-		sess.contextMax = info.contextLimit
-		sess.free = info.free
+	if !ev.Model.Empty() {
+		// The catalog can arrive after the model ref was first seen (startup
+		// race). Re-resolve while the context window is still unknown so the
+		// title recovers on the next step instead of keeping the fallback ID.
+		if ev.Model != sess.modelRef || sess.contextMax == 0 {
+			info := s.lookupModel(ev.Model)
+			sess.modelRef = ev.Model
+			sess.modelName = info.name
+			sess.contextMax = info.contextLimit
+			sess.free = info.free
+		}
 	}
 	sess.lastTokens = ev.Tokens
 	sess.lastTokensKnown = true

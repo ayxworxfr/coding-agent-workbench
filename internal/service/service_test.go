@@ -19,23 +19,25 @@ import (
 )
 
 type fakeAgent struct {
-	mu           sync.Mutex
-	sessions     []string
-	prompts      []string
-	aborts       []string
-	compacts     []string
-	compactErr   error
-	resolves     []resolveCall
-	forms        []string
-	replies      []formReply
-	stream       chan agent.Event
-	nextID       int
-	healthErr    error
-	pendingForms []agent.Form
-	msgs         []agent.Message
-	providers    []agent.Provider
-	sessionUsage agent.SessionUsage
-	usageErr     error
+	mu              sync.Mutex
+	sessions        []string
+	prompts         []string
+	aborts          []string
+	compacts        []string
+	compactErr      error
+	resolves        []resolveCall
+	forms           []string
+	replies         []formReply
+	stream          chan agent.Event
+	nextID          int
+	healthErr       error
+	pendingForms    []agent.Form
+	msgs            []agent.Message
+	providers       []agent.Provider
+	providerBatches [][]agent.Provider
+	providerCalls   int
+	sessionUsage    agent.SessionUsage
+	usageErr        error
 }
 
 type formReply struct {
@@ -122,6 +124,14 @@ func (f *fakeAgent) SessionInfo(context.Context, string) (agent.SessionUsage, er
 func (f *fakeAgent) ListProviders(context.Context) ([]agent.Provider, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if len(f.providerBatches) > 0 {
+		index := f.providerCalls
+		if index >= len(f.providerBatches) {
+			index = len(f.providerBatches) - 1
+		}
+		f.providerCalls++
+		return append([]agent.Provider(nil), f.providerBatches[index]...), nil
+	}
 	return append([]agent.Provider(nil), f.providers...), nil
 }
 
@@ -546,6 +556,93 @@ func TestRunStatsInTitleAndFooter(t *testing.T) {
 	}
 	if !strings.Contains(final.Footer, "本轮 $0.003") || !strings.Contains(final.Footer, "用时 2s") {
 		t.Fatalf("final footer = %q", final.Footer)
+	}
+}
+
+func TestModelCatalogRetriesAfterEmptyResponse(t *testing.T) {
+	svc, fa, _, _ := newTestService(t)
+	fa.mu.Lock()
+	fa.providerBatches = [][]agent.Provider{
+		nil,
+		{{
+			ID: "deepseek",
+			Models: []agent.Model{{
+				ID: "deepseek-flash", Name: "DeepSeek Flash", ContextLimit: 1_000_000,
+			}},
+		}},
+	}
+	fa.mu.Unlock()
+
+	ctx := context.Background()
+	svc.loadModels(ctx)
+	if svc.modelsLoaded {
+		t.Fatal("an empty catalog must not be cached as loaded")
+	}
+	svc.loadModels(ctx)
+	if !svc.modelsLoaded {
+		t.Fatal("the catalog was not retried")
+	}
+	info := svc.lookupModel(agent.ModelRef{ProviderID: "deepseek", ID: "deepseek-flash"})
+	if info.name != "DeepSeek Flash" || info.contextLimit != 1_000_000 {
+		t.Fatalf("lookupModel = %+v", info)
+	}
+}
+
+func TestRunStatsRecoverAfterEmptyCatalog(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	fa.mu.Lock()
+	fa.providerBatches = [][]agent.Provider{
+		nil,
+		{{
+			ID: "deepseek",
+			Models: []agent.Model{{
+				ID: "deepseek-flash", Name: "DeepSeek Flash", ContextLimit: 1_000_000,
+			}},
+		}},
+	}
+	fa.sessionUsage = agent.SessionUsage{
+		Cost:  0.020,
+		Model: agent.ModelRef{ProviderID: "deepseek", ID: "deepseek-flash"},
+	}
+	fa.mu.Unlock()
+
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	sess := svc.sessions["feishu|ou_1|chat_1|"]
+	if sess == nil {
+		t.Fatal("session state missing")
+	}
+	sess.mu.Lock()
+	if sess.modelName != "deepseek-flash" || sess.contextMax != 0 {
+		t.Fatalf("expected fallback model, got name=%q contextMax=%d", sess.modelName, sess.contextMax)
+	}
+	sess.mu.Unlock()
+
+	// The next catalog load succeeds; the following step must repair the
+	// cached fallback instead of leaving the title without a percentage.
+	svc.loadModels(ctx)
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventStepUsage, SessionID: "ses_1", AssistantMessageID: "msg_1",
+		Model: agent.ModelRef{ProviderID: "deepseek", ID: "deepseek-flash"},
+		Tokens: agent.TokenUsage{
+			Input: 2000, Output: 400, Reasoning: 400,
+			Cache: agent.CacheUsage{Read: 16000},
+		},
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventUsage, SessionID: "ses_1", Cost: 0.023,
+	})
+
+	sess.mu.Lock()
+	run := sess.run
+	sess.mu.Unlock()
+	if run == nil {
+		t.Fatal("run missing")
+	}
+	svc.flushRun(ctx, run)
+	if title := fc.lastUpdatedMsg().Title; title != "⏳ DeepSeek Flash · 2% · 会话 $0.023" {
+		t.Fatalf("title = %q", title)
 	}
 }
 
