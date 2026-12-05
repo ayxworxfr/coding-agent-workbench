@@ -5,6 +5,8 @@ services:
       context: .
       args:
         VERSION: ${WORKBENCH_VERSION:-dev}
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-mirrors.tencent.com}
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
     env_file:
       - .env
     environment:

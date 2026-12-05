@@ -154,7 +154,7 @@ cp "$(command -v opencode)" docker/opencode/v2.4.4/amd64/opencode
 
 目标机器执行 `make docker` 时会发现缓存并直接构建。`docker compose up -d --build` 也使用同一份缓存；如果缓存不存在，它会在构建容器里下载，所以离线或网络受限时先跑一次 `make opencode-linux`。
 
-Debian 或 Go 下载慢时，可以给构建换源：`make docker DEBIAN_MIRROR=mirrors.tencent.com GOPROXY=https://goproxy.cn,direct`；直接 `docker build` 时传同名 `--build-arg`。
+Dockerfile、`make docker` 和 `docker compose build` 都默认使用 `mirrors.tencent.com` 和 `goproxy.cn`；海外或其它网络可以覆盖：`make docker DEBIAN_MIRROR=deb.debian.org GOPROXY=https://proxy.golang.org,direct`，直接 `docker build` 时传同名 `--build-arg`。apt 的包列表和下载缓存走 BuildKit cache mount，重复构建不会重新下载。
 
 ### Skills
 

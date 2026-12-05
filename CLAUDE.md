@@ -378,9 +378,11 @@ index at startup, so restart it after changing skills.
   present, otherwise it downloads the asset matching `$TARGETARCH`, so
   multi-arch builds do not need QEMU for the Go stage. `make opencode-linux`
   populates that cache; it is gitignored and can be scp'd to a machine with a
-  slow GitHub connection. `make docker` also forwards `DEBIAN_MIRROR` and
-  `GOPROXY` build args, so a slow-network host can switch to a local Debian
-  or Go mirror without editing the Dockerfile. The image uses the MIT license
-  vendored in `third_party/opencode/LICENSE`. CI builds the image from a
-  clean checkout (cache absent, download path); release pushes `linux/amd64`
-  and `linux/arm64` to GHCR.
+  slow GitHub connection. The Dockerfile, `make docker` and compose default
+  `DEBIAN_MIRROR` to `mirrors.tencent.com` and `GOPROXY` to
+  `https://goproxy.cn,direct`; override them for other networks. The apt
+  steps use BuildKit cache mounts for the package lists and archives, so
+  rebuilds do not re-download them.
+  The image uses the MIT license vendored in `third_party/opencode/LICENSE`.
+  CI builds the image from a clean checkout (cache absent, download path);
+  release pushes `linux/amd64` and `linux/arm64` to GHCR.
