@@ -163,6 +163,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          # The image job's BuildKit cache shows up as a run artifact
+          # (<repo>~<hash>.dockerbuild) and fails to download, so take only
+          # the release packages.
+          pattern: pkg-*
           path: dist
           merge-multiple: true
       - name: checksums
