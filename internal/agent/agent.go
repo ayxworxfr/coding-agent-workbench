@@ -21,15 +21,19 @@ type Event struct {
 	SessionID          string
 	MessageID          string
 	AssistantMessageID string
-	ToolCallID         string
-	Tool               string
-	Delta              string
-	Text               string
-	Status             string
-	Error              string
-	Permission         *Permission
-	Form               *Form
-	Raw                json.RawMessage
+	// TextID identifies one text block inside an assistant message. A single
+	// message can contain several text blocks around tool calls; the kernel
+	// numbers them (OpenCode 2.x "ordinal") or assigns an ID (1.x "textID").
+	TextID     string
+	ToolCallID string
+	Tool       string
+	Delta      string
+	Text       string
+	Status     string
+	Error      string
+	Permission *Permission
+	Form       *Form
+	Raw        json.RawMessage
 }
 
 const (

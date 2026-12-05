@@ -100,7 +100,9 @@ The pinned kernel is `v2.4.4`. The adapter probes the generation at startup
   `{data:[form,...]}`. Cancel: `DELETE /api/session/{id}/form/{formID}`.
 - Events: `GET /api/event`, SSE. Each `data:` frame is
   `{id,type,data}`. Relevant types: `session.text.delta`,
-  `session.text.ended`, `session.tool.input.started` (carries `name`),
+  `session.text.ended` (carries `assistantMessageID`, `ordinal`, `text`; a
+  single assistant message can contain several text blocks and `ordinal`
+  identifies the block), `session.tool.input.started` (carries `name`),
   `session.tool.called` (carries `input`), `session.tool.success`,
   `session.tool.failed`, `permission.asked`, `form.created` (carries
   `form` with `id`, `title`, `fields`, and `options`), `session.execution.started`,
@@ -158,6 +160,20 @@ Basic Auth, but it is still a local trust boundary.
   header label so a wrapped line keeps the column mapping). Tables without
   outer pipes are detected from their separator row. Do not wrap tables in
   `<pre>`, which makes the table look like a code block.
+- Telegram measures message text in UTF-16 code units after entity parsing and
+  rejects anything over 4096. `formatChunks` splits the rendered HTML into
+  balanced chunks, closing open tags at the boundary and reopening them in the
+  next chunk. The final run update edits the primary message with the first
+  chunk and sends the rest as follow-ups; a non-final streaming update shows
+  the title plus the tail instead, so long output keeps moving. Do not
+  truncate only the Markdown body: the limit covers title, tools, approval and
+  footer together.
+- `run.text` is rebuilt from `textSegment`s keyed by assistant message and text
+  block (`agent.Event.TextID`: OpenCode 2.x `ordinal`, 1.x `textID`/`partID`).
+  `session.text.ended` carries the text of one block, not of the whole run, so
+  it must replace only that segment; `run.text = ev.Text` loses every earlier
+  block. `resync` concatenates all assistant messages after the latest user
+  message instead of keeping only the last one.
 - One active turn per `(platform,user,chat,thread)`. `handlePrompt` rejects a
   second prompt while `sess.run != nil`.
 - Session rows are unique on `(platform,user_id,chat_id,thread_id)`;
@@ -219,7 +235,8 @@ Basic Auth, but it is still a local trust boundary.
 ## Testing
 
 - `internal/service/service_test.go` uses a fake agent/channel and a real
-  in-memory SQLite store; it covers prompt streaming, finish, approval resolve,
+  in-memory SQLite store; it covers prompt streaming, multi-message and
+  multi-text-block accumulation, resync, finish, approval resolve,
   form selection/submit/timeout/invalidation, Telegram's one-field-at-a-time
   sequence, clearing orphan kernel forms on start and before a prompt,
   whitelist denial, `/stop`, `/new`, and structured `buildOutbound` sections.
@@ -234,7 +251,8 @@ Basic Auth, but it is still a local trust boundary.
 - `internal/channel/telegram` tests cover approval and form callback data, the
   two-row approval keyboard, form keyboards and submit labels, Markdown→HTML
   conversion (headings, rules, fences, links, tables including headerless and
-  no-outer-pipe forms), and token redaction.
+  no-outer-pipe forms), UTF-16 message chunking with balanced tags across code
+  fences, the streaming tail, and token redaction.
 - Run `go test -race ./...` before finishing concurrency changes. The test suite
   must not require network, a bot token or a running OpenCode.
 - If the OpenCode event/endpoint shape changes, update `normalize.go`,

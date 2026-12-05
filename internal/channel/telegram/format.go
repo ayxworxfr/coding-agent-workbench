@@ -5,12 +5,19 @@ import (
 	"html"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/render"
 )
 
-const maxBodyRunes = 3000
+const (
+	// Telegram counts a message's text in UTF-16 code units after entity
+	// parsing and rejects anything over 4096. The budget leaves headroom for
+	// the streaming ellipsis and for parser quirks.
+	telegramMaxUnits = 4096
+	telegramBudget   = 3900
+)
 
 var (
 	codeSpanRe    = regexp.MustCompile("`([^`\\n]+)`")
@@ -31,14 +38,16 @@ func formatText(s string) string {
 }
 
 func formatMarkdown(s string) string {
-	s = truncateRunes(s, maxBodyRunes)
 	return strings.TrimSpace(renderMarkdown(s))
 }
 
-func formatOutbound(msg domain.Outbound) string {
+// renderOutbound builds the complete HTML message. It is not truncated here:
+// formatChunks splits it into Telegram-sized messages and formatStreaming picks
+// a tail for in-progress updates.
+func renderOutbound(msg domain.Outbound) string {
 	var parts []string
 	if msg.Title != "" {
-		parts = append(parts, "<b>"+html.EscapeString(msg.Title)+"</b>")
+		parts = append(parts, titleHTML(msg.Title))
 	}
 	if body := strings.TrimSpace(msg.Text); body != "" {
 		if rendered := formatMarkdown(body); rendered != "" {
@@ -65,6 +74,52 @@ func formatOutbound(msg domain.Outbound) string {
 		return "（无内容）"
 	}
 	return out
+}
+
+func titleHTML(title string) string {
+	return "<b>" + html.EscapeString(title) + "</b>"
+}
+
+// formatChunks renders msg and splits it into messages whose visible text fits
+// Telegram's limit. Every chunk is valid standalone HTML with balanced tags.
+func formatChunks(msg domain.Outbound) []string {
+	chunks := splitHTML(renderOutbound(msg), telegramBudget)
+	if len(chunks) == 0 {
+		return []string{"（无内容）"}
+	}
+	return chunks
+}
+
+// formatStreaming renders an update for a run that is still executing. Once
+// the output no longer fits one message, show the title plus the tail so the
+// user keeps seeing new content while it streams. The final update sends the
+// full answer in chunks instead.
+func formatStreaming(msg domain.Outbound) string {
+	return streamingText(renderOutbound(msg), msg.Title)
+}
+
+func streamingText(rendered, title string) string {
+	chunks := splitHTML(rendered, telegramBudget)
+	if len(chunks) <= 1 {
+		if len(chunks) == 0 {
+			return "（无内容）"
+		}
+		return chunks[0]
+	}
+	titleTag := ""
+	if strings.TrimSpace(title) != "" {
+		titleTag = titleHTML(title)
+	}
+	reserve := visibleUnits(titleTag) + 4 // title plus "\n…\n"
+	budget := telegramBudget - reserve
+	if budget < 256 {
+		budget = 256
+	}
+	tail := splitHTML(rendered, budget)
+	if len(tail) == 0 {
+		return chunks[0]
+	}
+	return titleTag + "\n…\n" + tail[len(tail)-1]
 }
 
 func toolsHTML(tools []domain.ToolView, total int) string {
@@ -308,4 +363,235 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string(runes[:max]) + "…"
+}
+
+// splitHTML splits rendered Telegram HTML at visible-text boundaries. Open
+// tags are closed at the end of a chunk and reopened at the start of the next,
+// so a code fence or bold run can span messages without producing invalid
+// HTML. Tags and entities are never cut in half.
+func splitHTML(s string, budget int) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	if budget <= 0 {
+		budget = telegramBudget
+	}
+	var (
+		chunks  []string
+		cur     strings.Builder
+		visible int
+		open    []htmlFrame
+	)
+	closeOpen := func() {
+		for i := len(open) - 1; i >= 0; i-- {
+			cur.WriteString("</")
+			cur.WriteString(open[i].name)
+			cur.WriteString(">")
+		}
+	}
+	reopen := func() {
+		for _, frame := range open {
+			cur.WriteString(frame.raw)
+		}
+	}
+	flush := func() {
+		if cur.Len() == 0 || visible == 0 {
+			return
+		}
+		closeOpen()
+		chunks = append(chunks, cur.String())
+		cur.Reset()
+		visible = 0
+		reopen()
+	}
+
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '<':
+			end := strings.IndexByte(s[i:], '>')
+			if end < 0 {
+				// Malformed tail; keep the byte rather than dropping content.
+				if visible+1 > budget {
+					flush()
+				}
+				cur.WriteByte(s[i])
+				visible++
+				i++
+				continue
+			}
+			tag := s[i : i+end+1]
+			open = updateHTMLStack(open, tag)
+			cur.WriteString(tag)
+			i += end + 1
+		case '&':
+			end := strings.IndexByte(s[i:], ';')
+			if end < 0 || end > 12 {
+				if visible+1 > budget {
+					flush()
+				}
+				cur.WriteByte('&')
+				visible++
+				i++
+				continue
+			}
+			if visible+1 > budget {
+				flush()
+			}
+			cur.WriteString(s[i : i+end+1])
+			visible++
+			i += end + 1
+		default:
+			end := strings.IndexAny(s[i:], "<&")
+			if end < 0 {
+				end = len(s) - i
+			}
+			text := s[i : i+end]
+			i += end
+			for text != "" {
+				room := budget - visible
+				if room <= 0 {
+					flush()
+					room = budget
+				}
+				piece, rest := cutHTMLText(text, room)
+				cur.WriteString(piece)
+				visible += utf16Units(piece)
+				text = rest
+				if text != "" {
+					flush()
+				}
+			}
+		}
+	}
+	if cur.Len() > 0 && visible > 0 {
+		closeOpen()
+		chunks = append(chunks, cur.String())
+	}
+	return chunks
+}
+
+type htmlFrame struct {
+	raw  string
+	name string
+}
+
+func updateHTMLStack(stack []htmlFrame, tag string) []htmlFrame {
+	name, closing := htmlTagName(tag)
+	if name == "" {
+		return stack
+	}
+	if closing {
+		for i := len(stack) - 1; i >= 0; i-- {
+			if stack[i].name == name {
+				return stack[:i]
+			}
+		}
+		return stack
+	}
+	if htmlVoidTag(name) {
+		return stack
+	}
+	return append(stack, htmlFrame{raw: tag, name: name})
+}
+
+func htmlTagName(tag string) (string, bool) {
+	body := strings.TrimPrefix(tag, "<")
+	closing := strings.HasPrefix(body, "/")
+	body = strings.TrimPrefix(body, "/")
+	body = strings.TrimSuffix(body, ">")
+	body = strings.TrimSpace(body)
+	if i := strings.IndexAny(body, " \t\r\n"); i >= 0 {
+		body = body[:i]
+	}
+	if body == "" || strings.HasPrefix(body, "!") {
+		return "", closing
+	}
+	return strings.ToLower(body), closing
+}
+
+func htmlVoidTag(name string) bool {
+	switch name {
+	case "br", "hr", "img":
+		return true
+	default:
+		return false
+	}
+}
+
+// cutHTMLText returns the longest prefix of text that fits in room UTF-16
+// units. It prefers a trailing newline when one is close to the limit and
+// always makes progress, even when a single rune is wider than the room.
+func cutHTMLText(text string, room int) (string, string) {
+	units := 0
+	cut := 0
+	breakCut, breakUnits := 0, 0
+	for i, r := range text {
+		width := 1
+		if r > 0xFFFF {
+			width = 2
+		}
+		if units+width > room {
+			break
+		}
+		units += width
+		cut = i + utf8.RuneLen(r)
+		if r == '\n' {
+			breakCut, breakUnits = cut, units
+		}
+	}
+	if cut == 0 {
+		_, size := utf8.DecodeRuneInString(text)
+		return text[:size], text[size:]
+	}
+	if breakCut > 0 && breakCut < len(text) && units-breakUnits <= 300 {
+		cut = breakCut
+	}
+	return text[:cut], text[cut:]
+}
+
+func utf16Units(s string) int {
+	units := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return units
+}
+
+// visibleUnits counts what Telegram measures: text after entity parsing, in
+// UTF-16 code units. Tags are ignored.
+func visibleUnits(s string) int {
+	units := 0
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '<':
+			end := strings.IndexByte(s[i:], '>')
+			if end < 0 {
+				units++
+				i++
+				continue
+			}
+			i += end + 1
+		case '&':
+			end := strings.IndexByte(s[i:], ';')
+			if end < 0 || end > 12 {
+				units++
+				i++
+				continue
+			}
+			units++
+			i += end + 1
+		default:
+			end := strings.IndexAny(s[i:], "<&")
+			if end < 0 {
+				end = len(s) - i
+			}
+			units += utf16Units(s[i : i+end])
+			i += end
+		}
+	}
+	return units
 }

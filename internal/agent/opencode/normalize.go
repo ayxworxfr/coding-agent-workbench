@@ -59,6 +59,17 @@ func jsonText(raw json.RawMessage) string {
 	return string(raw)
 }
 
+// textOrdinal keys an OpenCode 2.x text block. The kernel's own client uses
+// "text:<ordinal>" as the part ID, and both text.delta and text.ended carry
+// the same ordinal for the same block.
+func textOrdinal(props object) string {
+	raw := props.raw("ordinal")
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	return "text:" + jsonText(raw)
+}
+
 func stringSlice(raw json.RawMessage) []string {
 	var out []string
 	_ = json.Unmarshal(raw, &out)
@@ -189,10 +200,12 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 	case "session.text.delta":
 		ev.Type = EventTextDelta
 		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.TextID = textOrdinal(props)
 		ev.Delta = props.str("delta")
 	case "session.text.ended":
 		ev.Type = EventText
 		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.TextID = textOrdinal(props)
 		ev.Text = props.str("text")
 	case "session.tool.input.started":
 		ev.Type = EventToolCalled
@@ -232,10 +245,12 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 	case "session.next.text.delta":
 		ev.Type = EventTextDelta
 		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.TextID = props.str("textID")
 		ev.Delta = props.str("delta")
 	case "session.next.text.ended":
 		ev.Type = EventText
 		ev.AssistantMessageID = props.str("assistantMessageID")
+		ev.TextID = props.str("textID")
 		ev.Text = props.str("text")
 	case "message.part.delta":
 		if props.str("field") != "text" {
@@ -243,6 +258,7 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 		}
 		ev.Type = EventTextDelta
 		ev.MessageID = props.str("messageID")
+		ev.TextID = props.str("partID")
 		ev.Delta = props.str("delta")
 	case "message.part.updated":
 		part := props.obj("part")
@@ -250,6 +266,7 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 			ev.SessionID = part.str("sessionID")
 		}
 		ev.MessageID = part.str("messageID")
+		ev.TextID = part.str("id")
 		switch part.str("type") {
 		case "text":
 			ev.Type = EventText

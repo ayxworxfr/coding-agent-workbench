@@ -15,6 +15,14 @@ func TestNormalizeV2Text(t *testing.T) {
 	if !ok || ev.Type != EventTextDelta || ev.Delta != "OK" || ev.SessionID != "ses_1" {
 		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
 	}
+	if ev.AssistantMessageID != "msg_1" || ev.TextID != "text:0" {
+		t.Fatalf("text identity = %q/%q", ev.AssistantMessageID, ev.TextID)
+	}
+	ended := []byte(`{"id":"evt_2b","type":"session.text.ended","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","ordinal":1,"text":"done"}}`)
+	ev, ok = normalizeEvent(ended)
+	if !ok || ev.Type != EventText || ev.Text != "done" || ev.TextID != "text:1" {
+		t.Fatalf("unexpected ended event: %+v ok=%v", ev, ok)
+	}
 }
 
 func TestNormalizeV2Tool(t *testing.T) {

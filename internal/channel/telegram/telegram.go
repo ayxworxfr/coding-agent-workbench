@@ -259,7 +259,8 @@ func (b *Bot) Send(ctx context.Context, chat domain.ChatRef, msg domain.Outbound
 	if err != nil {
 		return domain.MessageRef{}, fmt.Errorf("invalid telegram chat id %q: %w", chat.ChatID, err)
 	}
-	out := tgbotapi.NewMessage(chatID, formatOutbound(msg))
+	chunks := formatChunks(msg)
+	out := tgbotapi.NewMessage(chatID, chunks[0])
 	out.ParseMode = tgbotapi.ModeHTML
 	out.DisableWebPagePreview = true
 	if msg.Approval != nil {
@@ -272,10 +273,21 @@ func (b *Bot) Send(ctx context.Context, chat domain.ChatRef, msg domain.Outbound
 	if err != nil {
 		return domain.MessageRef{}, b.wrapError(err)
 	}
-	return domain.MessageRef{
+	ref := domain.MessageRef{
 		ChatRef:   chat,
 		MessageID: strconv.Itoa(sent.MessageID),
-	}, nil
+	}
+	// A one-shot notice can be longer than one Telegram message; deliver the
+	// rest as follow-up messages. Run updates are chunked by Update instead.
+	for _, chunk := range chunks[1:] {
+		extra := tgbotapi.NewMessage(chatID, chunk)
+		extra.ParseMode = tgbotapi.ModeHTML
+		extra.DisableWebPagePreview = true
+		if _, err := api.Send(extra); err != nil {
+			b.log.Warn("telegram overflow chunk failed", "error", b.wrapError(err))
+		}
+	}
+	return ref, nil
 }
 
 func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outbound) error {
@@ -291,7 +303,18 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 	if err != nil {
 		return fmt.Errorf("invalid telegram message id %q: %w", ref.MessageID, err)
 	}
-	edit := tgbotapi.NewEditMessageText(chatID, messageID, formatOutbound(msg))
+	rendered := renderOutbound(msg)
+	chunks := splitHTML(rendered, telegramBudget)
+	if len(chunks) == 0 {
+		chunks = []string{"（无内容）"}
+	}
+	text := chunks[0]
+	if !msg.Final && len(chunks) > 1 {
+		// While a long answer streams, follow its tail so updates stay
+		// visible; the final update replaces this with the full answer.
+		text = streamingText(rendered, msg.Title)
+	}
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
 	edit.ParseMode = tgbotapi.ModeHTML
 	edit.DisableWebPagePreview = true
 	if _, err := api.Send(edit); err != nil && !isNotModified(err) {
@@ -309,6 +332,16 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 		})
 		if _, err := api.Send(clear); err != nil && !isNotModified(err) {
 			b.log.Debug("clear telegram keyboard failed", "error", b.wrapError(err))
+		}
+	}
+	if msg.Final {
+		for _, chunk := range chunks[1:] {
+			extra := tgbotapi.NewMessage(chatID, chunk)
+			extra.ParseMode = tgbotapi.ModeHTML
+			extra.DisableWebPagePreview = true
+			if _, err := api.Send(extra); err != nil {
+				b.log.Warn("telegram overflow chunk failed", "error", b.wrapError(err))
+			}
 		}
 	}
 	return nil

@@ -50,14 +50,18 @@ type runState struct {
 	session   *sessionState
 
 	// Guarded by session.mu.
-	status      string
-	text        string
-	errText     string
+	status  string
+	text    string
+	errText string
+	// segments holds one assistant message's text per kernel assistant
+	// message. A single run can contain several assistant messages (text,
+	// tool call, more text); replacing run.text on every full-text event
+	// would keep only the last one.
+	segments    []textSegment
 	tools       []*toolLine
 	started     time.Time
 	message     domain.MessageRef
 	hasMsg      bool
-	assistant   string
 	dirty       bool
 	final       bool
 	finalSent   bool
@@ -76,6 +80,14 @@ type toolLine struct {
 	Output string
 	Error  string
 	Status string
+}
+
+// textSegment is the streamed text of one kernel text block. key combines the
+// assistant message ID and the block ID when the event carries them; an empty
+// key means the segment was restored from a resync or arrived without an ID.
+type textSegment struct {
+	key  string
+	text string
 }
 
 type pendingApproval struct {
@@ -246,18 +258,12 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 	}
 	switch ev.Type {
 	case opencode.EventTextDelta:
-		if run.assistant == "" {
-			run.assistant = ev.AssistantMessageID
-		}
-		run.text += ev.Delta
+		run.appendText(textEventKey(ev), ev.Delta)
 		run.dirty = true
 	case opencode.EventText:
 		if ev.Text != "" {
-			run.text = ev.Text
+			run.setMessageText(textEventKey(ev), ev.Text)
 			run.dirty = true
-		}
-		if ev.AssistantMessageID != "" {
-			run.assistant = ev.AssistantMessageID
 		}
 	case opencode.EventToolCalled:
 		line := findTool(run, ev.ToolCallID)
@@ -352,6 +358,89 @@ func findTool(run *runState, callID string) *toolLine {
 	return nil
 }
 
+// textEventKey identifies one text block. OpenCode 2.x emits several text
+// blocks per assistant message (ordinal), and one run contains several
+// assistant messages; both dimensions must be part of the key or the last
+// block overwrites everything before it.
+func textEventKey(ev agent.Event) string {
+	if ev.AssistantMessageID != "" {
+		if ev.TextID != "" {
+			return ev.AssistantMessageID + "|" + ev.TextID
+		}
+		return ev.AssistantMessageID
+	}
+	if ev.MessageID != "" {
+		if ev.TextID != "" {
+			return ev.MessageID + "|" + ev.TextID
+		}
+		return ev.MessageID
+	}
+	return ev.TextID
+}
+
+// appendText adds a streaming delta to the assistant message it belongs to.
+// Events without a message ID (legacy parts) continue the current segment.
+func (run *runState) appendText(key, delta string) {
+	if delta == "" {
+		return
+	}
+	if key == "" {
+		if len(run.segments) == 0 {
+			run.segments = append(run.segments, textSegment{})
+		}
+		run.segments[len(run.segments)-1].text += delta
+		run.rebuildText()
+		return
+	}
+	for i := range run.segments {
+		if run.segments[i].key == key {
+			run.segments[i].text += delta
+			run.rebuildText()
+			return
+		}
+	}
+	run.segments = append(run.segments, textSegment{key: key, text: delta})
+	run.rebuildText()
+}
+
+// setMessageText replaces the segment for one assistant message. The kernel's
+// text-ended event carries the complete text of that message, not of the whole
+// run, so earlier assistant messages must survive.
+func (run *runState) setMessageText(key, text string) {
+	if text == "" {
+		return
+	}
+	if key == "" {
+		if len(run.segments) == 0 {
+			run.segments = append(run.segments, textSegment{text: text})
+		} else {
+			run.segments[len(run.segments)-1].text = text
+		}
+		run.rebuildText()
+		return
+	}
+	for i := range run.segments {
+		if run.segments[i].key == key {
+			run.segments[i].text = text
+			run.rebuildText()
+			return
+		}
+	}
+	run.segments = append(run.segments, textSegment{key: key, text: text})
+	run.rebuildText()
+}
+
+// rebuildText joins the non-empty assistant messages in arrival order.
+func (run *runState) rebuildText() {
+	parts := make([]string, 0, len(run.segments))
+	for _, seg := range run.segments {
+		if text := strings.TrimSpace(seg.text); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	run.text = strings.Join(parts, "\n\n")
+}
+
 func (s *Service) resync(ctx context.Context) {
 	s.mu.Lock()
 	states := make([]*sessionState, 0, len(s.sessions))
@@ -373,18 +462,32 @@ func (s *Service) resync(ctx context.Context) {
 			s.log.Debug("resync messages failed", "session", kernelID, "error", err)
 			continue
 		}
-		text := ""
-		for _, m := range msgs {
-			if m.Role == "assistant" && strings.TrimSpace(m.Text) != "" {
-				text = m.Text
+		// The current turn starts after the latest user message. Only assistant
+		// messages from that point belong to this run; earlier turns are history.
+		start := 0
+		for i, m := range msgs {
+			if m.Role == "user" {
+				start = i + 1
 			}
 		}
+		var parts []string
+		for _, m := range msgs[start:] {
+			if m.Role == "assistant" && strings.TrimSpace(m.Text) != "" {
+				parts = append(parts, strings.TrimSpace(m.Text))
+			}
+		}
+		text := strings.Join(parts, "\n\n")
 		if text == "" {
 			continue
 		}
 		sess.mu.Lock()
 		if sess.run == run && len(text) > len(run.text) {
-			run.text = text
+			segments := make([]textSegment, 0, len(parts))
+			for _, part := range parts {
+				segments = append(segments, textSegment{text: part})
+			}
+			run.segments = segments
+			run.rebuildText()
 			run.dirty = true
 		}
 		sess.mu.Unlock()

@@ -30,6 +30,7 @@ type fakeAgent struct {
 	nextID       int
 	healthErr    error
 	pendingForms []agent.Form
+	msgs         []agent.Message
 }
 
 type formReply struct {
@@ -94,10 +95,14 @@ func (f *fakeAgent) PendingForms(context.Context, string) ([]agent.Form, error) 
 	return append([]agent.Form(nil), f.pendingForms...), nil
 }
 
-func (f *fakeAgent) Messages(context.Context, string) ([]agent.Message, error) { return nil, nil }
-func (f *fakeAgent) ListProviders(context.Context) ([]agent.Provider, error)   { return nil, nil }
-func (f *fakeAgent) SetAuth(context.Context, string, string) error             { return nil }
-func (f *fakeAgent) Stream(context.Context) <-chan agent.Event                 { return f.stream }
+func (f *fakeAgent) Messages(context.Context, string) ([]agent.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]agent.Message(nil), f.msgs...), nil
+}
+func (f *fakeAgent) ListProviders(context.Context) ([]agent.Provider, error) { return nil, nil }
+func (f *fakeAgent) SetAuth(context.Context, string, string) error           { return nil }
+func (f *fakeAgent) Stream(context.Context) <-chan agent.Event               { return f.stream }
 
 type callbackMarkerKey struct{}
 
@@ -329,6 +334,132 @@ func TestPromptStreamsAndFinishes(t *testing.T) {
 		t.Fatal("run was not cleared")
 	}
 	sess.mu.Unlock()
+}
+
+func TestPromptKeepsEveryTextPartOfOneAssistantMessage(t *testing.T) {
+	svc, _, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+
+	// OpenCode 2.x puts multiple text blocks in one assistant message and
+	// distinguishes them with ordinal.
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:0", Delta: "我先看一下",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:0", Text: "我先看一下",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventToolCalled, SessionID: "ses_1", ToolCallID: "call_1", Tool: "read",
+		Text: `{"filePath":"a.go"}`,
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:1", Delta: "改好了",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:1", Text: "改好了",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, SessionID: "ses_1"})
+
+	final := fc.lastUpdatedMsg()
+	if !strings.Contains(final.Text, "我先看一下") || !strings.Contains(final.Text, "改好了") {
+		t.Fatalf("final text lost a text block: %q", final.Text)
+	}
+}
+
+func TestPromptKeepsTextFromEveryAssistantMessage(t *testing.T) {
+	svc, _, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", Delta: "我先看一下",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", Text: "我先看一下",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventToolCalled, SessionID: "ses_1", ToolCallID: "call_1", Tool: "read",
+		Text: `{"filePath":"a.go"}`,
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_2", Delta: "改好了",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_2", Text: "改好了",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, SessionID: "ses_1"})
+
+	final := fc.lastUpdatedMsg()
+	if !strings.Contains(final.Text, "我先看一下") || !strings.Contains(final.Text, "改好了") {
+		t.Fatalf("final text lost an assistant message: %q", final.Text)
+	}
+	if strings.Index(final.Text, "我先看一下") > strings.Index(final.Text, "改好了") {
+		t.Fatalf("assistant messages out of order: %q", final.Text)
+	}
+}
+
+func TestPromptRepeatedTextEndedDoesNotDuplicate(t *testing.T) {
+	svc, _, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", Delta: "完整",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", Text: "完整内容",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", Text: "完整内容",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, SessionID: "ses_1"})
+
+	final := fc.lastUpdatedMsg()
+	if got := strings.Count(final.Text, "完整内容"); got != 1 || strings.Contains(final.Text, "完整完整") {
+		t.Fatalf("text-ended duplicated the message: %q", final.Text)
+	}
+}
+
+func TestResyncKeepsEveryAssistantMessageOfTheTurn(t *testing.T) {
+	svc, fa, _, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	fa.mu.Lock()
+	fa.msgs = []agent.Message{
+		{Role: "user", Text: "old"},
+		{Role: "assistant", Text: "old answer"},
+		{Role: "user", Text: "hello"},
+		{Role: "assistant", Text: "我先看一下"},
+		{Role: "assistant", Text: "改好了"},
+	}
+	fa.mu.Unlock()
+
+	svc.resync(ctx)
+
+	sess := svc.sessions["feishu|ou_1|chat_1|"]
+	if sess == nil {
+		t.Fatal("session state missing")
+	}
+	sess.mu.Lock()
+	run := sess.run
+	text := ""
+	if run != nil {
+		text = run.text
+	}
+	sess.mu.Unlock()
+	if run == nil {
+		t.Fatal("run missing")
+	}
+	if strings.Contains(text, "old answer") {
+		t.Fatalf("resync leaked a previous turn: %q", text)
+	}
+	if !strings.Contains(text, "我先看一下") || !strings.Contains(text, "改好了") {
+		t.Fatalf("resync lost an assistant message: %q", text)
+	}
 }
 
 func TestBuildOutboundSections(t *testing.T) {

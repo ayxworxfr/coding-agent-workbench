@@ -1,8 +1,11 @@
 package telegram
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 )
 
 func TestFormatTextEscapesHTML(t *testing.T) {
@@ -55,4 +58,149 @@ func TestFormatMarkdown(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFormatChunksFitsTelegramLimit(t *testing.T) {
+	var lines []string
+	for i := 0; i < 2000; i++ {
+		lines = append(lines, fmt.Sprintf("line %d: 长输出 & <tag> \"quote\" 'single' 用来验证 Telegram 分段。", i))
+	}
+	msg := domain.Outbound{Title: "⏳ 执行中", Text: strings.Join(lines, "\n"), Markdown: true}
+	chunks := formatChunks(msg)
+	if len(chunks) < 2 {
+		t.Fatalf("expected several chunks, got %d", len(chunks))
+	}
+	for i, chunk := range chunks {
+		if got := visibleUnits(chunk); got > telegramBudget {
+			t.Fatalf("chunk %d has %d UTF-16 units", i, got)
+		}
+		if !balancedHTML(chunk) {
+			t.Fatalf("chunk %d has unbalanced tags: %q", i, chunk)
+		}
+	}
+	got := plainText(strings.Join(chunks, ""))
+	want := plainText(renderOutbound(msg))
+	if got != want {
+		t.Fatalf("split lost content: got %d runes, want %d", len([]rune(got)), len([]rune(want)))
+	}
+}
+
+func TestFormatChunksKeepsCodeFenceBalanced(t *testing.T) {
+	body := "```go\n" + strings.Repeat("fmt.Println(\"hello\")\n", 800) + "```"
+	msg := domain.Outbound{Title: "✅ 已完成", Text: body, Markdown: true}
+	chunks := formatChunks(msg)
+	if len(chunks) < 2 {
+		t.Fatalf("expected several chunks, got %d", len(chunks))
+	}
+	for i, chunk := range chunks {
+		if !balancedHTML(chunk) {
+			t.Fatalf("chunk %d has unbalanced tags: %q", i, chunk)
+		}
+		if strings.Count(chunk, "<pre") != strings.Count(chunk, "</pre>") {
+			t.Fatalf("chunk %d has unbalanced pre tags: %q", i, chunk)
+		}
+	}
+}
+
+func TestFormatChunksCountsUTF16Units(t *testing.T) {
+	msg := domain.Outbound{Text: strings.Repeat("😀", 3000), Markdown: true}
+	chunks := formatChunks(msg)
+	if len(chunks) < 2 {
+		t.Fatalf("expected several chunks, got %d", len(chunks))
+	}
+	for i, chunk := range chunks {
+		if got := visibleUnits(chunk); got > telegramBudget {
+			t.Fatalf("chunk %d has %d UTF-16 units", i, got)
+		}
+	}
+}
+
+func TestFormatStreamingShowsTail(t *testing.T) {
+	text := "START\n" + strings.Repeat("middle line\n", 1000) + "END"
+	msg := domain.Outbound{Title: "⏳ 执行中", Text: text, Markdown: true}
+	got := formatStreaming(msg)
+	if !strings.Contains(got, "END") {
+		t.Fatalf("streaming update lost the tail: %q", got)
+	}
+	if strings.Contains(got, "START") {
+		t.Fatalf("streaming update should follow the tail, got the head: %q", got)
+	}
+	if units := visibleUnits(got); units > telegramMaxUnits {
+		t.Fatalf("streaming update has %d UTF-16 units", units)
+	}
+	if !balancedHTML(got) {
+		t.Fatalf("streaming update has unbalanced tags: %q", got)
+	}
+}
+
+func plainText(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '<':
+			end := strings.IndexByte(s[i:], '>')
+			if end < 0 {
+				i++
+				continue
+			}
+			i += end + 1
+		case '&':
+			end := strings.IndexByte(s[i:], ';')
+			if end < 0 {
+				b.WriteByte(s[i])
+				i++
+				continue
+			}
+			switch s[i : i+end+1] {
+			case "&amp;":
+				b.WriteByte('&')
+			case "&lt;":
+				b.WriteByte('<')
+			case "&gt;":
+				b.WriteByte('>')
+			case "&quot;", "&#34;":
+				b.WriteByte('"')
+			case "&#39;":
+				b.WriteByte('\'')
+			default:
+				b.WriteString(s[i : i+end+1])
+			}
+			i += end + 1
+		default:
+			end := strings.IndexAny(s[i:], "<&")
+			if end < 0 {
+				end = len(s) - i
+			}
+			b.WriteString(s[i : i+end])
+			i += end
+		}
+	}
+	return b.String()
+}
+
+func balancedHTML(s string) bool {
+	var stack []string
+	for i := 0; i < len(s); {
+		if s[i] != '<' {
+			i++
+			continue
+		}
+		end := strings.IndexByte(s[i:], '>')
+		if end < 0 {
+			return false
+		}
+		name, closing := htmlTagName(s[i : i+end+1])
+		if name != "" && !htmlVoidTag(name) {
+			if closing {
+				if len(stack) == 0 || stack[len(stack)-1] != name {
+					return false
+				}
+				stack = stack[:len(stack)-1]
+			} else {
+				stack = append(stack, name)
+			}
+		}
+		i += end + 1
+	}
+	return len(stack) == 0
 }
