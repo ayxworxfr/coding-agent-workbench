@@ -154,12 +154,14 @@ cp "$(command -v opencode)" docker/opencode/v2.4.4/amd64/opencode
 
 目标机器执行 `make docker` 时会发现缓存并直接构建。`docker compose up -d --build` 也使用同一份缓存；如果缓存不存在，它会在构建容器里下载，所以离线或网络受限时先跑一次 `make opencode-linux`。
 
+Debian 或 Go 下载慢时，可以给构建换源：`make docker DEBIAN_MIRROR=mirrors.tencent.com GOPROXY=https://goproxy.cn,direct`；直接 `docker build` 时传同名 `--build-arg`。
+
 ### Skills
 
 OpenCode 会从工作目录和容器 home 读取 skills。镜像本身不包含任何个人 skill。
 
-- **项目级（零配置）**：`workspace/.claude/skills/`、`workspace/.agents/skills/`、`workspace/.opencode/skills/` 都会被索引。仓库自带 `workspace/.claude/skills/assisting-as-xiaoka/`（小卡助手）和 `workspace/AGENTS.md`，后者要求每次回答前先加载这个 skill。项目级 skill 随 `./workspace` 挂载进容器，其他人克隆仓库即可复用。
-- 小卡的人设放在 `workspace/.claude/skills/assisting-as-xiaoka/references/soul.md`，由 `workspace/opencode.json` 的 `instructions` 自动加载；`SKILL.md` 只保留回答流程和禁止项，改名字、语气、性格只需要改 `soul.md`。
+- **项目级（零配置）**：`workspace/.claude/skills/`、`workspace/.agents/skills/`、`workspace/.opencode/skills/` 都会被索引。仓库自带 `workspace/.claude/skills/assisting-users/`（默认人设叫小卡）和 `workspace/AGENTS.md`，后者要求每次回答前先加载这个 skill。项目级 skill 随 `./workspace` 挂载进容器，其他人克隆仓库即可复用。
+- 人设放在 `workspace/.claude/skills/assisting-users/references/soul.md`，由 `workspace/opencode.json` 的 `instructions` 自动加载；`SKILL.md` 只保留回答流程和禁止项，改名字、语气、性格只需要改 `soul.md`。skill 名和人设解耦，换一套人设不用改 skill 名。
 - **全局级**：`make skills-sync` 会把 `~/.claude/skills` 和 `~/.agents/skills` 解引用合并到 `./skills`，容器把它只读挂到 `/home/workbench/.claude/skills`。compose 可以用 `WORKBENCH_SKILLS_DIR` 覆盖，默认 `./skills`。
 - 直接 bind mount 不会跟随 symlink；`skills-sync` 会解引用。不使用同步时也可以直接把 skill 放进 `./skills`；再次执行 `make skills-sync` 会先清空该目录（保留 `.gitkeep`）。
 - 修改 skills 后重新执行 `make skills-sync` 并重启容器，内核会在启动时重新建索引。容器路径固定为 `/home/workbench/.claude/skills`；`.claude` 和 `.agents` 两个来源在同步时已经合并。

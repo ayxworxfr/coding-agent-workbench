@@ -7,6 +7,8 @@ OPENCODE_VERSION ?= v2.4.4
 OPENCODE_ARCH ?= $(shell uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
 OPENCODE_ASSET ?= $(if $(filter amd64,$(OPENCODE_ARCH)),opencode-linux-x64.tar.gz,opencode-linux-arm64.tar.gz)
 OPENCODE_CACHE := docker/opencode/$(OPENCODE_VERSION)/$(OPENCODE_ARCH)
+DEBIAN_MIRROR ?=
+GOPROXY ?=
 SKILLS_DIR ?= $(CURDIR)/skills
 SKILLS_SOURCES ?= $(HOME)/.claude/skills $(HOME)/.agents/skills
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -93,6 +95,8 @@ skills-sync:
 docker: opencode-linux
 	docker build \
 		--build-arg OPENCODE_VERSION=$(OPENCODE_VERSION) \
+		--build-arg DEBIAN_MIRROR=$(DEBIAN_MIRROR) \
+		--build-arg GOPROXY=$(GOPROXY) \
 		--build-arg VERSION=$(VERSION) \
 		--build-arg COMMIT=$(COMMIT) \
 		--build-arg DATE=$(BUILT) \

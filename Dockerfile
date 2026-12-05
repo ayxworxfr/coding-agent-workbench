@@ -36,7 +36,13 @@ ARG NO_PROXY
 ARG OPENCODE_VERSION
 ARG OPENCODE_BASE_URL
 ARG TARGETARCH
-RUN apt-get update \
+ARG DEBIAN_MIRROR
+RUN if [ -n "${DEBIAN_MIRROR}" ]; then \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        if [ -f "$f" ]; then sed -i "s|deb.debian.org|${DEBIAN_MIRROR}|g" "$f"; fi; \
+      done; \
+    fi; \
+    apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl tar \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -64,7 +70,13 @@ RUN arch="${TARGETARCH:-$(uname -m)}"; \
 
 FROM debian:bookworm-slim AS runtime
 
-RUN apt-get update \
+ARG DEBIAN_MIRROR
+RUN if [ -n "${DEBIAN_MIRROR}" ]; then \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        if [ -f "$f" ]; then sed -i "s|deb.debian.org|${DEBIAN_MIRROR}|g" "$f"; fi; \
+      done; \
+    fi; \
+    apt-get update \
  && apt-get install -y --no-install-recommends \
       bash ca-certificates curl git jq less openssh-client procps ripgrep tini tzdata \
  && rm -rf /var/lib/apt/lists/* \

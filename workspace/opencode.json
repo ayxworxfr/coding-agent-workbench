@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "instructions": [
-    ".claude/skills/assisting-as-xiaoka/references/soul.md"
+    ".claude/skills/assisting-users/references/soul.md"
   ]
 }

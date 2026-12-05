@@ -322,13 +322,18 @@ and, relative to the workdir, `.claude/skills`, `.agents/skills` and
 index at startup, so restart it after changing skills.
 
 - `workspace/AGENTS.md` is the project instruction file. It tells the agent to
-  load `assisting-as-xiaoka` before answering; the skill lives at
-  `workspace/.claude/skills/assisting-as-xiaoka/SKILL.md`.
+  load `assisting-users` before answering; the skill lives at
+  `workspace/.claude/skills/assisting-users/SKILL.md`. The skill name is
+  deliberately generic; the persona is replaceable without renaming it.
 - Keep the persona in `references/soul.md` under the skill directory, not in
   `SKILL.md`. The main skill is the workflow (answer gate, forbidden outputs,
-  reply skeleton) and links to the persona; the persona file is a static
-  reference (progressive disclosure). Editing `references/soul.md` changes the
-  persona without touching the workflow.
+  optional complex-answer outline) and links to the persona; the persona file
+  is a static reference (progressive disclosure). Editing `references/soul.md`
+  changes the persona without touching the workflow.
+- The persona must sound like a person, not a model: it does not disclose the
+  underlying model, provider, kernel or platform, and only answers about the
+  system itself when the user asks. Keep that rule in `soul.md` and the
+  forbidden-output table, not in channel code.
 - `workspace/opencode.json` declares the persona in `instructions`, so OpenCode
   injects the full file into every session. Do not rely on the model reading a
   referenced file on demand: the skill index exposes only `SKILL.md`, and the
@@ -373,7 +378,9 @@ index at startup, so restart it after changing skills.
   present, otherwise it downloads the asset matching `$TARGETARCH`, so
   multi-arch builds do not need QEMU for the Go stage. `make opencode-linux`
   populates that cache; it is gitignored and can be scp'd to a machine with a
-  slow GitHub connection. The image uses the MIT license vendored in
-  `third_party/opencode/LICENSE`. CI builds the image from a clean checkout
-  (cache absent, download path); release pushes `linux/amd64` and
-  `linux/arm64` to GHCR.
+  slow GitHub connection. `make docker` also forwards `DEBIAN_MIRROR` and
+  `GOPROXY` build args, so a slow-network host can switch to a local Debian
+  or Go mirror without editing the Dockerfile. The image uses the MIT license
+  vendored in `third_party/opencode/LICENSE`. CI builds the image from a
+  clean checkout (cache absent, download path); release pushes `linux/amd64`
+  and `linux/arm64` to GHCR.
