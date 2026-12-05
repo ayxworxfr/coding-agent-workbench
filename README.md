@@ -121,11 +121,13 @@ docker pull ghcr.io/ayxworxfr/coding-agent-workbench:latest
 
 docker run -d --name workbench \
   --env-file .env \
+  --add-host=host.docker.internal:host-gateway \
   -e WORKBENCH_LISTEN=0.0.0.0:8090 \
   -e WORKBENCH_WORKDIR=/workspace \
   -e WORKBENCH_DB=/data/workbench.db \
   -p 127.0.0.1:8090:8090 \
   -v "$PWD/workspace:/workspace" \
+  -v "$PWD/skills:/home/workbench/.claude/skills:ro" \
   -v workbench-data:/data \
   ghcr.io/ayxworxfr/coding-agent-workbench:latest
 ```
@@ -152,10 +154,20 @@ cp "$(command -v opencode)" docker/opencode/v2.4.4/amd64/opencode
 
 目标机器执行 `make docker` 时会发现缓存并直接构建。`docker compose up -d --build` 也使用同一份缓存；如果缓存不存在，它会在构建容器里下载，所以离线或网络受限时先跑一次 `make opencode-linux`。
 
+### Skills
+
+OpenCode 会从工作目录和容器 home 读取 skills。镜像本身不包含任何个人 skill。
+
+- **项目级（零配置）**：`workspace/.claude/skills/`、`workspace/.agents/skills/`、`workspace/.opencode/skills/` 都会被索引。仓库自带 `workspace/.claude/skills/assisting-as-xiaoka/`（小卡助手）和 `workspace/AGENTS.md`，后者要求每次回答前先加载这个 skill。项目级 skill 随 `./workspace` 挂载进容器，其他人克隆仓库即可复用。
+- 小卡的人设单独放在 `workspace/.claude/skills/assisting-as-xiaoka/soul.md`；`SKILL.md` 只保留回答流程和禁止项，改名字、语气、性格只需要改 `soul.md`。
+- **全局级**：`make skills-sync` 会把 `~/.claude/skills` 和 `~/.agents/skills` 解引用合并到 `./skills`，容器把它只读挂到 `/home/workbench/.claude/skills`。compose 可以用 `WORKBENCH_SKILLS_DIR` 覆盖，默认 `./skills`。
+- 直接 bind mount 不会跟随 symlink；`skills-sync` 会解引用。不使用同步时也可以直接把 skill 放进 `./skills`；再次执行 `make skills-sync` 会先清空该目录（保留 `.gitkeep`）。
+- 修改 skills 后重新执行 `make skills-sync` 并重启容器，内核会在启动时重新建索引。容器路径固定为 `/home/workbench/.claude/skills`；`.claude` 和 `.agents` 两个来源在同步时已经合并。
+
 - 容器内跑两个进程：`opencode serve` 只监听 `127.0.0.1:4096`，`workbench` 监听 `0.0.0.0:8090`；它自己等待内核就绪。
 - 容器默认用非 root 用户 `workbench`（UID 1000）。`/workspace` 是 Agent 的工作目录，`/data` 保存 SQLite；`docker compose down` 不会删命名卷。
 - 端口只映射到宿主机回环地址，不要 `0.0.0.0:8090:8090` 暴露到公网。
-- 容器里访问宿主机代理用 `host.docker.internal`（compose 已配置 `host-gateway`），例如 `.env` 里写 `HTTPS_PROXY=http://host.docker.internal:7897`，而不是 `127.0.0.1`。
+- 容器里的代理：entrypoint 会把 `HTTPS_PROXY` / `HTTP_PROXY` 里的 `127.0.0.1` 或 `localhost` 自动换成 `host.docker.internal`，所以 `.env` 可以继续写宿主机用的 `http://127.0.0.1:7897`。compose 和 `make docker-run` 已配置 `host.docker.internal` 映射；宿主机代理需要允许来自 Docker VM 的连接，改完代理配置后重启容器。
 - Linux 宿主机用户 UID 不是 1000 时，给 `./workspace` 对应 UID 的写权限，或用 `--user` 运行并准备可写的主目录。
 - 本地开发也可以用 `make docker` 构建、`make docker-run` 用当前 `.env` 和 `workspace` 后台启动；`make docker-stop` 停止，`make docker-restart` 重新构建并重建容器，`make docker-logs` 看日志。用 compose 时对应 `docker compose stop` / `restart` / `down`。
 
@@ -269,6 +281,7 @@ make build       # bin/workbench
 make lint        # gofmt + go vet
 make opencode    # 下载并校验当前平台 OpenCode
 make opencode-linux # 缓存容器构建用的 Linux OpenCode
+make skills-sync # 合并 ~/.claude/skills 和 ~/.agents/skills 到 ./skills
 make docker      # 构建 workbench + OpenCode 容器镜像
 make docker-run  # 用 .env 和 workspace 运行镜像
 ```

@@ -4,6 +4,10 @@
 data/
 workspace/*
 !workspace/.gitkeep
+!workspace/AGENTS.md
+!workspace/.claude/
+skills/*
+!skills/.gitkeep
 bin/
 dist/
 docker/opencode/*

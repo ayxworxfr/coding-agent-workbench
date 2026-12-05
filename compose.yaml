@@ -16,6 +16,7 @@ services:
       - "127.0.0.1:8090:8090"
     volumes:
       - ./workspace:/workspace
+      - ${WORKBENCH_SKILLS_DIR:-./skills}:/home/workbench/.claude/skills:ro
       - workbench-data:/data
     extra_hosts:
       - "host.docker.internal:host-gateway"

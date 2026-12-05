@@ -8,6 +8,9 @@ if [[ -z "${OPENCODE_SERVER_PASSWORD:-}" ]]; then
   exit 1
 fi
 
+# Make a proxy bound to the host's loopback reachable from the container.
+. /usr/local/bin/proxy-env.sh
+
 export OPENCODE_BASE_URL="${OPENCODE_BASE_URL:-http://127.0.0.1:4096}"
 
 opencode serve --hostname 127.0.0.1 --port 4096 &

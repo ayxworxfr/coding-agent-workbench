@@ -27,6 +27,7 @@ make run                  # go run ./cmd/workbench (auto-loads .env)
 make opencode             # download/verify pinned OpenCode for the current platform
 make opencode-linux       # cache the Linux OpenCode release used by docker builds
 make opencode-serve       # run ./bin/opencode with OPENCODE_SERVER_PASSWORD from .env
+make skills-sync          # merge ~/.claude/skills and ~/.agents/skills into ./skills
 make docker               # build the workbench + OpenCode container image
 make docker-run           # run that image with .env and workspace/
 scripts/fetch-opencode.sh [asset] [outdir]  # explicit asset, used by release CI
@@ -312,6 +313,34 @@ Basic Auth, but it is still a local trust boundary.
   must not require network, a bot token or a running OpenCode.
 - If the OpenCode event/endpoint shape changes, update `normalize.go`,
   `client.go`, the adapter tests, and this contract together.
+
+## Skills
+
+OpenCode 2.4.4 discovers skills from `~/.claude/skills`, `~/.agents/skills`
+and, relative to the workdir, `.claude/skills`, `.agents/skills` and
+`.opencode/skills`. `<workdir>/skills` is not discovered. The kernel builds the
+index at startup, so restart it after changing skills.
+
+- `workspace/AGENTS.md` is the project instruction file. It tells the agent to
+  load `assisting-as-xiaoka` before answering; the skill lives at
+  `workspace/.claude/skills/assisting-as-xiaoka/SKILL.md`.
+- Keep the persona in `soul.md`, not in `SKILL.md`. The main skill is the
+  workflow (answer gate, forbidden outputs, reply skeleton) and links to
+  `soul.md`; the persona file is loaded on demand (progressive disclosure).
+  Editing `soul.md` changes the persona without touching the workflow.
+- `make skills-sync` merges `$HOME/.claude/skills` and `$HOME/.agents/skills`
+  into `./skills`, dereferencing symlinks; `docker-run` and compose mount that
+  directory read-only at `/home/workbench/.claude/skills`. `skills/` is
+  gitignored except `.gitkeep`. Do not bake personal skills into the image.
+- Project skills ride the existing `./workspace` mount and need no extra
+  configuration. Keep the two paths distinct: project skills in
+  `workspace/.claude/skills`, global skills in `./skills`.
+- The container entrypoint rewrites loopback proxy URLs (`127.0.0.1`,
+  `localhost`) in `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` to
+  `host.docker.internal` before starting the kernel and workbench. `compose.yaml`
+  and `make docker-run` define the host gateway. Never log the proxy URL itself
+  (it may contain credentials). The host proxy must accept connections from the
+  Docker VM; a proxy bound only to the host loopback may still be unreachable.
 
 ## Deployment gotchas
 

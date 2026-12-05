@@ -77,7 +77,8 @@ COPY --from=opencode /out/opencode /usr/local/bin/opencode
 COPY third_party/opencode/LICENSE /usr/share/licenses/opencode/LICENSE
 COPY README.md THIRD_PARTY_NOTICES.md /usr/share/doc/workbench/
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
+COPY docker/proxy-env.sh /usr/local/bin/proxy-env.sh
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/proxy-env.sh
 
 ENV HOME=/home/workbench \
     XDG_CONFIG_HOME=/home/workbench/.config \
