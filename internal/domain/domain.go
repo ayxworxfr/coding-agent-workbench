@@ -1,6 +1,9 @@
 package domain
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
 // Platform identifies the IM transport. New transports implement Channel and
 // register themselves with the service; nothing in the service depends on a
@@ -41,6 +44,17 @@ const (
 	InboundForm
 )
 
+// InboundFile is a file attached to an inbound chat message. Channels defer
+// downloading until the service has authorized the sender and checked limits,
+// so Open may be called at most once. Size is the sender-reported size, or 0
+// when the platform does not provide one.
+type InboundFile struct {
+	Name string
+	MIME string
+	Size int64
+	Open func(ctx context.Context) (io.ReadCloser, error)
+}
+
 // Inbound is the normalized result of a platform event. Every channel funnels
 // chat messages and button callbacks through this type.
 type Inbound struct {
@@ -52,6 +66,7 @@ type Inbound struct {
 	ThreadID  string
 	MessageID string
 	Text      string
+	Files     []InboundFile
 	Approval  *ApprovalDecision
 	Form      *FormChoice
 }
@@ -157,9 +172,19 @@ type ToolView struct {
 	Status  ToolStatus
 }
 
+// FileAttachment is a file the workbench sends to a chat. Channels upload Data
+// as a file (or an image when appropriate); the service enforces the size cap
+// before constructing an attachment.
+type FileAttachment struct {
+	Name string
+	MIME string
+	Data []byte
+}
+
 // Outbound is what a channel sends. Text is the assistant's markdown body;
 // Title, Tools, Footer and Approval are optional structured sections so each
-// transport can lay them out without parsing one concatenated string.
+// transport can lay them out without parsing one concatenated string. Files
+// are delivered as separate uploads after any text content.
 type Outbound struct {
 	Title     string
 	Tone      Tone
@@ -169,11 +194,19 @@ type Outbound struct {
 	Footer    string
 	Approval  *ApprovalPrompt
 	Form      *FormPrompt
+	Files     []FileAttachment
 	Final     bool
 	// ClearKeyboard asks Telegram to remove an inline keyboard that belonged
 	// to a resolved approval. Other transports ignore it.
 	ClearKeyboard bool
 	Markdown      bool
+}
+
+// HasTextContent reports whether the outbound message has anything to render
+// besides file attachments.
+func (o Outbound) HasTextContent() bool {
+	return o.Title != "" || o.Text != "" || len(o.Tools) > 0 || o.Footer != "" ||
+		o.Approval != nil || o.Form != nil
 }
 
 // Handler receives normalized inbound events. Implementations must be safe to

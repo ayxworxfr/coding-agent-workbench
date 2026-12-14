@@ -63,8 +63,9 @@ flowchart LR
 
 - `cmd/workbench/main.go` — config, logging, store, agent factory, channel
   construction, HTTP server, signal handling.
-- `internal/domain` — transport-neutral `Inbound`, structured `Outbound`
-  (`Title`/`Tone`/`Text`/`Tools`/`Footer`/`Approval`/`Form`), `Channel`,
+- `internal/domain` — transport-neutral `Inbound` (with lazy `InboundFile`
+  attachments), structured `Outbound`
+  (`Title`/`Tone`/`Text`/`Tools`/`Footer`/`Approval`/`Form`/`Files`), `Channel`,
   `Handler`.
   Channels depend on this, not on each other.
 - `internal/render` — shared tool labels, status icons, tool-argument summaries
@@ -72,13 +73,21 @@ flowchart LR
 - `internal/channel/feishu` — official `larksuite/oapi-sdk-go/v3`; long
   connection dispatcher (`OnP2MessageReceiveV1`, `OnP2CardActionTrigger`); Card
   2.0 header/tone, sectioned body, `hr` separators and `PATCH` updates.
-  `markdown.go` adapts model output for Feishu's renderer.
+  `markdown.go` adapts model output for Feishu's renderer. `files.go` parses
+  file/image/audio/media messages, exposes lazy `message.resource` downloads,
+  and uploads outbound files/images via `im/v1/files` / `im/v1/images`
+  (`im:resource` scope).
 - `internal/channel/telegram` — `go-telegram-bot-api/v5`; lazy connection with
   retry, long polling, Markdown→Telegram-HTML conversion (`format.go`), inline
   approval keyboards, `editMessageText`. SDK logs and errors are redacted.
+  `files.go` extracts document/photo/audio/video/voice/video-note/animation
+  attachments with lazy `getFile` downloads and sends outbound photos/documents
+  with token redaction.
 - `internal/service` — session mapping, one active run per session, event
   normalization, throttled stream updates, approval and form lifecycles, `/new`, `/stop`,
-  `/status`, `/cwd`, `/help`; `buildOutbound` fills the structured sections.
+  `/status`, `/cwd`, `/help`; `buildOutbound` fills the structured sections;
+  `files.go` saves authorized inbound attachments and sends outbound files
+  requested by `[[send_file:path]]`.
   It imports only `internal/agent`, never a concrete adapter.
 - `internal/agent` — the `Agent` port, normalized event constants
   (`EventTextDelta`, `EventIdle`, ...), sentinel errors (`ErrNotFound`,
@@ -283,6 +292,24 @@ values reach it.
 
 ## Behavioral invariants
 
+- Files: channels put attachments in `Inbound.Files` as lazy `InboundFile`
+  values; `Open` runs only after the service authorization check so unknown
+  senders cannot trigger downloads. The service writes authorized uploads under
+  `<workdir>/.workbench/uploads/<date>/<uuid>/<sanitized name>` (0640, dirs
+  0750), enforces `WORKBENCH_MAX_FILE_BYTES` (default 20 MiB) while streaming,
+  and appends the saved absolute paths plus a `[[send_file:path]]` instruction
+  to the agent prompt. For file-only messages the prompt falls back to
+  `请查看我上传的文件。`. Channels never log file bodies or tokens. Outbound
+  files use `Outbound.Files`; the service resolves `[[send_file:path]]` only
+  from the final successful text, strips the directives from display text,
+  allows at most 10 files per run, resolves relative paths against the session
+  workdir, rejects symlink escapes outside the workdir and empty/oversized
+  files, and reports failures as a warning message. File-only outbounds skip
+  the text/card message. Feishu sends images via `im/v1/images` when <=10 MiB
+  (falling back to file upload), other payloads via `im/v1/files`; Telegram
+  sends jpg/png/webp <=10 MiB as photos (falling back to document), everything
+  else as documents. Do not send the same file twice or block the event loop
+  on uploads (file delivery runs in a goroutine after the final update).
 - `Outbound` is structured on purpose. Keep the assistant answer in `Text`, the
   status in `Title`/`Tone`, tool activity in `Tools`/`ToolCount`, and auxiliary
   metadata in `Footer`. Do not concatenate these into `Text`; each channel owns
@@ -441,16 +468,22 @@ values reach it.
   usage and a Write tool call; set `CLAUDE_E2E=1` only where `claude` is
   authenticated).
 - `internal/render` tests cover labels, icons and JSON tool-argument summaries.
+- `internal/service/files_test.go` covers upload saving/sanitization, file-only
+  defaults, size limits (declared and streamed), unauthorized uploads never
+  downloading, `[[send_file:path]]` delivery, workdir/symlink escape rejection,
+  and directive parsing/stripping.
 - `internal/channel/feishu` tests assert card header/sections and
   `adaptMarkdown`; `card_test.go` covers approval buttons, form option rows,
   selected state, submit visibility, and tool layout; `feishu_test.go` covers
   form callback parsing and returning the updated card in the callback
-  response.
+  response; `files_test.go` covers file/image message extraction and file type
+  mapping.
 - `internal/channel/telegram` tests cover approval and form callback data, the
   two-row approval keyboard, form keyboards and submit labels, Markdown→HTML
   conversion (headings, rules, fences, links, tables including headerless and
   no-outer-pipe forms), UTF-16 message chunking with balanced tags across code
-  fences, the streaming tail, and token redaction.
+  fences, the streaming tail, token redaction, attachment extraction/captions,
+  and document upload via a fake Bot API server.
 - Run `go test -race ./...` before finishing concurrency changes. The test suite
   must not require network, a bot token, a running OpenCode or a real Claude
   Code install (real-model tests are gated by `OPENCODE_E2E` / `CLAUDE_E2E`).

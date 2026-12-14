@@ -27,6 +27,7 @@ type Workbench struct {
 	StreamInterval  time.Duration
 	ApprovalTimeout time.Duration
 	RunTimeout      time.Duration
+	MaxFileBytes    int64
 }
 
 type Feishu struct {
@@ -94,6 +95,7 @@ func Load() (Config, error) {
 			StreamInterval:  envDuration("WORKBENCH_STREAM_INTERVAL", 1500*time.Millisecond),
 			ApprovalTimeout: envDuration("WORKBENCH_APPROVAL_TIMEOUT", 10*time.Minute),
 			RunTimeout:      envDuration("WORKBENCH_RUN_TIMEOUT", 30*time.Minute),
+			MaxFileBytes:    envInt64("WORKBENCH_MAX_FILE_BYTES", 20<<20),
 		},
 		Feishu: Feishu{
 			AppID:          env("FEISHU_APP_ID", ""),
@@ -284,4 +286,16 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+func envInt64(key string, fallback int64) int64 {
+	raw := env(key, "")
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
 }

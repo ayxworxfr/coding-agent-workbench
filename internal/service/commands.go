@@ -22,7 +22,7 @@ const helpText = `可用命令：
 /cwd <绝对路径> 切换工作目录并新建会话
 /help         显示帮助
 
-直接发送文字就是任务。`
+直接发送文字或文件就是任务；文件会保存到工作目录供 AI 读取，AI 生成的文件可自动发回。`
 
 func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text string) error {
 	fields := strings.Fields(text)

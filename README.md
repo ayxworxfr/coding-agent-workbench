@@ -40,6 +40,7 @@ flowchart LR
 - 标题同时显示模型、上下文占用和会话累计花费；页脚显示上下文 token、缓存命中率、本轮花费和用时。OpenCode 的数据来自模型列表、`session.usage.updated` 和 `session.step.ended`；Claude Code 的数据来自 `result` 事件和 `modelUsage`。未知指标自动省略，免费模型显示“免费”。例如：`✅ DeepSeek Flash · 2% · 会话 $0.024`，页脚 `上下文 19K/1M · 缓存 88% · 本轮 $0.001 · 用时 1m23s`。
 - 正文、工具调用、审批、用时按区域分开；工具调用显示中文名称、关键参数和状态图标，最多展示最近 6 条。
 - 飞书 Markdown 适配：`---` 转 `<hr>`、标题补空格、任务列表转 ☑/☐、表格前后留空、流式未闭合代码块自动收口；Telegram 把 Markdown 转成 HTML，代码块、链接和任务列表都能正常显示，表格转成表头加列表行。
+- 文件收发：飞书可上传文件、图片、音频、视频，Telegram 可上传文档、图片、音频、视频、语音、动画和视频消息。文件在通过白名单校验后才下载，保存到 `<工作目录>/.workbench/uploads/<日期>/<随机目录>/<原文件名>`，并把路径告诉 Agent 供其读取。Agent 在回复中单独一行输出 `[[send_file:相对或绝对路径]]` 即可把工作目录内的文件发回给用户（支持图片预览和普通文件，默认单个文件上限 20 MiB，`WORKBENCH_MAX_FILE_BYTES` 可调）。
 - 工具审批（OpenCode）：允许一次 / 总是允许 / 拒绝；超时自动拒绝。是否弹出审批由 OpenCode 的权限规则决定；默认 `build` agent 允许大多数工具，需要更严格时在 OpenCode 侧配置 `permissions`。Claude Code 暂不支持交互审批，权限由 `CLAUDE_PERMISSION_MODE` 与工具白/黑名单控制。
 - `/stop` 中断当前轮（Claude Code 会终止整个进程组），`/new` 或 `/clear` 重置内核会话，`/compact` 把当前上下文压缩成摘要（OpenCode），`/cwd` 切换工作目录。压缩期间不会接受新任务，完成或失败都会单独通知。
 - 重启后把未完成任务标记为 aborted，不伪造“仍在运行”。
@@ -88,6 +89,7 @@ curl -s http://127.0.0.1:8090/readyz
 | `WORKBENCH_STREAM_INTERVAL` | 流式刷新间隔，默认 `1500ms` |
 | `WORKBENCH_APPROVAL_TIMEOUT` | 审批超时，默认 `10m` |
 | `WORKBENCH_RUN_TIMEOUT` | 单轮超时，默认 `30m` |
+| `WORKBENCH_MAX_FILE_BYTES` | 单个上传/发送文件的大小上限（字节），默认 `20971520`（20 MiB） |
 | `WORKBENCH_AGENT` | 执行内核：`claudecode`（默认）或 `opencode` |
 | `AGENT_STARTUP_TIMEOUT` | 启动时等待内核就绪的超时，默认 `60s`；未设置时回退 `OPENCODE_STARTUP_TIMEOUT` |
 | `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书企业自建应用 |
@@ -373,6 +375,8 @@ GET /api/v1/providers
 - **`kernel did not become ready`**：OpenCode 后端确认 `opencode serve --hostname 127.0.0.1 --port 4096` 已启动、`OPENCODE_BASE_URL` 一致、Basic Auth 密码匹配；Claude Code 后端确认 `claude --version` 能在 workbench 用户下执行，必要时用 `CLAUDE_BIN` 指定绝对路径。
 - **Claude Code 提示“提交任务失败”或工具被拒绝**：任务是否真的执行看最终消息里的 `claude 执行失败` / `未返回结果就退出` 和 stderr；鉴权失败请检查 `ANTHROPIC_API_KEY` 或 `claude auth status`；工具返回 permission denied 说明当前权限模式不允许，调整 `CLAUDE_PERMISSION_MODE` 或 `CLAUDE_ALLOWED_TOOLS`。
 - **飞书没反应**：看日志是否有 `feishu websocket ready`；确认应用版本已发布、事件订阅是长连接、机器人被拉进群；确认发送者在白名单。
+- **飞书收发文件失败**：在飞书开放平台给应用开通 `im:resource`（获取与上传图片或文件资源）权限并重新发布版本；同时确认事件订阅包含 `im.message.receive_v1`。超过 30 MB 的文件/超过 10 MB 的图片无法通过飞书上传，可调大 `WORKBENCH_MAX_FILE_BYTES` 仍需遵守平台限制。
+- **Telegram 收文件失败**：Bot API 下载文件通常有 20 MB 上限；群聊里需要在 BotFather 关闭 privacy mode 或把机器人设为管理员才能收到非命令消息。
 - **Telegram 一直 401/409**：token 错误，或同一个 bot 还有另一个进程在 `getUpdates`。同一 token 只能有一个长轮询消费者。
 - **Telegram 连接 EOF/超时**：需要出站代理。确认 `HTTPS_PROXY` 对 workbench 进程可见（`make run` 会读取 `.env`）；日志里的 `telegram connect failed; retrying` 不会影响飞书。
 - **飞书报 `card contains invalid image keys`**：卡片 Markdown 只接受上传后的 `image_key`，外部图片 URL 会被拒绝。workbench 已把 `![alt](url)` 转成链接；如果仍出现，检查模型是否输出了原始 `<img>` 标签。
@@ -385,6 +389,6 @@ GET /api/v1/providers
 - 白名单为空即拒绝所有人；不要把空白名单暴露在公网机器人上。
 - 只监听 `127.0.0.1`；公网入口必须加隧道/反代和鉴权。
 - `.env` / `/etc/workbench/env` 权限保持 `600`，不要提交。
-- Agent 以内核进程用户运行，能读写 `WORKBENCH_WORKDIR`；不要指向 `/` 或包含密钥的目录。
+- Agent 以内核进程用户运行，能读写 `WORKBENCH_WORKDIR`；不要指向 `/` 或包含密钥的目录。用户上传的文件保存在工作目录的 `.workbench/uploads/` 下；AI 只能把工作目录内（解析符号链接后）的文件发回，发送前仍应留意文件内容。
 - 审批超时默认拒绝，避免内核无限等待。
 - Claude Code 默认 `CLAUDE_PERMISSION_MODE=bypassPermissions`，所有工具调用自动放行且不支持交互审批；在多人或高权限主机上建议改为 `acceptEdits`/`dontAsk`/`plan`，并限制 `CLAUDE_ALLOWED_TOOLS`。

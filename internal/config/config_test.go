@@ -20,6 +20,17 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Workbench.StreamInterval != 1500*time.Millisecond {
 		t.Fatalf("stream interval = %s", cfg.Workbench.StreamInterval)
 	}
+	if cfg.Workbench.MaxFileBytes != 20<<20 {
+		t.Fatalf("max file bytes = %d", cfg.Workbench.MaxFileBytes)
+	}
+	t.Setenv("WORKBENCH_MAX_FILE_BYTES", "1048576")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("load with max file bytes: %v", err)
+	}
+	if cfg.Workbench.MaxFileBytes != 1<<20 {
+		t.Fatalf("configured max file bytes = %d", cfg.Workbench.MaxFileBytes)
+	}
 	if cfg.Agent.Backend != BackendClaudeCode {
 		t.Fatalf("agent backend = %q", cfg.Agent.Backend)
 	}

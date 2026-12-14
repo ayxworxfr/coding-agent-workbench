@@ -102,7 +102,7 @@ func (b *Bot) onMessage(ctx context.Context, handler domain.Handler, event *lark
 		return nil
 	}
 	msg := event.Event.Message
-	if msg.MessageType == nil || *msg.MessageType != larkim.MsgTypeText {
+	if msg.MessageType == nil {
 		return nil
 	}
 	if event.Event.Sender.SenderType != nil && *event.Event.Sender.SenderType == "bot" {
@@ -118,14 +118,12 @@ func (b *Bot) onMessage(ctx context.Context, handler domain.Handler, event *lark
 	if openID == "" {
 		return nil
 	}
-	var content struct {
-		Text string `json:"text"`
+	text, files, ok := b.extractMessage(msg)
+	if !ok {
+		return nil
 	}
-	if msg.Content != nil {
-		_ = json.Unmarshal([]byte(*msg.Content), &content)
-	}
-	text := strings.TrimSpace(mentionPattern.ReplaceAllString(content.Text, ""))
-	if text == "" {
+	text = strings.TrimSpace(mentionPattern.ReplaceAllString(text, ""))
+	if text == "" && len(files) == 0 {
 		return nil
 	}
 	in := domain.Inbound{
@@ -133,6 +131,7 @@ func (b *Bot) onMessage(ctx context.Context, handler domain.Handler, event *lark
 		Platform: domain.PlatformFeishu,
 		UserID:   openID,
 		Text:     text,
+		Files:    files,
 	}
 	if event.EventV2Base != nil && event.EventV2Base.Header != nil {
 		in.EventID = "msg:" + event.EventV2Base.Header.EventID
@@ -232,15 +231,34 @@ func toast(content, kind string) *callback.CardActionTriggerResponse {
 }
 
 func (b *Bot) Send(ctx context.Context, chat domain.ChatRef, msg domain.Outbound) (domain.MessageRef, error) {
-	content, err := cardJSON(msg)
-	if err != nil {
-		return domain.MessageRef{}, err
+	var ref domain.MessageRef
+	if len(msg.Files) == 0 || msg.HasTextContent() {
+		content, err := cardJSON(msg)
+		if err != nil {
+			return domain.MessageRef{}, err
+		}
+		created, err := b.sendRawMessage(ctx, chat, larkim.MsgTypeInteractive, content)
+		if err != nil {
+			return domain.MessageRef{}, err
+		}
+		ref = created
 	}
+	for _, file := range msg.Files {
+		created, err := b.sendFile(ctx, chat, file)
+		if err != nil {
+			return ref, err
+		}
+		ref = created
+	}
+	return ref, nil
+}
+
+func (b *Bot) sendRawMessage(ctx context.Context, chat domain.ChatRef, msgType, content string) (domain.MessageRef, error) {
 	req := larkim.NewCreateMessageReqBuilder().
 		ReceiveIdType(larkim.CreateMessageV1ReceiveIDTypeChatId).
 		Body(larkim.NewCreateMessageReqBodyBuilder().
 			ReceiveId(chat.ChatID).
-			MsgType(larkim.MsgTypeInteractive).
+			MsgType(msgType).
 			Content(content).
 			Build()).
 		Build()

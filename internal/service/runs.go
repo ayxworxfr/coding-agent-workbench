@@ -43,8 +43,19 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 		sess.mu.Unlock()
 	}()
 
+	savedFiles, err := s.saveInboundFiles(ctx, workdir, in.Files)
+	if err != nil {
+		s.send(ctx, in, "接收文件失败: "+err.Error())
+		return nil
+	}
+	promptText := buildPromptText(text, savedFiles)
+	titleText := text
+	if strings.TrimSpace(titleText) == "" && len(savedFiles) > 0 {
+		titleText = "查看文件 " + savedFiles[0].Name
+	}
+
 	if kernelID == "" {
-		created, err := s.agent.CreateSession(ctx, titleFor(in, text), workdir)
+		created, err := s.agent.CreateSession(ctx, titleFor(in, titleText), workdir)
 		if err != nil {
 			s.send(ctx, in, "创建内核会话失败: "+err.Error())
 			return nil
@@ -130,7 +141,7 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 	go s.flushLoop(ctx, run)
 	go s.runTimeout(ctx, run)
 
-	if err := s.agent.Prompt(ctx, agent.Session{ID: kernelID, Directory: workdir}, text); err != nil {
+	if err := s.agent.Prompt(ctx, agent.Session{ID: kernelID, Directory: workdir}, promptText); err != nil {
 		s.finishRun(ctx, sess, run, "error", "提交任务失败: "+err.Error())
 		return nil
 	}
@@ -234,6 +245,8 @@ func (s *Service) finishRun(ctx context.Context, sess *sessionState, run *runSta
 	run.dirty = true
 	out := buildOutbound(run)
 	ref, hasMsg := run.message, run.hasMsg
+	row := sess.row
+	paths := extractSendFilePaths(run.text)
 	sess.run = nil
 	close(run.done)
 	sess.mu.Unlock()
@@ -253,6 +266,9 @@ func (s *Service) finishRun(ctx context.Context, sess *sessionState, run *runSta
 	s.cleanupApprovals(run)
 	s.cleanupForms(run)
 	s.logRun(run, "run.finished", "status", status)
+	if len(paths) > 0 && status == "done" {
+		go s.sendRunFiles(context.WithoutCancel(ctx), row, paths)
+	}
 }
 
 func (s *Service) runTimeout(ctx context.Context, run *runState) {
@@ -335,7 +351,10 @@ func (s *Service) stopRun(ctx context.Context, sess *sessionState, run *runState
 func buildOutbound(run *runState) domain.Outbound {
 	stats := usageStatsFor(run.session, run)
 	title, tone := buildTitle(run.status, stats)
-	body := strings.TrimSpace(run.text)
+	body := strings.TrimSpace(stripSendFileDirectives(run.text))
+	if body == "" && run.status == "done" && len(extractSendFilePaths(run.text)) > 0 {
+		body = "请查收文件。"
+	}
 	if run.errText != "" {
 		if body != "" {
 			body += "\n\n"

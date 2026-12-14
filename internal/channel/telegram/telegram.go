@@ -191,7 +191,12 @@ func (b *Bot) dispatch(ctx context.Context, handler domain.Handler, api *tgbotap
 		return nil
 	}
 	msg := update.Message
-	if strings.TrimSpace(msg.Text) == "" {
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		text = strings.TrimSpace(msg.Caption)
+	}
+	files := telegramMessageFiles(api, b.token, msg)
+	if text == "" && len(files) == 0 {
 		return nil
 	}
 	return handler.Handle(ctx, domain.Inbound{
@@ -201,7 +206,8 @@ func (b *Bot) dispatch(ctx context.Context, handler domain.Handler, api *tgbotap
 		UserID:    strconv.FormatInt(msg.From.ID, 10),
 		ChatID:    strconv.FormatInt(msg.Chat.ID, 10),
 		MessageID: strconv.Itoa(msg.MessageID),
-		Text:      msg.Text,
+		Text:      text,
+		Files:     files,
 	})
 }
 
@@ -259,33 +265,43 @@ func (b *Bot) Send(ctx context.Context, chat domain.ChatRef, msg domain.Outbound
 	if err != nil {
 		return domain.MessageRef{}, fmt.Errorf("invalid telegram chat id %q: %w", chat.ChatID, err)
 	}
-	chunks := formatChunks(msg)
-	out := tgbotapi.NewMessage(chatID, chunks[0])
-	out.ParseMode = tgbotapi.ModeHTML
-	out.DisableWebPagePreview = true
-	if msg.Approval != nil {
-		out.ReplyMarkup = approvalKeyboard(msg.Approval.ID)
-	}
-	if msg.Form != nil {
-		out.ReplyMarkup = formKeyboard(*msg.Form)
-	}
-	sent, err := api.Send(out)
-	if err != nil {
-		return domain.MessageRef{}, b.wrapError(err)
-	}
-	ref := domain.MessageRef{
-		ChatRef:   chat,
-		MessageID: strconv.Itoa(sent.MessageID),
-	}
-	// A one-shot notice can be longer than one Telegram message; deliver the
-	// rest as follow-up messages. Run updates are chunked by Update instead.
-	for _, chunk := range chunks[1:] {
-		extra := tgbotapi.NewMessage(chatID, chunk)
-		extra.ParseMode = tgbotapi.ModeHTML
-		extra.DisableWebPagePreview = true
-		if _, err := api.Send(extra); err != nil {
-			b.log.Warn("telegram overflow chunk failed", "error", b.wrapError(err))
+	var ref domain.MessageRef
+	if len(msg.Files) == 0 || msg.HasTextContent() {
+		chunks := formatChunks(msg)
+		out := tgbotapi.NewMessage(chatID, chunks[0])
+		out.ParseMode = tgbotapi.ModeHTML
+		out.DisableWebPagePreview = true
+		if msg.Approval != nil {
+			out.ReplyMarkup = approvalKeyboard(msg.Approval.ID)
 		}
+		if msg.Form != nil {
+			out.ReplyMarkup = formKeyboard(*msg.Form)
+		}
+		sent, err := api.Send(out)
+		if err != nil {
+			return domain.MessageRef{}, b.wrapError(err)
+		}
+		ref = domain.MessageRef{
+			ChatRef:   chat,
+			MessageID: strconv.Itoa(sent.MessageID),
+		}
+		// A one-shot notice can be longer than one Telegram message; deliver the
+		// rest as follow-up messages. Run updates are chunked by Update instead.
+		for _, chunk := range chunks[1:] {
+			extra := tgbotapi.NewMessage(chatID, chunk)
+			extra.ParseMode = tgbotapi.ModeHTML
+			extra.DisableWebPagePreview = true
+			if _, err := api.Send(extra); err != nil {
+				b.log.Warn("telegram overflow chunk failed", "error", b.wrapError(err))
+			}
+		}
+	}
+	for _, file := range msg.Files {
+		created, err := b.sendFile(api, chat, chatID, file)
+		if err != nil {
+			return ref, err
+		}
+		ref = created
 	}
 	return ref, nil
 }

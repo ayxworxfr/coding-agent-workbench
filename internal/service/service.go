@@ -671,10 +671,10 @@ func (s *Service) Handle(ctx context.Context, in domain.Inbound) error {
 		return s.handleFormChoice(ctx, in)
 	}
 	text := strings.TrimSpace(in.Text)
-	if text == "" {
+	if text == "" && len(in.Files) == 0 {
 		return nil
 	}
-	if strings.HasPrefix(text, "/") {
+	if strings.HasPrefix(text, "/") && len(in.Files) == 0 {
 		return s.handleCommand(ctx, in, text)
 	}
 	return s.handlePrompt(ctx, in, text)
