@@ -23,6 +23,30 @@ type feishuMessageContent struct {
 	ImageKey string `json:"image_key"`
 }
 
+type feishuPost struct {
+	Title     string             `json:"title"`
+	Content   [][]feishuPostItem `json:"content"`
+	ContentV2 [][]feishuPostItem `json:"content_v2"`
+	Files     []feishuPostFile   `json:"files"`
+}
+
+type feishuPostItem struct {
+	Tag      string `json:"tag"`
+	Text     string `json:"text"`
+	Href     string `json:"href"`
+	UserID   string `json:"user_id"`
+	UserName string `json:"user_name"`
+	ImageKey string `json:"image_key"`
+	FileKey  string `json:"file_key"`
+	Language string `json:"language"`
+}
+
+type feishuPostFile struct {
+	FileKey  string `json:"file_key"`
+	FileName string `json:"file_name"`
+	IsFolder bool   `json:"is_folder"`
+}
+
 // extractMessage normalizes text and file/image/audio/media messages into the
 // text + lazy attachment form the service consumes.
 func (b *Bot) extractMessage(msg *larkim.EventMessage) (string, []domain.InboundFile, bool) {
@@ -48,6 +72,8 @@ func (b *Bot) extractParts(messageID, msgType, raw string) (string, []domain.Inb
 			return "", nil, false
 		}
 		return content.Text, nil, true
+	case larkim.MsgTypePost:
+		return b.extractPost(messageID, raw)
 	case larkim.MsgTypeFile, larkim.MsgTypeImage, larkim.MsgTypeAudio, larkim.MsgTypeMedia:
 		if err := json.Unmarshal([]byte(raw), &content); err != nil {
 			return "", nil, false
@@ -86,6 +112,117 @@ func (b *Bot) extractParts(messageID, msgType, raw string) (string, []domain.Inb
 		return "", []domain.InboundFile{b.messageResource(messageID, key, kind, name)}, true
 	default:
 		return "", nil, false
+	}
+}
+
+// extractPost handles rich-text post messages. Feishu sends "file + text" and
+// multi-file messages as msg_type=post with the text in content/content_v2 and
+// the attachments in the top-level files array (plus img/media content tags).
+func (b *Bot) extractPost(messageID, raw string) (string, []domain.InboundFile, bool) {
+	var post feishuPost
+	if err := json.Unmarshal([]byte(raw), &post); err != nil {
+		return "", nil, false
+	}
+	var files []domain.InboundFile
+	seen := make(map[string]bool)
+	addResource := func(kind, key, name string) {
+		key = strings.TrimSpace(key)
+		if messageID == "" || key == "" {
+			return
+		}
+		dedupe := kind + ":" + key
+		if seen[dedupe] {
+			return
+		}
+		seen[dedupe] = true
+		name = strings.TrimSpace(name)
+		if name == "" {
+			if kind == "image" {
+				name = "image"
+			} else {
+				name = "file"
+			}
+		}
+		files = append(files, b.messageResource(messageID, key, kind, name))
+	}
+
+	paragraphs := post.Content
+	if hasPostElements(post.ContentV2) {
+		paragraphs = post.ContentV2
+	}
+	lines := make([]string, 0, len(paragraphs)+1)
+	if title := strings.TrimSpace(post.Title); title != "" {
+		lines = append(lines, title)
+	}
+	for _, paragraph := range paragraphs {
+		var line strings.Builder
+		for _, item := range paragraph {
+			switch item.Tag {
+			case "text", "md":
+				line.WriteString(item.Text)
+			case "a":
+				writePostLink(&line, item.Text, item.Href)
+			case "at":
+				if item.UserID != "" {
+					line.WriteString(item.UserID)
+				} else if item.UserName != "" {
+					line.WriteString("@")
+					line.WriteString(item.UserName)
+				}
+			case "code_block":
+				if item.Text != "" {
+					line.WriteString("\n```")
+					line.WriteString(item.Language)
+					line.WriteString("\n")
+					line.WriteString(item.Text)
+					line.WriteString("\n```\n")
+				}
+			case "hr":
+				line.WriteString("\n---\n")
+			case "img":
+				addResource("image", item.ImageKey, "image")
+			case "media":
+				addResource("file", item.FileKey, "media")
+			}
+		}
+		if text := strings.TrimSpace(line.String()); text != "" {
+			lines = append(lines, text)
+		}
+	}
+	for _, file := range post.Files {
+		if file.IsFolder {
+			continue
+		}
+		addResource("file", file.FileKey, file.FileName)
+	}
+	text := strings.Join(lines, "\n")
+	if text == "" && len(files) == 0 {
+		return "", nil, false
+	}
+	return text, files, true
+}
+
+func hasPostElements(paragraphs [][]feishuPostItem) bool {
+	for _, paragraph := range paragraphs {
+		if len(paragraph) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func writePostLink(line *strings.Builder, text, href string) {
+	switch {
+	case text != "" && href != "":
+		line.WriteString("[")
+		line.WriteString(text)
+		line.WriteString("](")
+		line.WriteString(href)
+		line.WriteString(")")
+	case text != "":
+		line.WriteString(text)
+	case href != "":
+		line.WriteString(href)
 	}
 }
 

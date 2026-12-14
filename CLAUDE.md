@@ -74,9 +74,11 @@ flowchart LR
   connection dispatcher (`OnP2MessageReceiveV1`, `OnP2CardActionTrigger`); Card
   2.0 header/tone, sectioned body, `hr` separators and `PATCH` updates.
   `markdown.go` adapts model output for Feishu's renderer. `files.go` parses
-  file/image/audio/media messages, resolves attachments on quoted/replied
-  messages through `im/v1/messages/:message_id` (`parent_id`, falling back to
-  `root_id`), exposes lazy `message.resource` downloads, and uploads outbound
+  file/image/audio/media messages and rich-text `post` messages (text in
+  `content`/`content_v2`, file attachments in the top-level `files[]` array,
+  plus `img`/`media` tags), resolves attachments on quoted/replied messages
+  through `im/v1/messages/:message_id` (`parent_id`, falling back to `root_id`),
+  exposes lazy `message.resource` downloads, and uploads outbound
   files/images via `im/v1/files` / `im/v1/images` (`im:resource` /
   `im:resource:upload` scope).
 - `internal/channel/telegram` — `go-telegram-bot-api/v5`; lazy connection with
@@ -299,8 +301,11 @@ values reach it.
   senders cannot trigger downloads. Replying to/quoted a file message attaches
   the original message's file: Feishu reply events are text messages carrying
   only `parent_id`/`root_id`, so `files.go` calls `Im.Message.Get` and extracts
-  the referenced file/image/audio/media resource; Telegram reads
-  `ReplyToMessage` alongside the current message's attachment. The service writes authorized uploads under
+  the referenced file/image/audio/media resource. Feishu "file + text" and
+  multi-file messages arrive as `msg_type=post`; parse `content`/`content_v2`
+  for the text and the top-level `files[]` array (skipping `is_folder`) plus
+  `img`/`media` tags for attachments. Telegram reads `ReplyToMessage` alongside
+  the current message's attachment. The service writes authorized uploads under
   `<workdir>/.workbench/uploads/<date>/<uuid>/<sanitized name>` (0640, dirs
   0750), enforces `WORKBENCH_MAX_FILE_BYTES` (default 20 MiB) while streaming,
   and appends the saved absolute paths plus a `[[send_file:path]]` instruction
@@ -482,9 +487,10 @@ values reach it.
   `adaptMarkdown`; `card_test.go` covers approval buttons, form option rows,
   selected state, submit visibility, and tool layout; `feishu_test.go` covers
   form callback parsing and returning the updated card in the callback
-  response; `files_test.go` covers file/image message extraction and file type
-  mapping; `files_http_test.go` covers lazy resource download, quoted-file
-  resolution, and file/image upload plus message send.
+  response; `files_test.go` covers file/image/post message extraction (including
+  post top-level `files[]` and image tags) and file type mapping;
+  `files_http_test.go` covers lazy resource download, quoted-file resolution,
+  and file/image upload plus message send.
 - `internal/channel/telegram` tests cover approval and form callback data, the
   two-row approval keyboard, form keyboards and submit labels, Markdown→HTML
   conversion (headings, rules, fences, links, tables including headerless and

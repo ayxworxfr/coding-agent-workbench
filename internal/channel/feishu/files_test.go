@@ -59,6 +59,72 @@ func TestExtractMessageFileAndImage(t *testing.T) {
 	}
 }
 
+func TestExtractPostWithTextAndFiles(t *testing.T) {
+	bot, err := New("app", "secret", false, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	postType := larkim.MsgTypePost
+	content := `{"title":"","content":[[{"tag":"text","text":"这是账本"}]],"content_v2":[[{"tag":"text","text":"这是账本"}]],"files":[{"file_key":"file_v3_1","file_name":"amount.csv","is_folder":false},{"file_key":"file_v3_folder","file_name":"dir","is_folder":true}]}`
+	text, files, ok := bot.extractMessage(&larkim.EventMessage{
+		MessageId:   strPtr("om_post"),
+		MessageType: &postType,
+		Content:     &content,
+	})
+	if !ok || text != "这是账本" || len(files) != 1 || files[0].Name != "amount.csv" || files[0].Open == nil {
+		t.Fatalf("post extract = text=%q files=%+v ok=%v", text, files, ok)
+	}
+
+	imagePost := `{"content":[[{"tag":"text","text":"看这张图"},{"tag":"img","image_key":"img_v3_1"}]]}`
+	text, files, ok = bot.extractMessage(&larkim.EventMessage{
+		MessageId:   strPtr("om_post_img"),
+		MessageType: &postType,
+		Content:     &imagePost,
+	})
+	if !ok || text != "看这张图" || len(files) != 1 || files[0].Name != "image" || files[0].Open == nil {
+		t.Fatalf("post image extract = text=%q files=%+v ok=%v", text, files, ok)
+	}
+}
+
+func TestPostMessageReachesHandler(t *testing.T) {
+	bot, err := New("app", "secret", false, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	openID, chatID, msgID := "ou_1", "oc_1", "om_post"
+	chatType := "p2p"
+	msgType := larkim.MsgTypePost
+	content := `{"content":[[{"tag":"text","text":"总结一下"}]],"files":[{"file_key":"file_v3_1","file_name":"notes.txt","is_folder":false}]}`
+	event := &larkim.P2MessageReceiveV1{
+		EventV2Base: &larkevent.EventV2Base{
+			Header: &larkevent.EventHeader{EventID: "evt-post"},
+		},
+		Event: &larkim.P2MessageReceiveV1Data{
+			Sender: &larkim.EventSender{
+				SenderId: &larkim.UserId{OpenId: &openID},
+			},
+			Message: &larkim.EventMessage{
+				MessageId:   &msgID,
+				ChatId:      &chatID,
+				ChatType:    &chatType,
+				MessageType: &msgType,
+				Content:     &content,
+			},
+		},
+	}
+	var got domain.Inbound
+	handler := handlerFunc(func(_ context.Context, in domain.Inbound) error {
+		got = in
+		return nil
+	})
+	if err := bot.onMessage(context.Background(), handler, event); err != nil {
+		t.Fatal(err)
+	}
+	if got.Text != "总结一下" || len(got.Files) != 1 || got.Files[0].Name != "notes.txt" {
+		t.Fatalf("inbound = text=%q files=%+v", got.Text, got.Files)
+	}
+}
+
 func TestFileMessageReachesHandler(t *testing.T) {
 	bot, err := New("app", "secret", false, slog.Default())
 	if err != nil {
