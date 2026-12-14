@@ -122,6 +122,9 @@ func (b *Bot) onMessage(ctx context.Context, handler domain.Handler, event *lark
 	if !ok {
 		return nil
 	}
+	if len(files) == 0 {
+		files = b.quotedFiles(ctx, msg)
+	}
 	text = strings.TrimSpace(mentionPattern.ReplaceAllString(text, ""))
 	if text == "" && len(files) == 0 {
 		return nil

@@ -74,15 +74,17 @@ flowchart LR
   connection dispatcher (`OnP2MessageReceiveV1`, `OnP2CardActionTrigger`); Card
   2.0 header/tone, sectioned body, `hr` separators and `PATCH` updates.
   `markdown.go` adapts model output for Feishu's renderer. `files.go` parses
-  file/image/audio/media messages, exposes lazy `message.resource` downloads,
-  and uploads outbound files/images via `im/v1/files` / `im/v1/images`
-  (`im:resource` scope).
+  file/image/audio/media messages, resolves attachments on quoted/replied
+  messages through `im/v1/messages/:message_id` (`parent_id`, falling back to
+  `root_id`), exposes lazy `message.resource` downloads, and uploads outbound
+  files/images via `im/v1/files` / `im/v1/images` (`im:resource` /
+  `im:resource:upload` scope).
 - `internal/channel/telegram` — `go-telegram-bot-api/v5`; lazy connection with
   retry, long polling, Markdown→Telegram-HTML conversion (`format.go`), inline
   approval keyboards, `editMessageText`. SDK logs and errors are redacted.
   `files.go` extracts document/photo/audio/video/voice/video-note/animation
-  attachments with lazy `getFile` downloads and sends outbound photos/documents
-  with token redaction.
+  attachments (including from `ReplyToMessage`) with lazy `getFile` downloads
+  and sends outbound photos/documents with token redaction.
 - `internal/service` — session mapping, one active run per session, event
   normalization, throttled stream updates, approval and form lifecycles, `/new`, `/stop`,
   `/status`, `/cwd`, `/help`; `buildOutbound` fills the structured sections;
@@ -294,7 +296,11 @@ values reach it.
 
 - Files: channels put attachments in `Inbound.Files` as lazy `InboundFile`
   values; `Open` runs only after the service authorization check so unknown
-  senders cannot trigger downloads. The service writes authorized uploads under
+  senders cannot trigger downloads. Replying to/quoted a file message attaches
+  the original message's file: Feishu reply events are text messages carrying
+  only `parent_id`/`root_id`, so `files.go` calls `Im.Message.Get` and extracts
+  the referenced file/image/audio/media resource; Telegram reads
+  `ReplyToMessage` alongside the current message's attachment. The service writes authorized uploads under
   `<workdir>/.workbench/uploads/<date>/<uuid>/<sanitized name>` (0640, dirs
   0750), enforces `WORKBENCH_MAX_FILE_BYTES` (default 20 MiB) while streaming,
   and appends the saved absolute paths plus a `[[send_file:path]]` instruction
@@ -477,13 +483,14 @@ values reach it.
   selected state, submit visibility, and tool layout; `feishu_test.go` covers
   form callback parsing and returning the updated card in the callback
   response; `files_test.go` covers file/image message extraction and file type
-  mapping.
+  mapping; `files_http_test.go` covers lazy resource download, quoted-file
+  resolution, and file/image upload plus message send.
 - `internal/channel/telegram` tests cover approval and form callback data, the
   two-row approval keyboard, form keyboards and submit labels, Markdown→HTML
   conversion (headings, rules, fences, links, tables including headerless and
   no-outer-pipe forms), UTF-16 message chunking with balanced tags across code
-  fences, the streaming tail, token redaction, attachment extraction/captions,
-  and document upload via a fake Bot API server.
+  fences, the streaming tail, token redaction, attachment extraction/captions
+  (including `ReplyToMessage`), and document upload via a fake Bot API server.
 - Run `go test -race ./...` before finishing concurrency changes. The test suite
   must not require network, a bot token, a running OpenCode or a real Claude
   Code install (real-model tests are gated by `OPENCODE_E2E` / `CLAUDE_E2E`).
@@ -552,6 +559,14 @@ index at startup, so restart it after changing skills.
   `OPENCODE_SERVER_PASSWORD`.
 - Feishu card updates require interactive card messages; the channel sends every
   reply as a Card 2.0 message so `PATCH` remains valid.
+- Feishu file permissions: receiving events needs `im:message.p2p_msg` (single
+  chat) or `im:message.group_at_msg` (group @); downloading message resources
+  needs `im:message`, `im:message:readonly` or `im:message.history:readonly`;
+  reading a quoted message in a group needs `im:message.group_msg`; uploading
+  outbound files/images needs `im:resource` or `im:resource:upload`. Republish
+  the app version after changing scopes. Group messages without an @ mention
+  are dropped when `FEISHU_REQUIRE_MENTION=true`; quote the file and @ the bot
+  to trigger it.
 - Feishu long connection and Telegram polling need outbound access only. A
   mainland server may not reach `api.telegram.org`; verify before deploying the
   Telegram channel.

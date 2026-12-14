@@ -14,6 +14,7 @@ import (
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkevent "github.com/larksuite/oapi-sdk-go/v3/event"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
@@ -67,6 +68,81 @@ func TestMessageResourceOpensLazily(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(data) != "file body" || resourceCalls.Load() != 1 {
+		t.Fatalf("resource body = %q calls=%d", data, resourceCalls.Load())
+	}
+}
+
+func TestQuotedFileInReplyIsAttached(t *testing.T) {
+	var resourceCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":0,"msg":"ok","expire":7200,"tenant_access_token":"tok"}`)
+		case "/open-apis/im/v1/messages/om_parent":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":0,"msg":"ok","data":{"items":[{"message_id":"om_parent","msg_type":"file","body":{"content":"{\"file_key\":\"file_v3_1\",\"file_name\":\"notes.txt\"}"}}]}}`)
+		case "/open-apis/im/v1/messages/om_parent/resources/file_v3_1":
+			resourceCalls.Add(1)
+			if got := r.URL.Query().Get("type"); got != "file" {
+				t.Errorf("resource type = %q", got)
+			}
+			_, _ = io.WriteString(w, "quoted file body")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	api := lark.NewClient("app", "secret",
+		lark.WithOpenBaseUrl(server.URL),
+		lark.WithLogLevel(larkcore.LogLevelError),
+	)
+	bot := &Bot{api: api, log: slog.Default()}
+	openID, chatID, msgID, parentID := "ou_1", "oc_1", "om_child", "om_parent"
+	chatType := "p2p"
+	msgType := larkim.MsgTypeText
+	content := `{"text":"看看这个文件"}`
+	event := &larkim.P2MessageReceiveV1{
+		EventV2Base: &larkevent.EventV2Base{
+			Header: &larkevent.EventHeader{EventID: "evt-quote"},
+		},
+		Event: &larkim.P2MessageReceiveV1Data{
+			Sender: &larkim.EventSender{SenderId: &larkim.UserId{OpenId: &openID}},
+			Message: &larkim.EventMessage{
+				MessageId:   &msgID,
+				ParentId:    &parentID,
+				ChatId:      &chatID,
+				ChatType:    &chatType,
+				MessageType: &msgType,
+				Content:     &content,
+			},
+		},
+	}
+	var got domain.Inbound
+	handler := handlerFunc(func(_ context.Context, in domain.Inbound) error {
+		got = in
+		return nil
+	})
+	if err := bot.onMessage(context.Background(), handler, event); err != nil {
+		t.Fatal(err)
+	}
+	if got.Text != "看看这个文件" || len(got.Files) != 1 || got.Files[0].Name != "notes.txt" {
+		t.Fatalf("inbound = text=%q files=%+v", got.Text, got.Files)
+	}
+	if resourceCalls.Load() != 0 {
+		t.Fatal("resource was downloaded before Open was called")
+	}
+	rc, err := got.Files[0].Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "quoted file body" || resourceCalls.Load() != 1 {
 		t.Fatalf("resource body = %q calls=%d", data, resourceCalls.Load())
 	}
 }

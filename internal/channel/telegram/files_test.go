@@ -105,6 +105,42 @@ func TestDispatchDocumentWithCaption(t *testing.T) {
 	}
 }
 
+func TestDispatchQuotedDocument(t *testing.T) {
+	bot, err := New("123:abc", slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got domain.Inbound
+	handler := telegramTestHandler(func(_ context.Context, in domain.Inbound) error {
+		got = in
+		return nil
+	})
+	update := tgbotapi.Update{
+		UpdateID: 8,
+		Message: &tgbotapi.Message{
+			MessageID: 6,
+			From:      &tgbotapi.User{ID: 123},
+			Chat:      &tgbotapi.Chat{ID: 456},
+			Caption:   "总结附件",
+			ReplyToMessage: &tgbotapi.Message{
+				MessageID: 3,
+				Document: &tgbotapi.Document{
+					FileID: "file-2", FileName: "report.pdf", MimeType: "application/pdf", FileSize: 42,
+				},
+			},
+		},
+	}
+	if err := bot.dispatch(context.Background(), handler, nil, update); err != nil {
+		t.Fatal(err)
+	}
+	if got.Text != "总结附件" || got.EventID != "msg:8" {
+		t.Fatalf("inbound = %+v", got)
+	}
+	if len(got.Files) != 1 || got.Files[0].Name != "report.pdf" || got.Files[0].Size != 42 {
+		t.Fatalf("files = %+v", got.Files)
+	}
+}
+
 func TestSendFileUploadsDocument(t *testing.T) {
 	token := "test-token"
 	var (

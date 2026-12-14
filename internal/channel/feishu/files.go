@@ -9,6 +9,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"time"
 
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
@@ -28,12 +29,20 @@ func (b *Bot) extractMessage(msg *larkim.EventMessage) (string, []domain.Inbound
 	if msg == nil || msg.MessageType == nil {
 		return "", nil, false
 	}
+	messageID := ""
+	if msg.MessageId != nil {
+		messageID = *msg.MessageId
+	}
 	raw := ""
 	if msg.Content != nil {
 		raw = *msg.Content
 	}
+	return b.extractParts(messageID, *msg.MessageType, raw)
+}
+
+func (b *Bot) extractParts(messageID, msgType, raw string) (string, []domain.InboundFile, bool) {
 	var content feishuMessageContent
-	switch *msg.MessageType {
+	switch msgType {
 	case larkim.MsgTypeText:
 		if err := json.Unmarshal([]byte(raw), &content); err != nil {
 			return "", nil, false
@@ -43,11 +52,11 @@ func (b *Bot) extractMessage(msg *larkim.EventMessage) (string, []domain.Inbound
 		if err := json.Unmarshal([]byte(raw), &content); err != nil {
 			return "", nil, false
 		}
-		if msg.MessageId == nil || *msg.MessageId == "" {
+		if messageID == "" {
 			return "", nil, false
 		}
 		key, kind, name := "", "", ""
-		switch *msg.MessageType {
+		switch msgType {
 		case larkim.MsgTypeImage:
 			key = content.ImageKey
 			kind = "image"
@@ -74,10 +83,76 @@ func (b *Bot) extractMessage(msg *larkim.EventMessage) (string, []domain.Inbound
 		if key == "" {
 			return "", nil, false
 		}
-		return "", []domain.InboundFile{b.messageResource(*msg.MessageId, key, kind, name)}, true
+		return "", []domain.InboundFile{b.messageResource(messageID, key, kind, name)}, true
 	default:
 		return "", nil, false
 	}
+}
+
+// quotedFiles resolves attachments on the message the user quoted/replied to.
+// Feishu delivers a reply as a text message carrying only parent_id/root_id;
+// the file_key lives in the original message, so it must be fetched by ID.
+func (b *Bot) quotedFiles(ctx context.Context, msg *larkim.EventMessage) []domain.InboundFile {
+	if msg == nil || msg.ParentId == nil {
+		return nil
+	}
+	parentID := strings.TrimSpace(*msg.ParentId)
+	if parentID == "" {
+		return nil
+	}
+	files, err := b.messageFilesByID(ctx, parentID)
+	if err != nil {
+		b.log.Warn("feishu quoted message lookup failed", "error", err)
+	}
+	if len(files) > 0 {
+		return files
+	}
+	if msg.RootId == nil {
+		return nil
+	}
+	rootID := strings.TrimSpace(*msg.RootId)
+	if rootID == "" || rootID == parentID {
+		return nil
+	}
+	rootFiles, err := b.messageFilesByID(ctx, rootID)
+	if err != nil {
+		b.log.Warn("feishu quoted root message lookup failed", "error", err)
+		return nil
+	}
+	return rootFiles
+}
+
+func (b *Bot) messageFilesByID(ctx context.Context, messageID string) ([]domain.InboundFile, error) {
+	if b.api == nil {
+		return nil, errors.New("feishu client is not initialized")
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	resp, err := b.api.Im.Message.Get(lookupCtx,
+		larkim.NewGetMessageReqBuilder().MessageId(messageID).Build())
+	if err != nil {
+		return nil, err
+	}
+	if !resp.Success() {
+		return nil, fmt.Errorf("feishu get message: code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	if resp.Data == nil {
+		return nil, nil
+	}
+	for _, item := range resp.Data.Items {
+		if item == nil || item.MsgType == nil || item.Body == nil || item.Body.Content == nil {
+			continue
+		}
+		id := messageID
+		if item.MessageId != nil && *item.MessageId != "" {
+			id = *item.MessageId
+		}
+		_, files, ok := b.extractParts(id, *item.MsgType, *item.Body.Content)
+		if ok && len(files) > 0 {
+			return files, nil
+		}
+	}
+	return nil, nil
 }
 
 // messageResource builds a lazy downloader: no API call happens until the

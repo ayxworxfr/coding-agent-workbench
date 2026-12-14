@@ -196,6 +196,9 @@ func (b *Bot) dispatch(ctx context.Context, handler domain.Handler, api *tgbotap
 		text = strings.TrimSpace(msg.Caption)
 	}
 	files := telegramMessageFiles(api, b.token, msg)
+	if msg.ReplyToMessage != nil {
+		files = append(files, telegramMessageFiles(api, b.token, msg.ReplyToMessage)...)
+	}
 	if text == "" && len(files) == 0 {
 		return nil
 	}
