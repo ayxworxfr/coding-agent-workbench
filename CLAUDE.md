@@ -209,12 +209,18 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
 
 - Health: `claude --version` → trimmed stdout (e.g. `2.1.334 (Claude Code)`).
 - Create session: local UUID (`google/uuid`); Claude has no create-without-prompt.
-- Prompt: `claude --print --output-format stream-json --verbose
-  --include-partial-messages [--model M] [--permission-mode P] [--allowedTools
-  a,b] [--disallowedTools c,d]`, prompt on stdin, `cmd.Dir = Session.Directory`.
-  First turn `--session-id <uuid>`; when transcript exists
+- Prompt: `claude --print --input-format stream-json --output-format
+  stream-json --verbose --include-partial-messages
+  --permission-prompt-tool=stdio [--model M] [--permission-mode P]
+  [--allowedTools a,b] [--disallowedTools c,d]`. The task is one stream-json
+  user line on stdin (`{"type":"user","message":{"role":"user","content":
+  [{"type":"text","text":...}]},"parent_tool_use_id":null}`); stdin stays open
+  for `control_response` frames and closes after the turn's `result`, which
+  makes this one-turn process exit. `cmd.Dir = Session.Directory`. First turn
+  `--session-id <uuid>`; when transcript exists
   (`<CLAUDE_CONFIG_DIR or ~/.claude>/projects/*/<uuid>.jsonl`) use
-  `--resume <uuid>`. Never pass both.
+  `--resume <uuid>`. Never pass both. `/compact` still uses text stdin without
+  `--input-format`.
 - stream-json:
   - `system/init` (`session_id`, `model`, `claude_code_version`) supplies default
     model.
@@ -235,6 +241,33 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
 - Transcript usage: Claude appends `{"type":"cost-state","totalCostUSD":...,
   "modelUsage":{...}}` after each turn. `SessionInfo` returns live counter after
   a result, else last `cost-state` (baseline after restart).
+- Interactive control protocol: `--permission-prompt-tool=stdio` makes the
+  CLI emit `control_request` lines (`request_id`, `request.subtype`) and expose
+  interactive tools (`AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`). The
+  client intercepts them before stream parsing:
+  - `subtype:"can_use_tool"`, `tool_name:"AskUserQuestion"` → `agent.Form`
+    (`ID=request_id`, `CallID=tool_use_id`, `Title` from the single question's
+    header or `需要确认`, one field `q0..qN` per question; `multiSelect` maps
+    to type `multiselect`, option values/labels are the option labels,
+    descriptions join into field `Description`). Emits `EventQuestion`;
+    `ReplyForm` sends `control_response` success with
+    `{behavior:"allow", updatedInput:{...input, answers:{question: value}}}`.
+    Multi-select answers join labels with `", "`; unanswered fields become
+    `"[No preference]"`. `CancelForm` sends `behavior:"deny"` with a continue
+    message. `PendingForms` returns unanswered forms of the live process
+    (empty after restart; CLI processes do not survive).
+  - Other tools → `agent.Permission` (`ID=request_id`, `CallID=tool_use_id`,
+    `Tool=tool_name`, `Summary` is the raw input JSON). Emits
+    `EventPermission`; `ResolvePermission` sends `behavior:"deny"` for
+    reject, or `behavior:"allow"` echoing `updatedInput` for once; `always`
+    adds `updatedPermissions` from `permission_suggestions` (fallback: session
+    `addRules` for the tool). Missing request/session returns wrapped
+    `ErrNotFound`; `CancelForm`/missing cancel is a no-op.
+  - `control_cancel_request` drops the pending entry; unsupported
+    `control_request` subtypes get an error `control_response`. Echoed
+    `control_response` lines on stdout are ignored by the parser.
+  - Timeouts/aborts and process exit drop the process with its pending
+    controls; `Abort`/shutdown still kills the process group.
 - Compact: launches the same CLI asynchronously with `--resume <uuid>` and
   `/compact` on stdin, in the session's workdir (remembered in memory or read
   from the transcript's `cwd` after restart). Stream signals: `system/status`
@@ -252,9 +285,15 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   plain kill elsewhere) and waits. Terminal event is held until stdout EOF,
   `cmd.Wait` and running-prompt removal, so an immediate next prompt isn't
   rejected as "already running".
-- Unsupported: interactive permissions (`ResolvePermission` errors), forms,
-  `Messages` (empty). Permissions come from
-  `CLAUDE_PERMISSION_MODE` (default `bypassPermissions`, startup warning) and
+- Models: `ListProviders` starts a short-lived CLI process, sends an
+  `initialize` control request, maps `models[].resolvedModel`/`displayName`
+  (deduped, cached once per client), and merges the configured `--model` and
+  observed per-session models with their context windows. Discovery failure
+  falls back to configured/observed models.
+- Unsupported: `Messages` (empty; transcript resync is unused). Permissions
+  follow `CLAUDE_PERMISSION_MODE` (default `bypassPermissions`, startup
+  warning; `manual`/`default` prompts through `can_use_tool`;
+  `acceptEdits`/`auto` prompt only for what they cannot approve), plus
   `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS`.
 - No persistent stream: never emits `EventConnected`; `Stream` closes after
   `ctx` ends and prompt goroutines finish.
@@ -318,11 +357,14 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   shows `<1%`.
 - Approvals: `pendingApproval.resolved` plus removal from `s.approvals` prevents
   double resolution. Approval IDs are short (Telegram callback data ≤64 bytes).
+  A permission carrying `CallID` reuses the tool row already opened by
+  `EventToolCalled` instead of appending a duplicate waiting row.
 - Forms: `Outbound.Form` carries field/option/selection views; callbacks carry
   service-local form ID plus field/option indexes, never option values.
   `FormFieldView.Index` is the original kernel form index (Telegram may show one
-  field at a time). `pendingForm.resolved` plus removal from `s.forms` prevents
-  double replies. Kinds: `string` with options, `multiselect`, `boolean`
+  field at a time). A form with `Form.CallID` reuses that tool row (question
+  row) and marks it by the same call ID; forms without it use `form:<local id>`.
+  `pendingForm.resolved` plus removal from `s.forms` prevents double replies. Kinds: `string` with options, `multiselect`, `boolean`
   (Yes/No); multiselect honors `minItems`/`maxItems`; answers are array/bool/one
   option string. Feishu renders all fields on one card; Telegram asks
   multi-field forms one at a time (`SubmitLabel` `"下一题"` between fields,
@@ -407,10 +449,13 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   text/tool/idle, per-block text identity, usage/step/message.updated,
   compaction lifecycle, compact path and required `{}` body.
 - `internal/agent/claudecode`: runs test binary as fake `claude`
-  (`GO_FAKE_CLAUDE`/`TestMain`) for args, cwd/stdin, streaming, tools/results,
-  errors, abort, crash stderr, already-running guard, and compaction
+  (`GO_FAKE_CLAUDE`/`TestMain`) for args, cwd/stream-json stdin, streaming,
+  tools/results, errors, abort, crash stderr, already-running guard,
+  permission control reasons (once/always/reject), AskUserQuestion form
+  reply/cancel, model-list initialize discovery, and compaction
   success/failure/crash; stream-json, compact status and transcript/cost-state
   tests. No network/real Claude needed.
+  Service tests cover tool-row reuse for approvals and CallID forms.
 - `internal/config`: `WORKBENCH_AGENT`, Claude settings, permission
   normalization, startup timeout fallback. `internal/store`: backend migration
   and backend-scoped `ResetRunningRuns`. `internal/render`: labels, icons, JSON

@@ -810,6 +810,84 @@ func TestApprovalResolves(t *testing.T) {
 	}
 }
 
+func TestApprovalReusesToolRow(t *testing.T) {
+	svc, _, _, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("deploy")); err != nil {
+		t.Fatal(err)
+	}
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: agent.EventToolCalled, SessionID: "ses_1", ToolCallID: "call_write_1",
+		Tool: "Write", Text: `{"file_path":"/tmp/demo.txt","content":"hi"}`,
+	})
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: agent.EventPermission, SessionID: "ses_1",
+		Permission: &agent.Permission{
+			ID: "req_1", SessionID: "ses_1", CallID: "call_write_1",
+			Tool: "Write", Summary: `{"file_path":"/tmp/demo.txt","content":"hi"}`,
+		},
+	})
+	sess := svc.sessions["feishu|ou_1|chat_1|"]
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.run == nil || len(sess.run.tools) != 1 {
+		t.Fatalf("tool rows = %+v", sess.run)
+	}
+	row := sess.run.tools[0]
+	if row.CallID != "call_write_1" || row.Tool != "Write" || row.Status != "waiting" {
+		t.Fatalf("tool row = %+v", row)
+	}
+}
+
+func TestFormReusesToolRow(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("ask")); err != nil {
+		t.Fatal(err)
+	}
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: agent.EventToolCalled, SessionID: "ses_1", ToolCallID: "call_ask_1",
+		Tool: "AskUserQuestion", Text: `{"questions":[{"question":"Which fruit?"}]}`,
+	})
+	form := agent.Form{
+		ID: "req_ask_1", SessionID: "ses_1", CallID: "call_ask_1", Title: "Fruit",
+		Fields: []agent.FormField{{
+			Key: "q0", Title: "Which fruit?", Type: "string", Required: true,
+			Options: []agent.FormOption{{Value: "Apple", Label: "Apple"}, {Value: "Banana", Label: "Banana"}},
+		}},
+	}
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	sess := svc.sessions["feishu|ou_1|chat_1|"]
+	sess.mu.Lock()
+	if sess.run == nil || len(sess.run.tools) != 1 {
+		sess.mu.Unlock()
+		t.Fatalf("tool rows = %+v", sess.run)
+	}
+	row := sess.run.tools[0]
+	if row.CallID != "call_ask_1" || row.Tool != "question" || row.Status != "waiting" {
+		sess.mu.Unlock()
+		t.Fatalf("tool row = %+v", row)
+	}
+	sess.mu.Unlock()
+
+	sent := fc.lastSent()
+	if sent.Form == nil {
+		t.Fatal("form prompt not sent")
+	}
+	if err := svc.Handle(ctx, formChoice(sent.Form.ID, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	if len(fa.replies) != 1 || fa.replies[0].FormID != "req_ask_1" || fa.replies[0].Answer["q0"] != "Apple" {
+		fa.mu.Unlock()
+		t.Fatalf("replies = %+v", fa.replies)
+	}
+	fa.mu.Unlock()
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if len(sess.run.tools) != 1 || sess.run.tools[0].Status != "done" {
+		t.Fatalf("resolved tool row = %+v", sess.run.tools)
+	}
+}
+
 func TestQuestionIsCancelled(t *testing.T) {
 	svc, fa, fc, ctx := newTestService(t)
 	if err := svc.Handle(ctx, inbound("do something")); err != nil {

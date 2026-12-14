@@ -132,7 +132,12 @@ type Form struct {
 	ID        string
 	SessionID string
 	Title     string
-	Fields    []FormField
+	// CallID is the kernel tool call that owns the form, when the kernel
+	// exposes one (Claude Code's AskUserQuestion uses its tool_use_id). The
+	// service uses it to update the in-flight tool row instead of adding a
+	// second one; kernels without a tool call leave it empty.
+	CallID string
+	Fields []FormField
 }
 
 type FormField struct {

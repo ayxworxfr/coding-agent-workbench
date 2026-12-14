@@ -136,7 +136,7 @@ curl -s http://127.0.0.1:8090/readyz
 | `OPENCODE_REQUEST_TIMEOUT` | OpenCode 请求超时，默认 `30s` |
 | `CLAUDE_BIN` | `claude` 可执行文件，默认从 `PATH` 查找 |
 | `CLAUDE_MODEL` | 传给 `claude --model`；留空使用 Claude Code 默认模型 |
-| `CLAUDE_PERMISSION_MODE` | `bypassPermissions`（默认）、`acceptEdits`、`auto`、`manual`、`dontAsk`、`plan` |
+| `CLAUDE_PERMISSION_MODE` | `bypassPermissions`（默认）、`acceptEdits`、`auto`、`manual`（`default` 同义，交互审批）、`dontAsk`、`plan` |
 | `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS` | 传给 `--allowedTools` / `--disallowedTools`，逗号分隔，如 `Bash(git *),Read,Edit` |
 
 `HTTPS_PROXY`、`HTTP_PROXY`、`NO_PROXY` 等由进程继承。白名单为空时会拒绝所有人并回复对方 ID，方便首次接入；生产环境不要留空运行。
@@ -150,15 +150,17 @@ curl -s http://127.0.0.1:8090/readyz
 每一轮的行为：
 
 - 首次对会话发消息使用 `--session-id <uuid>` 新建 Claude Code 会话；检测到 transcript 后改用 `--resume <uuid>` 续接上下文。
-- 以会话工作目录作为 `cmd.Dir`，通过 stdin 传入任务，执行 `claude --print --output-format stream-json --verbose --include-partial-messages`。
+- 以会话工作目录作为 `cmd.Dir`，运行 `claude --print --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool=stdio`。用户任务以 stream-json 用户消息写入 stdin；stdin 在本轮结束前保持打开，用于回复权限和交互表单的控制请求，收到 `result` 后关闭。
 - 解析 stream-json：文本增量/完整块用于回答，`tool_use` / `tool_result` 用于工具区，`result` 中的 `total_cost_usd`、`usage`、`modelUsage.contextWindow` 用于标题和页脚。
+- **交互表单**：Claude Code 调用 `AskUserQuestion` 时，工作台将其渲染为与 OpenCode 一致的交互表单（支持单选和多选，飞书卡片 / Telegram 逐题键盘），用户选择后把答案写回 `AskUserQuestion` 的工具结果并继续本轮任务。
+- **交互审批**：当 `CLAUDE_PERMISSION_MODE` 为 `manual`（`default` 同义）、`acceptEdits` 或 `auto` 等会询问的模式时，需要审批的工具调用通过 `can_use_tool` 控制请求发成审批卡片；`允许一次` 放行本次调用，`总是允许` 应用 Claude Code 建议的权限规则（无建议时添加当前会话的允许规则），`拒绝` 会把拒绝原因返回给模型。`ExitPlanMode` 等需要用户确认的工具也走同一审批流程。
 - `/stop`、超时和进程退出会终止整个进程组；重启后从 transcript 最后一条 `cost-state` 恢复累计花费基线。
+- 模型目录：`GET /api/v1/providers` 通过无头 CLI 的 `initialize` 控制响应读取可用模型并缓存，同时合并 `CLAUDE_MODEL` 和已观测到的会话模型。
 - `/readyz` 的 `kernel_version` 来自 `claude --version`，`backend` 为 `claudecode`。
 
 限制：
 
-- 不支持 workbench 的交互审批和表单；权限由 `CLAUDE_PERMISSION_MODE` 与工具白/黑名单控制。
-- 默认 `CLAUDE_PERMISSION_MODE=bypassPermissions`，**所有工具调用自动放行**并打印启动警告；建议按需改为 `acceptEdits`、`auto`、`dontAsk`、`manual` 或 `plan`。
+- 默认 `CLAUDE_PERMISSION_MODE=bypassPermissions`，**所有工具调用自动放行**且不会弹审批，并打印启动警告；需要交互审批时改为 `manual`（或 `default`）、`acceptEdits` 或 `auto`。`dontAsk` 会直接拒绝需要审批的调用，`plan` 保持只读计划模式。
 - `/compact` 通过 `claude --print ... --resume <uuid>` 执行无头 `/compact` 命令完成；上下文过短时会提示不需要压缩。Claude Code 自身也会在长上下文时自动压缩。
 - 每轮都会启动一个新的 `claude` 子进程，首次启动比 OpenCode 略慢；默认镜像只带 OpenCode，Claude Code 模式需要自行提供 `claude` 和凭据。
 
@@ -329,4 +331,4 @@ GET /api/v1/providers
 - 只监听 `127.0.0.1`；公网入口必须加隧道、反向代理或鉴权。
 - `.env`、`/etc/workbench/env` 权限保持 `600`，不要提交或打印内容。
 - Agent 以内核进程用户运行，能读写 `WORKBENCH_WORKDIR`；不要指向 `/` 或包含密钥的目录。上传文件保存在 `.workbench/uploads/` 下；AI 只能发回工作目录内（解析符号链接后）的文件，发送前仍需留意文件内容。
-- 审批超时默认拒绝。Claude Code 默认 `bypassPermissions` 会放行所有工具且不支持交互审批；多人或高权限主机建议改为 `acceptEdits` / `dontAsk` / `plan` 并限制 `CLAUDE_ALLOWED_TOOLS`。
+- 审批超时默认拒绝。Claude Code 默认 `bypassPermissions` 会放行所有工具、不弹审批；需要人工确认时改为 `manual`（或 `default`）/ `acceptEdits` / `auto`，多人或高权限主机可同时用 `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS` 收窄工具范围。

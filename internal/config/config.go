@@ -188,7 +188,7 @@ func parseClaudePermissionMode(raw string) (string, error) {
 		return "acceptEdits", nil
 	case "auto":
 		return "auto", nil
-	case "manual":
+	case "manual", "default":
 		return "manual", nil
 	case "dontask":
 		return "dontAsk", nil

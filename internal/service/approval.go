@@ -24,7 +24,15 @@ func (s *Service) requestApproval(ctx context.Context, sess *sessionState, run *
 		sess.mu.Unlock()
 		return
 	}
-	run.tools = append(run.tools, &toolLine{CallID: perm.CallID, Tool: firstNonEmpty(perm.Tool, "tool"), Input: perm.Summary, Status: "waiting"})
+	if line := existingToolLine(run, perm.CallID); line != nil {
+		line.Tool = firstNonEmpty(perm.Tool, line.Tool)
+		line.Input = perm.Summary
+		line.Status = "waiting"
+		line.Error = ""
+		line.Output = ""
+	} else {
+		run.tools = append(run.tools, &toolLine{CallID: perm.CallID, Tool: firstNonEmpty(perm.Tool, "tool"), Input: perm.Summary, Status: "waiting"})
+	}
 	run.dirty = true
 	chat := domain.ChatRef{Platform: domain.Platform(sess.row.Platform), ChatID: sess.row.ChatID, ThreadID: sess.row.ThreadID}
 	sess.mu.Unlock()
@@ -217,6 +225,16 @@ func (s *Service) expireApproval(p *pendingApproval) {
 		})
 		cancel()
 	}
+}
+
+// existingToolLine returns the tool row for callID when the kernel already
+// reported the tool call before asking for permission (Claude Code emits the
+// assistant tool_use block before its can_use_tool control request).
+func existingToolLine(run *runState, callID string) *toolLine {
+	if strings.TrimSpace(callID) == "" {
+		return nil
+	}
+	return findTool(run, callID)
 }
 
 func digest(s string) string {

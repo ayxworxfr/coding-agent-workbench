@@ -7,6 +7,7 @@ package claudecode
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -58,6 +59,10 @@ type Client struct {
 	sessionUsage map[string]agent.SessionUsage
 	sessionDirs  map[string]string
 
+	catalogMu     sync.Mutex
+	catalogLoaded bool
+	catalogModels []agent.Model
+
 	wg sync.WaitGroup
 }
 
@@ -65,6 +70,16 @@ type runningPrompt struct {
 	cancel  context.CancelFunc
 	aborted bool
 	done    chan struct{}
+
+	// Interactive stream-json mode keeps stdin open for control_response
+	// frames. Guards are separate from Client.mu so a slow pipe write never
+	// blocks prompt lookup/abort.
+	stdinMu     sync.Mutex
+	stdin       io.WriteCloser
+	stdinClosed bool
+
+	ctrlMu   sync.Mutex
+	controls map[string]*pendingControl
 }
 
 func New(cfg Config) *Client {
@@ -132,18 +147,23 @@ func (c *Client) Prompt(ctx context.Context, session agent.Session, text string)
 		return errors.New("claudecode: client is closed")
 	}
 	c.setSessionDir(session.ID, session.Directory)
-	return c.launch(session.ID, session.Directory, text, c.promptArgs(session.ID), func(proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
-		c.runPrompt(session, proc, cmd, stdout, stderr)
+	return c.launch(session.ID, session.Directory, c.promptArgs(session.ID), nil, true, func(proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
+		c.runPrompt(session, text, proc, cmd, stdout, stderr)
 	})
 }
 
-func (c *Client) launch(sessionID, dir, stdin string, args []string, run func(*runningPrompt, *exec.Cmd, io.Reader, io.Reader)) error {
+// launch starts one claude subprocess. With streamInput, stdin is a pipe kept
+// open for control_response frames; otherwise stdin is the supplied reader (or
+// the process gets a closed stdin).
+func (c *Client) launch(sessionID, dir string, args []string, stdin io.Reader, streamInput bool, run func(*runningPrompt, *exec.Cmd, io.Reader, io.Reader)) error {
 	procCtx, cancel := context.WithCancel(c.promptContext())
 	cmd := exec.CommandContext(procCtx, c.binary, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Stdin = strings.NewReader(stdin)
+	if !streamInput && stdin != nil {
+		cmd.Stdin = stdin
+	}
 	configureProcess(cmd)
 	cmd.WaitDelay = 5 * time.Second
 
@@ -157,8 +177,15 @@ func (c *Client) launch(sessionID, dir, stdin string, args []string, run func(*r
 		cancel()
 		return fmt.Errorf("claudecode: stderr pipe: %w", err)
 	}
-
-	proc := &runningPrompt{cancel: cancel, done: make(chan struct{})}
+	proc := &runningPrompt{cancel: cancel, done: make(chan struct{}), controls: make(map[string]*pendingControl)}
+	if streamInput {
+		w, err := cmd.StdinPipe()
+		if err != nil {
+			cancel()
+			return fmt.Errorf("claudecode: stdin pipe: %w", err)
+		}
+		proc.stdin = w
+	}
 	// Register under streamMu so Stream cannot finish wg.Wait and close the
 	// event channel while this process is being added. Lock order is always
 	// streamMu then mu; Stream's closer sets closing before waiting on wg.
@@ -181,6 +208,7 @@ func (c *Client) launch(sessionID, dir, stdin string, args []string, run func(*r
 	c.streamMu.Unlock()
 
 	if err := cmd.Start(); err != nil {
+		proc.closeStdin()
 		c.removePrompt(sessionID, proc)
 		cancel()
 		close(proc.done)
@@ -191,6 +219,7 @@ func (c *Client) launch(sessionID, dir, stdin string, args []string, run func(*r
 	go func() {
 		defer c.wg.Done()
 		defer func() {
+			proc.closeStdin()
 			cancel()
 			c.removePrompt(sessionID, proc)
 			close(proc.done)
@@ -198,6 +227,65 @@ func (c *Client) launch(sessionID, dir, stdin string, args []string, run func(*r
 		run(proc, cmd, stdout, stderr)
 	}()
 	return nil
+}
+
+func (p *runningPrompt) writeJSON(v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	p.stdinMu.Lock()
+	defer p.stdinMu.Unlock()
+	if p.stdin == nil || p.stdinClosed {
+		return errors.New("claudecode: stdin is closed")
+	}
+	if _, err := p.stdin.Write(data); err != nil {
+		p.stdinClosed = true
+		return err
+	}
+	return nil
+}
+
+func (p *runningPrompt) closeStdin() {
+	p.stdinMu.Lock()
+	if p.stdin != nil && !p.stdinClosed {
+		p.stdinClosed = true
+		_ = p.stdin.Close()
+	}
+	p.stdinMu.Unlock()
+}
+
+func (p *runningPrompt) addControl(pc *pendingControl) {
+	p.ctrlMu.Lock()
+	if p.controls == nil {
+		p.controls = make(map[string]*pendingControl)
+	}
+	p.controls[pc.request.RequestID] = pc
+	p.ctrlMu.Unlock()
+}
+
+func (p *runningPrompt) removeControl(requestID string) {
+	p.ctrlMu.Lock()
+	delete(p.controls, requestID)
+	p.ctrlMu.Unlock()
+}
+
+func (p *runningPrompt) takeControl(requestID, kind string) (*pendingControl, bool) {
+	p.ctrlMu.Lock()
+	defer p.ctrlMu.Unlock()
+	pc := p.controls[requestID]
+	if pc == nil || (kind != "" && pc.kind != kind) {
+		return nil, false
+	}
+	delete(p.controls, requestID)
+	return pc, true
+}
+
+func (c *Client) promptFor(sessionID string) *runningPrompt {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.prompts[sessionID]
 }
 
 func (c *Client) setSessionDir(sessionID, dir string) {
@@ -256,6 +344,10 @@ func (c *Client) baseArgs() []string {
 
 func (c *Client) promptArgs(sessionID string) []string {
 	args := c.baseArgs()
+	// Interactive stream-json input plus the stdio permission host keeps stdin
+	// open for control_response frames and exposes AskUserQuestion and
+	// can_use_tool permission prompts to this adapter.
+	args = append(args, "--input-format", "stream-json", "--permission-prompt-tool=stdio")
 	if sessionFile(sessionID) != "" {
 		args = append(args, "--resume", sessionID)
 	} else {
@@ -269,7 +361,7 @@ func (c *Client) compactArgs(sessionID string) []string {
 	return append(args, "--resume", sessionID)
 }
 
-func (c *Client) runPrompt(session agent.Session, proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
+func (c *Client) runPrompt(session agent.Session, text string, proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
 	stderrCh := make(chan string, 1)
 	go func() { stderrCh <- readTail(stderr, 8*1024) }()
 
@@ -278,6 +370,17 @@ func (c *Client) runPrompt(session agent.Session, proc *runningPrompt, cmd *exec
 	// that arrives too soon after a prompt with no activity (it may belong to
 	// the previous turn).
 	c.emit(agent.Event{Type: agent.EventPrompted, SessionID: session.ID})
+	userMessage := map[string]any{
+		"type": "user",
+		"message": map[string]any{
+			"role":    "user",
+			"content": []map[string]string{{"type": "text", "text": text}},
+		},
+		"parent_tool_use_id": nil,
+	}
+	if err := proc.writeJSON(userMessage); err != nil {
+		c.log.Debug("write claude prompt failed", "error", err)
+	}
 	reader := bufio.NewReaderSize(stdout, 64*1024)
 	var terminalEvents []agent.Event
 
@@ -347,7 +450,19 @@ func (c *Client) runPrompt(session agent.Session, proc *runningPrompt, cmd *exec
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
-			handle(p.handleLine(line))
+			if id, ok := parseControlCancel(line); ok {
+				proc.removeControl(id)
+			} else if ctrl, ok := parseControlRequest(line); ok {
+				c.handleControlRequest(session.ID, proc, ctrl)
+			} else {
+				handle(p.handleLine(line))
+				if p.lastResult != nil {
+					// The host still needs stdin open for control responses
+					// during the turn; closing it after the result ends this
+					// one-turn process.
+					proc.closeStdin()
+				}
+			}
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
@@ -357,6 +472,7 @@ func (c *Client) runPrompt(session agent.Session, proc *runningPrompt, cmd *exec
 		}
 	}
 
+	proc.closeStdin()
 	stderrText := <-stderrCh
 	waitErr := cmd.Wait()
 
@@ -414,20 +530,107 @@ func (c *Client) Abort(ctx context.Context, sessionID string) error {
 	}
 }
 
-func (c *Client) ResolvePermission(context.Context, agent.Permission, string) error {
-	return errors.New("claudecode: interactive permission replies are not supported; configure CLAUDE_PERMISSION_MODE")
+// ResolvePermission answers a can_use_tool control request on the running
+// prompt's stdin. "always" replays the CLI's permission suggestions (or adds a
+// session allow rule when none were offered); reject sends a deny result the
+// model sees and can adapt to.
+func (c *Client) ResolvePermission(_ context.Context, p agent.Permission, decision string) error {
+	if strings.TrimSpace(p.ID) == "" {
+		return errors.New("claudecode: permission id is empty")
+	}
+	proc := c.promptFor(p.SessionID)
+	if proc == nil {
+		return fmt.Errorf("%w: permission %s", agent.ErrNotFound, p.ID)
+	}
+	pc, ok := proc.takeControl(p.ID, controlKindPermission)
+	if !ok {
+		return fmt.Errorf("%w: permission %s", agent.ErrNotFound, p.ID)
+	}
+	var payload map[string]any
+	switch strings.ToLower(strings.TrimSpace(decision)) {
+	case "reject", "deny", "denied", "rejected":
+		payload = denyControlPayload("用户拒绝了本次操作。请调整方案或询问用户。")
+	case "always":
+		payload = allowControlPayload(pc, "always")
+	default:
+		payload = allowControlPayload(pc, "once")
+	}
+	if err := proc.writeJSON(successControlResponse(pc.request.RequestID, payload)); err != nil {
+		return fmt.Errorf("claudecode: send permission response: %w", err)
+	}
+	return nil
 }
 
-func (c *Client) ReplyForm(context.Context, string, string, map[string]any) error {
-	return agent.ErrFormUnsupported
+// ReplyForm answers an AskUserQuestion control request. The service's field
+// keys (q0, q1, ...) map back to the exact question text Claude expects as the
+// answers map keys.
+func (c *Client) ReplyForm(_ context.Context, sessionID, formID string, answer map[string]any) error {
+	proc := c.promptFor(sessionID)
+	if proc == nil {
+		return fmt.Errorf("%w: form %s", agent.ErrNotFound, formID)
+	}
+	pc, ok := proc.takeControl(formID, controlKindQuestion)
+	if !ok {
+		return fmt.Errorf("%w: form %s", agent.ErrNotFound, formID)
+	}
+	payload := questionAnswerPayload(pc, answer)
+	if err := proc.writeJSON(successControlResponse(pc.request.RequestID, payload)); err != nil {
+		return fmt.Errorf("claudecode: send form response: %w", err)
+	}
+	return nil
 }
 
-func (c *Client) CancelForm(context.Context, string, string) error {
-	return agent.ErrFormUnsupported
+// CancelForm dismisses an AskUserQuestion with a deny result so Claude keeps
+// working with the information it already has.
+func (c *Client) CancelForm(_ context.Context, sessionID, formID string) error {
+	proc := c.promptFor(sessionID)
+	if proc == nil {
+		return nil
+	}
+	pc, ok := proc.takeControl(formID, controlKindQuestion)
+	if !ok {
+		return nil
+	}
+	payload := denyControlPayload("用户取消了这次提问。请根据已有信息继续任务，不要重复提问。")
+	if err := proc.writeJSON(successControlResponse(pc.request.RequestID, payload)); err != nil {
+		return fmt.Errorf("claudecode: send form cancel: %w", err)
+	}
+	return nil
 }
 
-func (c *Client) PendingForms(context.Context, string) ([]agent.Form, error) {
-	return nil, agent.ErrFormUnsupported
+// PendingForms lists AskUserQuestion requests the running process is still
+// waiting on. After a restart no CLI process survives, so there are none.
+func (c *Client) PendingForms(_ context.Context, sessionID string) ([]agent.Form, error) {
+	proc := c.promptFor(sessionID)
+	if proc == nil {
+		return nil, nil
+	}
+	proc.ctrlMu.Lock()
+	forms := make([]agent.Form, 0)
+	for _, pc := range proc.controls {
+		if pc.kind == controlKindQuestion {
+			forms = append(forms, pc.form)
+		}
+	}
+	proc.ctrlMu.Unlock()
+	sort.Slice(forms, func(i, j int) bool { return forms[i].ID < forms[j].ID })
+	return forms, nil
+}
+
+func (c *Client) handleControlRequest(sessionID string, proc *runningPrompt, ctrl controlRequest) {
+	if ctrl.Subtype != "can_use_tool" {
+		_ = proc.writeJSON(errorControlResponse(ctrl.RequestID, "unsupported control request: "+ctrl.Subtype))
+		return
+	}
+	if ctrl.ToolName == "AskUserQuestion" {
+		form, ask := ctrl.questionForm(sessionID)
+		proc.addControl(&pendingControl{kind: controlKindQuestion, request: ctrl, form: form, question: ask})
+		c.emit(agent.Event{Type: agent.EventQuestion, SessionID: sessionID, ID: ctrl.RequestID, Form: &form})
+		return
+	}
+	proc.addControl(&pendingControl{kind: controlKindPermission, request: ctrl})
+	perm := permissionFromControl(sessionID, ctrl)
+	c.emit(agent.Event{Type: agent.EventPermission, SessionID: sessionID, Permission: &perm})
 }
 
 // Compact runs a separate headless Claude Code process that resumes the
@@ -448,7 +651,7 @@ func (c *Client) Compact(ctx context.Context, sessionID string) error {
 	if c.isClosed() {
 		return errors.New("claudecode: client is closed")
 	}
-	return c.launch(sessionID, c.sessionDir(sessionID), "/compact", c.compactArgs(sessionID), func(proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
+	return c.launch(sessionID, c.sessionDir(sessionID), c.compactArgs(sessionID), strings.NewReader("/compact"), false, func(proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
 		c.runCompact(sessionID, proc, cmd, stdout, stderr)
 	})
 }
@@ -558,16 +761,42 @@ func (c *Client) SessionInfo(_ context.Context, sessionID string) (agent.Session
 	return agent.SessionUsage{}, nil
 }
 
-func (c *Client) ListProviders(context.Context) ([]agent.Provider, error) {
+func (c *Client) ListProviders(ctx context.Context) ([]agent.Provider, error) {
 	models := make(map[string]agent.Model)
 	if c.model != "" {
 		models[c.model] = agent.Model{ID: c.model, Name: c.model}
 	}
 	c.mu.Lock()
+	observed := make(map[string]int64, len(c.models))
 	for id, limit := range c.models {
-		models[id] = agent.Model{ID: id, Name: id, ContextLimit: limit}
+		observed[id] = limit
 	}
 	c.mu.Unlock()
+	for id, limit := range observed {
+		model := models[id]
+		model.ID = id
+		if model.Name == "" {
+			model.Name = id
+		}
+		if limit > 0 {
+			model.ContextLimit = limit
+		}
+		models[id] = model
+	}
+	for _, discovered := range c.discoverModels(ctx) {
+		existing, ok := models[discovered.ID]
+		if !ok {
+			models[discovered.ID] = discovered
+			continue
+		}
+		if discovered.Name != "" && (existing.Name == "" || existing.Name == existing.ID) {
+			existing.Name = discovered.Name
+		}
+		if existing.ContextLimit == 0 && discovered.ContextLimit > 0 {
+			existing.ContextLimit = discovered.ContextLimit
+		}
+		models[discovered.ID] = existing
+	}
 	if len(models) == 0 {
 		return nil, nil
 	}
@@ -577,6 +806,145 @@ func (c *Client) ListProviders(context.Context) ([]agent.Provider, error) {
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
 	return []agent.Provider{{ID: providerID, Name: "Anthropic", Models: list}}, nil
+}
+
+const modelListRequestID = "workbench-list-models"
+
+// discoverModels asks a short-lived CLI process for its model catalog through
+// the initialize control response and caches the result for this client.
+func (c *Client) discoverModels(ctx context.Context) []agent.Model {
+	c.catalogMu.Lock()
+	if c.catalogLoaded {
+		models := append([]agent.Model(nil), c.catalogModels...)
+		c.catalogMu.Unlock()
+		return models
+	}
+	c.catalogMu.Unlock()
+
+	models := c.queryModels(ctx)
+	if len(models) == 0 {
+		return nil
+	}
+	c.catalogMu.Lock()
+	if !c.catalogLoaded {
+		c.catalogModels = append([]agent.Model(nil), models...)
+		c.catalogLoaded = true
+	}
+	result := append([]agent.Model(nil), c.catalogModels...)
+	c.catalogMu.Unlock()
+	return result
+}
+
+func (c *Client) queryModels(ctx context.Context) []agent.Model {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	args := []string{
+		"--print",
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose",
+		"--permission-prompt-tool=stdio",
+	}
+	cmd := exec.CommandContext(runCtx, c.binary, args...)
+	configureProcess(cmd)
+	cmd.Stderr = io.Discard
+	cmd.WaitDelay = 2 * time.Second
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil
+	}
+	request, err := json.Marshal(map[string]any{
+		"type":       "control_request",
+		"request_id": modelListRequestID,
+		"request":    map[string]any{"subtype": "initialize"},
+	})
+	if err == nil {
+		_, err = stdin.Write(append(request, '\n'))
+	}
+	var models []agent.Model
+	if err == nil {
+		reader := bufio.NewReaderSize(stdout, 64*1024)
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				if parsed, ok := parseModelListResponse(line); ok {
+					models = parsed
+					break
+				}
+			}
+			if readErr != nil {
+				break
+			}
+		}
+	}
+	_ = stdin.Close()
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		cancel()
+		<-done
+	}
+	return models
+}
+
+func parseModelListResponse(line []byte) ([]agent.Model, bool) {
+	var env struct {
+		Type     string `json:"type"`
+		Response struct {
+			Subtype   string `json:"subtype"`
+			RequestID string `json:"request_id"`
+			Response  struct {
+				Models []struct {
+					Value         string `json:"value"`
+					ResolvedModel string `json:"resolvedModel"`
+					DisplayName   string `json:"displayName"`
+				} `json:"models"`
+			} `json:"response"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(line, &env); err != nil ||
+		env.Type != "control_response" ||
+		env.Response.Subtype != "success" ||
+		env.Response.RequestID != modelListRequestID {
+		return nil, false
+	}
+	models := make([]agent.Model, 0, len(env.Response.Response.Models))
+	seen := make(map[string]bool)
+	for _, item := range env.Response.Response.Models {
+		resolved := strings.TrimSpace(item.ResolvedModel)
+		id := resolved
+		if id == "" {
+			id = strings.TrimSpace(item.Value)
+		}
+		if id == "" || seen[id] {
+			continue
+		}
+		name := strings.TrimSpace(item.DisplayName)
+		if name == "" || (resolved != "" && strings.HasPrefix(strings.ToLower(name), "default")) {
+			name = id
+		}
+		seen[id] = true
+		models = append(models, agent.Model{ID: id, Name: name})
+	}
+	sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
+	return models, true
 }
 
 // Stream returns the normalized event channel. Events are produced by prompt

@@ -27,6 +27,10 @@ var toolLabels = map[string]string{
 	"match_files":          "查找文件",
 	"multiedit":            "修改文件",
 	"patch":                "修改文件",
+	"askuserquestion":      "提问",
+	"enterplanmode":        "进入计划模式",
+	"exitplanmode":         "退出计划模式",
+	"notebookedit":         "编辑笔记本",
 	"question":             "提问",
 	"read":                 "读取文件",
 	"read_file":            "读取文件",
@@ -132,8 +136,10 @@ func summaryKeys(name string) []string {
 		return []string{"query"}
 	case "task":
 		return []string{"description", "prompt"}
-	case "question":
+	case "question", "askuserquestion":
 		return []string{"question", "questions", "header"}
+	case "exitplanmode":
+		return []string{"plan", "planFilePath"}
 	case "todowrite":
 		return []string{"todos"}
 	default:

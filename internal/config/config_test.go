@@ -77,6 +77,19 @@ func TestLoadClaudeBackend(t *testing.T) {
 	}
 }
 
+func TestLoadDefaultPermissionModeAlias(t *testing.T) {
+	t.Setenv("WORKBENCH_WORKDIR", t.TempDir())
+	t.Setenv("WORKBENCH_ENV_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("CLAUDE_PERMISSION_MODE", "default")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.ClaudeCode.PermissionMode != "manual" {
+		t.Fatalf("permission mode = %q", cfg.Agent.ClaudeCode.PermissionMode)
+	}
+}
+
 func TestLoadRejectsBadAgentSettings(t *testing.T) {
 	t.Setenv("WORKBENCH_WORKDIR", t.TempDir())
 	t.Setenv("WORKBENCH_ENV_FILE", filepath.Join(t.TempDir(), "missing"))

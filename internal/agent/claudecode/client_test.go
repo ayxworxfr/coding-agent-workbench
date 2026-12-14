@@ -1,7 +1,9 @@
 package claudecode
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,7 +37,21 @@ func runFakeClaude() {
 		cwd, _ := os.Getwd()
 		_ = os.WriteFile(p, []byte(cwd), 0o600)
 	}
-	input, _ := io.ReadAll(os.Stdin)
+	streamInput := false
+	for i, arg := range args {
+		if arg == "--input-format" && i+1 < len(args) && args[i+1] == "stream-json" {
+			streamInput = true
+		}
+	}
+	var reader *bufio.Reader
+	var input []byte
+	if streamInput {
+		reader = bufio.NewReader(os.Stdin)
+		line, _ := reader.ReadBytes('\n')
+		input = []byte(strings.TrimSpace(string(line)))
+	} else {
+		input, _ = io.ReadAll(os.Stdin)
+	}
 	if p := os.Getenv("FAKE_CLAUDE_STDIN_FILE"); p != "" {
 		_ = os.WriteFile(p, input, 0o600)
 	}
@@ -50,6 +66,12 @@ func runFakeClaude() {
 		writeLines(fakeCompactLines)
 	case "compact_fail":
 		writeLines(fakeCompactFailLines)
+	case "permission":
+		runFakePermission(reader)
+	case "question":
+		runFakeQuestion(reader)
+	case "models":
+		runFakeModels(input)
 	case "hang":
 		fmt.Println(fakeInitLine)
 		time.Sleep(60 * time.Second)
@@ -60,6 +82,85 @@ func runFakeClaude() {
 		fmt.Fprintln(os.Stderr, "unknown FAKE_CLAUDE_SCENARIO")
 		os.Exit(2)
 	}
+}
+
+func readFakeControl(reader *bufio.Reader) string {
+	if reader == nil {
+		return ""
+	}
+	line, _ := reader.ReadBytes('\n')
+	text := strings.TrimSpace(string(line))
+	if p := os.Getenv("FAKE_CLAUDE_CONTROL_FILE"); p != "" {
+		_ = os.WriteFile(p, []byte(text), 0o600)
+	}
+	return text
+}
+
+const (
+	fakePermissionRequest = `{"type":"control_request","request_id":"req_perm_1","request":{"subtype":"can_use_tool","tool_name":"Write","display_name":"Write","input":{"file_path":"/tmp/demo.txt","content":"hello"},"description":"demo.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"call_write_1"}}`
+	fakeAskInput          = `{"questions":[{"question":"Which fruit?","header":"Fruit","multiSelect":false,"options":[{"label":"Apple","description":"Red fruit"},{"label":"Banana","description":"Yellow fruit"}]},{"question":"Which colors?","header":"Colors","multiSelect":true,"options":[{"label":"Red","description":""},{"label":"Blue","description":""}]}]}`
+)
+
+func runFakePermission(reader *bufio.Reader) {
+	writeLines([]string{
+		fakeInitLine,
+		`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"call_write_1","name":"Write","input":{"file_path":"/tmp/demo.txt","content":"hello"}}]},"session_id":"cli_session"}`,
+		fakePermissionRequest,
+	})
+	raw := readFakeControl(reader)
+	allowed := strings.Contains(raw, `"behavior":"allow"`)
+	if allowed {
+		writeLines([]string{
+			`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_write_1","content":"File created","is_error":false}]},"session_id":"cli_session"}`,
+			`{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"done"}]},"session_id":"cli_session"}`,
+			fakeResultLine,
+		})
+		return
+	}
+	writeLines([]string{
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_write_1","content":"denied","is_error":true}]},"session_id":"cli_session"}`,
+		`{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"denied"}]},"session_id":"cli_session"}`,
+		fakeResultLine,
+	})
+}
+
+func runFakeModels(input []byte) {
+	var req struct {
+		RequestID string `json:"request_id"`
+		Request   struct {
+			Subtype string `json:"subtype"`
+		} `json:"request"`
+	}
+	_ = json.Unmarshal(input, &req)
+	if req.Request.Subtype != "initialize" {
+		return
+	}
+	response := map[string]any{
+		"type": "control_response",
+		"response": map[string]any{
+			"subtype":    "success",
+			"request_id": req.RequestID,
+			"response": map[string]any{
+				"models": []map[string]any{
+					{"value": "default", "resolvedModel": "claude-sonnet-4-5", "displayName": "Default (recommended)"},
+					{"value": "sonnet", "resolvedModel": "claude-sonnet-4-5", "displayName": "Sonnet"},
+					{"value": "haiku", "resolvedModel": "claude-haiku-4-5", "displayName": "Haiku"},
+				},
+			},
+		},
+	}
+	raw, _ := json.Marshal(response)
+	fmt.Println(string(raw))
+}
+
+func runFakeQuestion(reader *bufio.Reader) {
+	fmt.Println(fakeInitLine)
+	fmt.Println(`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"call_ask_1","name":"AskUserQuestion","input":` + fakeAskInput + `}]},"session_id":"cli_session"}`)
+	fmt.Println(`{"type":"control_request","request_id":"req_ask_1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","display_name":"AskUserQuestion","input":` + fakeAskInput + `,"tool_use_id":"call_ask_1","requires_user_interaction":true}}`)
+	readFakeControl(reader)
+	fmt.Println(`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_ask_1","content":"answered","is_error":false}]},"session_id":"cli_session"}`)
+	fmt.Println(`{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"thanks"}]},"session_id":"cli_session"}`)
+	fmt.Println(fakeResultLine)
 }
 
 func writeLines(lines []string) {
@@ -234,10 +335,12 @@ func TestPromptStreamsTextAndUsage(t *testing.T) {
 		}
 	}
 	if !containsPair(args, "--output-format", "stream-json") ||
+		!containsPair(args, "--input-format", "stream-json") ||
 		!containsPair(args, "--model", "claude-sonnet-4-5") ||
 		!containsPair(args, "--permission-mode", "acceptEdits") ||
 		!containsPair(args, "--allowedTools", "Bash,Read") ||
-		!containsPair(args, "--session-id", session.ID) {
+		!containsPair(args, "--session-id", session.ID) ||
+		!hasArg(args, "--permission-prompt-tool=stdio") {
 		t.Fatalf("unexpected args: %v", args)
 	}
 	if hasArg(args, "--resume") {
@@ -251,8 +354,23 @@ func TestPromptStreamsTextAndUsage(t *testing.T) {
 		t.Fatalf("cwd = %q, want %q", gotCWD, wantCWD)
 	}
 	rawStdin, _ := os.ReadFile(stdinFile)
-	if string(rawStdin) != "hello prompt" {
-		t.Fatalf("stdin = %q", string(rawStdin))
+	var userMsg struct {
+		Type    string `json:"type"`
+		Message struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"message"`
+		ParentToolUseID any `json:"parent_tool_use_id"`
+	}
+	if err := json.Unmarshal(rawStdin, &userMsg); err != nil {
+		t.Fatalf("stdin is not a stream-json user message: %v (%q)", err, string(rawStdin))
+	}
+	if userMsg.Type != "user" || userMsg.Message.Role != "user" || len(userMsg.Message.Content) != 1 ||
+		userMsg.Message.Content[0].Type != "text" || userMsg.Message.Content[0].Text != "hello prompt" {
+		t.Fatalf("stdin message = %+v", userMsg)
 	}
 
 	usage, err := c.SessionInfo(ctx, session.ID)
@@ -580,18 +698,266 @@ func TestCompactCrashReportsStderr(t *testing.T) {
 	}
 }
 
-func TestUnsupportedCapabilities(t *testing.T) {
+func TestControlRepliesWithoutRun(t *testing.T) {
 	c := New(Config{})
-	if _, err := c.PendingForms(context.Background(), "ses_1"); !errors.Is(err, agent.ErrFormUnsupported) {
-		t.Fatalf("pending forms err = %v", err)
+	forms, err := c.PendingForms(context.Background(), "ses_1")
+	if err != nil || len(forms) != 0 {
+		t.Fatalf("pending forms = %+v err=%v", forms, err)
 	}
-	if err := c.ReplyForm(context.Background(), "ses_1", "f1", nil); !errors.Is(err, agent.ErrFormUnsupported) {
+	if err := c.ReplyForm(context.Background(), "ses_1", "f1", nil); !errors.Is(err, agent.ErrNotFound) {
 		t.Fatalf("reply form err = %v", err)
 	}
-	if err := c.CancelForm(context.Background(), "ses_1", "f1"); !errors.Is(err, agent.ErrFormUnsupported) {
+	if err := c.CancelForm(context.Background(), "ses_1", "f1"); err != nil {
 		t.Fatalf("cancel form err = %v", err)
 	}
-	if err := c.ResolvePermission(context.Background(), agent.Permission{ID: "p1"}, "once"); err == nil {
-		t.Fatal("expected ResolvePermission to be unsupported")
+	err = c.ResolvePermission(context.Background(), agent.Permission{ID: "p1", SessionID: "ses_1"}, "once")
+	if !errors.Is(err, agent.ErrNotFound) {
+		t.Fatalf("resolve permission err = %v", err)
+	}
+}
+
+type fakeControlResponse struct {
+	Type     string `json:"type"`
+	Response struct {
+		Subtype   string `json:"subtype"`
+		RequestID string `json:"request_id"`
+		Response  struct {
+			Behavior           string           `json:"behavior"`
+			Message            string           `json:"message"`
+			UpdatedInput       map[string]any   `json:"updatedInput"`
+			UpdatedPermissions []map[string]any `json:"updatedPermissions"`
+		} `json:"response"`
+	} `json:"response"`
+}
+
+func readFakeControlResponse(t *testing.T, path string) fakeControlResponse {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var raw []byte
+	var err error
+	for {
+		raw, err = os.ReadFile(path)
+		if err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("read control response: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var resp fakeControlResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("parse control response: %v (%q)", err, string(raw))
+	}
+	if resp.Type != "control_response" || resp.Response.Subtype != "success" {
+		t.Fatalf("control response envelope = %+v (%s)", resp, raw)
+	}
+	return resp
+}
+
+func TestPermissionControlFlow(t *testing.T) {
+	cases := []struct {
+		name           string
+		decision       string
+		behavior       string
+		wantPermission bool
+		wantSuccess    bool
+	}{
+		{name: "once", decision: "once", behavior: "allow", wantSuccess: true},
+		{name: "always", decision: "always", behavior: "allow", wantPermission: true, wantSuccess: true},
+		{name: "reject", decision: "reject", behavior: "deny"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			controlFile := filepath.Join(t.TempDir(), "control")
+			t.Setenv("FAKE_CLAUDE_CONTROL_FILE", controlFile)
+			t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+			c, ctx, _ := newFakeClient(t, "permission", Config{})
+			events := c.Stream(ctx)
+			session, err := c.CreateSession(ctx, "perm", t.TempDir())
+			if err != nil {
+				t.Fatalf("create session: %v", err)
+			}
+			if err := c.Prompt(ctx, session, "write file"); err != nil {
+				t.Fatalf("prompt: %v", err)
+			}
+			got := collectUntil(t, events, agent.EventPermission)
+			var perm *agent.Permission
+			for _, ev := range got {
+				if ev.Type == agent.EventPermission {
+					perm = ev.Permission
+				}
+			}
+			if perm == nil || perm.ID != "req_perm_1" || perm.SessionID != session.ID ||
+				perm.CallID != "call_write_1" || perm.Tool != "Write" ||
+				!strings.Contains(perm.Summary, "/tmp/demo.txt") {
+				t.Fatalf("permission event = %+v", perm)
+			}
+			if _, err := c.PendingForms(ctx, session.ID); err != nil {
+				t.Fatalf("pending forms: %v", err)
+			}
+			if err := c.ResolvePermission(ctx, *perm, tc.decision); err != nil {
+				t.Fatalf("resolve permission: %v", err)
+			}
+			resp := readFakeControlResponse(t, controlFile)
+			if resp.Response.RequestID != "req_perm_1" || resp.Response.Response.Behavior != tc.behavior {
+				t.Fatalf("control response = %+v", resp)
+			}
+			if tc.behavior == "allow" && resp.Response.Response.UpdatedInput["file_path"] != "/tmp/demo.txt" {
+				t.Fatalf("updatedInput = %+v", resp.Response.Response.UpdatedInput)
+			}
+			if tc.wantPermission != (len(resp.Response.Response.UpdatedPermissions) > 0) {
+				t.Fatalf("updatedPermissions = %+v", resp.Response.Response.UpdatedPermissions)
+			}
+			if tc.behavior == "deny" && !strings.Contains(resp.Response.Response.Message, "拒绝") {
+				t.Fatalf("deny message = %q", resp.Response.Response.Message)
+			}
+			rest := collectUntil(t, events, agent.EventIdle)
+			var toolSuccess, toolFailed, runErr bool
+			for _, ev := range rest {
+				switch ev.Type {
+				case agent.EventToolSuccess:
+					if ev.ToolCallID == "call_write_1" {
+						toolSuccess = true
+					}
+				case agent.EventToolFailed:
+					if ev.ToolCallID == "call_write_1" {
+						toolFailed = true
+					}
+				case agent.EventRunError:
+					runErr = true
+				}
+			}
+			if runErr || toolSuccess != tc.wantSuccess || toolFailed != !tc.wantSuccess {
+				t.Fatalf("toolSuccess=%v toolFailed=%v runErr=%v events=%+v", toolSuccess, toolFailed, runErr, rest)
+			}
+			err = c.ResolvePermission(ctx, *perm, "once")
+			if !errors.Is(err, agent.ErrNotFound) {
+				t.Fatalf("second resolve err = %v", err)
+			}
+		})
+	}
+}
+
+func TestAskUserQuestionFormFlow(t *testing.T) {
+	controlFile := filepath.Join(t.TempDir(), "control")
+	t.Setenv("FAKE_CLAUDE_CONTROL_FILE", controlFile)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	c, ctx, _ := newFakeClient(t, "question", Config{})
+	events := c.Stream(ctx)
+	session, err := c.CreateSession(ctx, "ask", t.TempDir())
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := c.Prompt(ctx, session, "ask me"); err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+	got := collectUntil(t, events, agent.EventQuestion)
+	var form *agent.Form
+	for _, ev := range got {
+		if ev.Type == agent.EventQuestion && ev.Form != nil {
+			form = ev.Form
+		}
+	}
+	if form == nil || form.ID != "req_ask_1" || form.SessionID != session.ID || form.CallID != "call_ask_1" {
+		t.Fatalf("question form = %+v", form)
+	}
+	if form.Title != "需要确认" || len(form.Fields) != 2 {
+		t.Fatalf("form title/fields = %q %d", form.Title, len(form.Fields))
+	}
+	f0, f1 := form.Fields[0], form.Fields[1]
+	if f0.Key != "q0" || f0.Title != "Which fruit?" || f0.Type != "string" || !f0.Required || len(f0.Options) != 2 ||
+		f0.Options[0].Value != "Apple" || f0.Options[0].Label != "Apple" || !strings.Contains(f0.Description, "Red fruit") {
+		t.Fatalf("field 0 = %+v", f0)
+	}
+	if f1.Key != "q1" || f1.Title != "Which colors?" || f1.Type != "multiselect" || !f1.Required || len(f1.Options) != 2 {
+		t.Fatalf("field 1 = %+v", f1)
+	}
+	forms, err := c.PendingForms(ctx, session.ID)
+	if err != nil || len(forms) != 1 || forms[0].ID != "req_ask_1" {
+		t.Fatalf("pending forms = %+v err=%v", forms, err)
+	}
+	if err := c.ReplyForm(ctx, session.ID, "missing", nil); !errors.Is(err, agent.ErrNotFound) {
+		t.Fatalf("missing form err = %v", err)
+	}
+	answer := map[string]any{"q0": "Apple", "q1": []string{"Red", "Blue"}}
+	if err := c.ReplyForm(ctx, session.ID, form.ID, answer); err != nil {
+		t.Fatalf("reply form: %v", err)
+	}
+	resp := readFakeControlResponse(t, controlFile)
+	if resp.Response.RequestID != "req_ask_1" || resp.Response.Response.Behavior != "allow" {
+		t.Fatalf("control response = %+v", resp)
+	}
+	answers, ok := resp.Response.Response.UpdatedInput["answers"].(map[string]any)
+	if !ok {
+		t.Fatalf("updatedInput answers = %+v", resp.Response.Response.UpdatedInput)
+	}
+	if answers["Which fruit?"] != "Apple" || answers["Which colors?"] != "Red, Blue" {
+		t.Fatalf("answers = %+v", answers)
+	}
+	if _, ok := resp.Response.Response.UpdatedInput["questions"]; !ok {
+		t.Fatalf("updatedInput lost questions: %+v", resp.Response.Response.UpdatedInput)
+	}
+	rest := collectUntil(t, events, agent.EventIdle)
+	for _, ev := range rest {
+		if ev.Type == agent.EventRunError {
+			t.Fatalf("unexpected run error: %+v", ev)
+		}
+	}
+	forms, err = c.PendingForms(ctx, session.ID)
+	if err != nil || len(forms) != 0 {
+		t.Fatalf("pending forms after reply = %+v err=%v", forms, err)
+	}
+}
+
+func TestListProvidersDiscoversCLIModels(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	c, ctx, _ := newFakeClient(t, "models", Config{})
+	c.recordModel("claude-sonnet-4-5", 200000)
+	providers, err := c.ListProviders(ctx)
+	if err != nil || len(providers) != 1 {
+		t.Fatalf("providers = %+v err=%v", providers, err)
+	}
+	if providers[0].ID != providerID || providers[0].Name != "Anthropic" {
+		t.Fatalf("provider = %+v", providers[0])
+	}
+	models := providers[0].Models
+	if len(models) != 2 || models[0].ID != "claude-haiku-4-5" || models[1].ID != "claude-sonnet-4-5" {
+		t.Fatalf("models = %+v", models)
+	}
+	if models[1].Name != "claude-sonnet-4-5" || models[1].ContextLimit != 200000 {
+		t.Fatalf("sonnet model = %+v", models[1])
+	}
+	if models[0].Name != "Haiku" {
+		t.Fatalf("haiku model = %+v", models[0])
+	}
+	// The catalog is cached, so a second call still returns the same list.
+	again, err := c.ListProviders(ctx)
+	if err != nil || len(again) != 1 || len(again[0].Models) != 2 {
+		t.Fatalf("second providers = %+v err=%v", again, err)
+	}
+}
+
+func TestAskUserQuestionCancel(t *testing.T) {
+	controlFile := filepath.Join(t.TempDir(), "control")
+	t.Setenv("FAKE_CLAUDE_CONTROL_FILE", controlFile)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	c, ctx, _ := newFakeClient(t, "question", Config{})
+	events := c.Stream(ctx)
+	session, _ := c.CreateSession(ctx, "ask", t.TempDir())
+	if err := c.Prompt(ctx, session, "ask me"); err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+	collectUntil(t, events, agent.EventQuestion)
+	if err := c.CancelForm(ctx, session.ID, "req_ask_1"); err != nil {
+		t.Fatalf("cancel form: %v", err)
+	}
+	resp := readFakeControlResponse(t, controlFile)
+	if resp.Response.Response.Behavior != "deny" || strings.TrimSpace(resp.Response.Response.Message) == "" {
+		t.Fatalf("cancel response = %+v", resp)
+	}
+	collectUntil(t, events, agent.EventIdle)
+	if forms, err := c.PendingForms(ctx, session.ID); err != nil || len(forms) != 0 {
+		t.Fatalf("pending forms = %+v err=%v", forms, err)
 	}
 }

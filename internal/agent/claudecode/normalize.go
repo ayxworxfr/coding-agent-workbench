@@ -128,6 +128,9 @@ func (p *parser) handleLine(raw []byte) []agent.Event {
 		return p.handleUser(env.Message)
 	case "result":
 		return p.handleResult(raw)
+	case "control_request", "control_response", "control_cancel_request":
+		// Handled by the client's control-protocol loop, not as turn events.
+		return nil
 	default:
 		return nil
 	}

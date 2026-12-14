@@ -94,12 +94,7 @@ func (s *Service) requestForm(ctx context.Context, sess *sessionState, run *runS
 		sess.mu.Unlock()
 		return
 	}
-	run.tools = append(run.tools, &toolLine{
-		CallID: "form:" + id,
-		Tool:   "question",
-		Input:  truncate(formToolInput(form), 500),
-		Status: "waiting",
-	})
+	waitingFormToolLine(run, form, id)
 	run.dirty = true
 	chat := domain.ChatRef{Platform: domain.Platform(sess.row.Platform), ChatID: sess.row.ChatID, ThreadID: sess.row.ThreadID}
 	sess.mu.Unlock()
@@ -434,13 +429,7 @@ func (s *Service) cancelUnsupportedForm(ctx context.Context, sess *sessionState,
 		sess.mu.Unlock()
 		return
 	}
-	callID := "form:" + firstNonEmpty(form.ID, "unknown")
-	run.tools = append(run.tools, &toolLine{
-		CallID: callID,
-		Tool:   "question",
-		Input:  truncate(formToolInput(form), 500),
-		Status: "waiting",
-	})
+	callID := waitingFormToolLine(run, form, firstNonEmpty(form.ID, "unknown"))
 	run.dirty = true
 	chat := domain.ChatRef{Platform: domain.Platform(sess.row.Platform), ChatID: sess.row.ChatID, ThreadID: sess.row.ThreadID}
 	sess.mu.Unlock()
@@ -495,8 +484,43 @@ func (s *Service) markFormTool(p *pendingForm, status, errText string) {
 	p.session.mu.Lock()
 	defer p.session.mu.Unlock()
 	if p.run != nil {
-		markWaitingTool(p.run, "form:"+p.id, status, errText)
+		markWaitingTool(p.run, pendingFormCallID(p.form, p.id), status, errText)
 	}
+}
+
+// pendingFormCallID is the tool-row key the form owns. Kernels that attach a
+// form to a tool call (Claude Code AskUserQuestion) reuse that call's row;
+// others get a synthetic form row.
+func pendingFormCallID(form agent.Form, localID string) string {
+	if strings.TrimSpace(form.CallID) != "" {
+		return form.CallID
+	}
+	return "form:" + localID
+}
+
+// waitingFormToolLine marks the form's tool row as waiting, updating the
+// existing row for a kernel tool call instead of adding a duplicate. Caller
+// holds sess.mu.
+func waitingFormToolLine(run *runState, form agent.Form, localID string) string {
+	callID := pendingFormCallID(form, localID)
+	input := truncate(formToolInput(form), 500)
+	if strings.TrimSpace(form.CallID) != "" {
+		if line := findTool(run, form.CallID); line != nil {
+			line.Tool = "question"
+			line.Input = input
+			line.Status = "waiting"
+			line.Error = ""
+			line.Output = ""
+			return callID
+		}
+	}
+	run.tools = append(run.tools, &toolLine{
+		CallID: callID,
+		Tool:   "question",
+		Input:  input,
+		Status: "waiting",
+	})
+	return callID
 }
 
 func (s *Service) sendFormNotice(ctx context.Context, chat domain.ChatRef, text string) {
