@@ -62,6 +62,9 @@ func TestCardWithForm(t *testing.T) {
 			t.Fatalf("card missing %q: %s", want, raw)
 		}
 	}
+	if strings.Index(raw, `"act":"cancel"`) > strings.Index(raw, `"act":"submit"`) {
+		t.Fatalf("cancel should appear before submit: %s", raw)
+	}
 }
 
 func TestCardFormSingleFieldHasNoSubmit(t *testing.T) {

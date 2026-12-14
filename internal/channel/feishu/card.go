@@ -198,6 +198,7 @@ func formSection(p domain.FormPrompt) []cardElement {
 	}
 
 	actions := make([]cardColumn, 0, 2)
+	actions = append(actions, actionButtonColumn("取消", "danger", map[string]string{"f": p.ID, "act": "cancel"}))
 	if p.SubmitAllowed {
 		submitLabel := p.SubmitLabel
 		if submitLabel == "" {
@@ -205,7 +206,6 @@ func formSection(p domain.FormPrompt) []cardElement {
 		}
 		actions = append(actions, actionButtonColumn(submitLabel, "primary", map[string]string{"f": p.ID, "act": "submit"}))
 	}
-	actions = append(actions, actionButtonColumn("取消", "danger", map[string]string{"f": p.ID, "act": "cancel"}))
 	out = append(out, cardElement{Tag: "column_set", FlexMode: "bisect", Columns: actions})
 	return out
 }

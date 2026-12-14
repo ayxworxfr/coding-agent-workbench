@@ -62,7 +62,7 @@ func TestFormKeyboard(t *testing.T) {
 			},
 		}},
 	})
-	if len(kb.InlineKeyboard) != 4 {
+	if len(kb.InlineKeyboard) != 3 {
 		t.Fatalf("rows = %d", len(kb.InlineKeyboard))
 	}
 	if data := kb.InlineKeyboard[0][0].CallbackData; data == nil || *data != "fq:abc123:0:0" {
@@ -71,11 +71,14 @@ func TestFormKeyboard(t *testing.T) {
 	if text := kb.InlineKeyboard[1][0].Text; !strings.HasPrefix(text, "✅ ") {
 		t.Fatalf("selected label = %q", text)
 	}
-	if data := kb.InlineKeyboard[2][0].CallbackData; data == nil || *data != "fq:abc123:submit" {
-		t.Fatalf("submit callback = %v", data)
+	if len(kb.InlineKeyboard[2]) != 2 {
+		t.Fatalf("footer row = %+v", kb.InlineKeyboard[2])
 	}
-	if data := kb.InlineKeyboard[3][0].CallbackData; data == nil || *data != "fq:abc123:cancel" {
+	if data := kb.InlineKeyboard[2][0].CallbackData; data == nil || *data != "fq:abc123:cancel" {
 		t.Fatalf("cancel callback = %v", data)
+	}
+	if data := kb.InlineKeyboard[2][1].CallbackData; data == nil || *data != "fq:abc123:submit" {
+		t.Fatalf("submit callback = %v", data)
 	}
 	for _, row := range kb.InlineKeyboard {
 		for _, button := range row {
@@ -96,14 +99,14 @@ func TestFormKeyboardUsesSubmitLabel(t *testing.T) {
 			Options: []domain.FormOptionView{{Label: "测试表单"}},
 		}},
 	})
-	if len(kb.InlineKeyboard) != 3 {
+	if len(kb.InlineKeyboard) != 2 {
 		t.Fatalf("rows = %d", len(kb.InlineKeyboard))
 	}
 	if got := kb.InlineKeyboard[0][0].Text; got != "测试表单" {
 		t.Fatalf("option label = %q", got)
 	}
-	if got := kb.InlineKeyboard[1][0].Text; got != "下一题" {
-		t.Fatalf("submit label = %q", got)
+	if len(kb.InlineKeyboard[1]) != 2 || kb.InlineKeyboard[1][0].Text != "取消" || kb.InlineKeyboard[1][1].Text != "下一题" {
+		t.Fatalf("footer row = %+v", kb.InlineKeyboard[1])
 	}
 }
 

@@ -405,17 +405,16 @@ func formKeyboard(p domain.FormPrompt) tgbotapi.InlineKeyboardMarkup {
 			))
 		}
 	}
+	footer := []tgbotapi.InlineKeyboardButton{
+		tgbotapi.NewInlineKeyboardButtonData("取消", "fq:"+p.ID+":cancel"),
+	}
 	if p.SubmitAllowed {
 		label := p.SubmitLabel
 		if label == "" {
 			label = "提交"
 		}
-		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData(label, "fq:"+p.ID+":submit"),
-		))
+		footer = append(footer, tgbotapi.NewInlineKeyboardButtonData(label, "fq:"+p.ID+":submit"))
 	}
-	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-		tgbotapi.NewInlineKeyboardButtonData("取消", "fq:"+p.ID+":cancel"),
-	))
+	rows = append(rows, footer)
 	return tgbotapi.NewInlineKeyboardMarkup(rows...)
 }
