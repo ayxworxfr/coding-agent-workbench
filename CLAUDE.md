@@ -235,12 +235,25 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
 - Transcript usage: Claude appends `{"type":"cost-state","totalCostUSD":...,
   "modelUsage":{...}}` after each turn. `SessionInfo` returns live counter after
   a result, else last `cost-state` (baseline after restart).
+- Compact: launches the same CLI asynchronously with `--resume <uuid>` and
+  `/compact` on stdin, in the session's workdir (remembered in memory or read
+  from the transcript's `cwd` after restart). Stream signals: `system/status`
+  `status:"compacting"`, then `compact_result:"success"|"failed"` with optional
+  `compact_error`, `system/compact_boundary` on success, and a final `result`.
+  A too-short session returns `result.subtype:"success"` with explanatory text
+  and no `compact_boundary`, so `compactFailure` treats status/boundary as
+  authoritative and reports only `EventCompactionStarted`, then
+  `EventCompactionEnded` or `EventCompactionFailed`, `EventUsage` (cumulative
+  cost from `total_cost_usd`), and `EventIdle` with
+  `Status:"execution.succeeded"` to release the service's compaction gate.
+  `result.usage` is zero for compaction; cumulative tokens come from
+  `modelUsage`. An aborted process emits no terminal compaction events.
 - Abort/shutdown kills the process group (`Setpgid` + `kill -pgid` on Unix;
   plain kill elsewhere) and waits. Terminal event is held until stdout EOF,
   `cmd.Wait` and running-prompt removal, so an immediate next prompt isn't
   rejected as "already running".
 - Unsupported: interactive permissions (`ResolvePermission` errors), forms,
-  compaction, `Messages` (empty). Permissions come from
+  `Messages` (empty). Permissions come from
   `CLAUDE_PERMISSION_MODE` (default `bypassPermissions`, startup warning) and
   `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS`.
 - No persistent stream: never emits `EventConnected`; `Stream` closes after
@@ -395,8 +408,9 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   compaction lifecycle, compact path and required `{}` body.
 - `internal/agent/claudecode`: runs test binary as fake `claude`
   (`GO_FAKE_CLAUDE`/`TestMain`) for args, cwd/stdin, streaming, tools/results,
-  errors, abort, crash stderr, already-running guard; stream-json and
-  transcript/cost-state tests. No network/real Claude needed.
+  errors, abort, crash stderr, already-running guard, and compaction
+  success/failure/crash; stream-json, compact status and transcript/cost-state
+  tests. No network/real Claude needed.
 - `internal/config`: `WORKBENCH_AGENT`, Claude settings, permission
   normalization, startup timeout fallback. `internal/store`: backend migration
   and backend-scoped `ResetRunningRuns`. `internal/render`: labels, icons, JSON

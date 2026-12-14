@@ -134,3 +134,47 @@ func addTokens(a, b agent.TokenUsage) agent.TokenUsage {
 		},
 	}
 }
+
+// tokensFromModelUsage sums the cumulative per-model token counters Claude
+// reports in a result line or cost-state record.
+func tokensFromModelUsage(usage map[string]modelUsage) agent.TokenUsage {
+	var total agent.TokenUsage
+	for _, mu := range usage {
+		total = addTokens(total, agent.TokenUsage{
+			Input:  mu.InputTokens,
+			Output: mu.OutputTokens,
+			Cache: agent.CacheUsage{
+				Read:  mu.CacheReadInputTokens,
+				Write: mu.CacheCreationInputTokens,
+			},
+		})
+	}
+	return total
+}
+
+// transcriptCWD reads the working directory recorded on early transcript
+// entries. Compaction after a restart uses it as the CLI working directory
+// even though the adapter no longer has the session in memory.
+func transcriptCWD(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for i := 0; i < 64; i++ {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			var rec struct {
+				CWD string `json:"cwd"`
+			}
+			if json.Unmarshal(bytes.TrimSpace(line), &rec) == nil && rec.CWD != "" {
+				return rec.CWD
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return ""
+}

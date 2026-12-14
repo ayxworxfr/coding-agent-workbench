@@ -471,8 +471,9 @@ func (s *Service) handleCompactionEvent(ctx context.Context, sess *sessionState,
 	text := "✅ 上下文压缩完成。"
 	if ev.Type == agent.EventCompactionFailed {
 		s.log.Warn("context compaction failed", "kernel_session", ev.SessionID, "error", ev.Error)
+		lower := strings.ToLower(ev.Error)
 		switch {
-		case strings.Contains(strings.ToLower(ev.Error), "nothing to compact"):
+		case strings.Contains(lower, "nothing to compact"), strings.Contains(lower, "not enough messages"):
 			text = "当前上下文还很短，不需要压缩。"
 		case strings.TrimSpace(ev.Error) != "":
 			text = "❌ 上下文压缩失败: " + truncate(ev.Error, 300)

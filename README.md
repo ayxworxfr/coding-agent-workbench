@@ -56,7 +56,7 @@ curl -s http://127.0.0.1:8090/readyz
 | 命令 | 作用 |
 | --- | --- |
 | `/new`、`/clear` | 清空内核会话，下一条消息新建会话 |
-| `/compact` | 压缩当前会话上下文，完成后单独通知（仅 OpenCode） |
+| `/compact` | 压缩当前会话上下文，完成后单独通知 |
 | `/stop` | 中断当前轮 |
 | `/status` | 查看会话 ID、当前后端、内核会话、工作目录和任务状态 |
 | `/cwd /absolute/path` | 切换工作目录并新建内核会话 |
@@ -159,7 +159,7 @@ curl -s http://127.0.0.1:8090/readyz
 
 - 不支持 workbench 的交互审批和表单；权限由 `CLAUDE_PERMISSION_MODE` 与工具白/黑名单控制。
 - 默认 `CLAUDE_PERMISSION_MODE=bypassPermissions`，**所有工具调用自动放行**并打印启动警告；建议按需改为 `acceptEdits`、`auto`、`dontAsk`、`manual` 或 `plan`。
-- `/compact` 不可用，会提示改用 `/clear`；Claude Code 自身会在长上下文时自动压缩。
+- `/compact` 通过 `claude --print ... --resume <uuid>` 执行无头 `/compact` 命令完成；上下文过短时会提示不需要压缩。Claude Code 自身也会在长上下文时自动压缩。
 - 每轮都会启动一个新的 `claude` 子进程，首次启动比 OpenCode 略慢；默认镜像只带 OpenCode，Claude Code 模式需要自行提供 `claude` 和凭据。
 
 ```dotenv

@@ -56,6 +56,7 @@ type Client struct {
 	prompts      map[string]*runningPrompt
 	models       map[string]int64
 	sessionUsage map[string]agent.SessionUsage
+	sessionDirs  map[string]string
 
 	wg sync.WaitGroup
 }
@@ -86,6 +87,7 @@ func New(cfg Config) *Client {
 		prompts:         make(map[string]*runningPrompt),
 		models:          make(map[string]int64),
 		sessionUsage:    make(map[string]agent.SessionUsage),
+		sessionDirs:     make(map[string]string),
 	}
 }
 
@@ -114,7 +116,9 @@ func (c *Client) Health(ctx context.Context) (string, error) {
 // the transcript on the first prompt, which is also the signal Prompt uses to
 // decide between --session-id and --resume.
 func (c *Client) CreateSession(_ context.Context, title, directory string) (agent.Session, error) {
-	return agent.Session{ID: uuid.NewString(), Title: title, Directory: directory}, nil
+	id := uuid.NewString()
+	c.setSessionDir(id, directory)
+	return agent.Session{ID: id, Title: title, Directory: directory}, nil
 }
 
 func (c *Client) Prompt(ctx context.Context, session agent.Session, text string) error {
@@ -127,13 +131,19 @@ func (c *Client) Prompt(ctx context.Context, session agent.Session, text string)
 	if c.isClosed() {
 		return errors.New("claudecode: client is closed")
 	}
+	c.setSessionDir(session.ID, session.Directory)
+	return c.launch(session.ID, session.Directory, text, c.promptArgs(session.ID), func(proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
+		c.runPrompt(session, proc, cmd, stdout, stderr)
+	})
+}
 
+func (c *Client) launch(sessionID, dir, stdin string, args []string, run func(*runningPrompt, *exec.Cmd, io.Reader, io.Reader)) error {
 	procCtx, cancel := context.WithCancel(c.promptContext())
-	cmd := exec.CommandContext(procCtx, c.binary, c.promptArgs(session.ID)...)
-	if session.Directory != "" {
-		cmd.Dir = session.Directory
+	cmd := exec.CommandContext(procCtx, c.binary, args...)
+	if dir != "" {
+		cmd.Dir = dir
 	}
-	cmd.Stdin = strings.NewReader(text)
+	cmd.Stdin = strings.NewReader(stdin)
 	configureProcess(cmd)
 	cmd.WaitDelay = 5 * time.Second
 
@@ -150,7 +160,7 @@ func (c *Client) Prompt(ctx context.Context, session agent.Session, text string)
 
 	proc := &runningPrompt{cancel: cancel, done: make(chan struct{})}
 	// Register under streamMu so Stream cannot finish wg.Wait and close the
-	// event channel while this prompt is being added. Lock order is always
+	// event channel while this process is being added. Lock order is always
 	// streamMu then mu; Stream's closer sets closing before waiting on wg.
 	c.streamMu.Lock()
 	if c.closing {
@@ -159,19 +169,19 @@ func (c *Client) Prompt(ctx context.Context, session agent.Session, text string)
 		return errors.New("claudecode: client is closed")
 	}
 	c.mu.Lock()
-	if _, running := c.prompts[session.ID]; running {
+	if _, running := c.prompts[sessionID]; running {
 		c.mu.Unlock()
 		c.streamMu.Unlock()
 		cancel()
-		return fmt.Errorf("claudecode: session %s already has a running prompt", session.ID)
+		return fmt.Errorf("claudecode: session %s already has a running prompt", sessionID)
 	}
 	c.wg.Add(1)
-	c.prompts[session.ID] = proc
+	c.prompts[sessionID] = proc
 	c.mu.Unlock()
 	c.streamMu.Unlock()
 
 	if err := cmd.Start(); err != nil {
-		c.removePrompt(session.ID, proc)
+		c.removePrompt(sessionID, proc)
 		cancel()
 		close(proc.done)
 		c.wg.Done()
@@ -182,12 +192,36 @@ func (c *Client) Prompt(ctx context.Context, session agent.Session, text string)
 		defer c.wg.Done()
 		defer func() {
 			cancel()
-			c.removePrompt(session.ID, proc)
+			c.removePrompt(sessionID, proc)
 			close(proc.done)
 		}()
-		c.runPrompt(session, proc, cmd, stdout, stderr)
+		run(proc, cmd, stdout, stderr)
 	}()
 	return nil
+}
+
+func (c *Client) setSessionDir(sessionID, dir string) {
+	sessionID = strings.TrimSpace(sessionID)
+	dir = strings.TrimSpace(dir)
+	if sessionID == "" || dir == "" {
+		return
+	}
+	c.mu.Lock()
+	c.sessionDirs[sessionID] = dir
+	c.mu.Unlock()
+}
+
+func (c *Client) sessionDir(sessionID string) string {
+	c.mu.Lock()
+	dir := c.sessionDirs[sessionID]
+	c.mu.Unlock()
+	if dir != "" {
+		return dir
+	}
+	if path := sessionFile(sessionID); path != "" {
+		return transcriptCWD(path)
+	}
+	return ""
 }
 
 func (c *Client) removePrompt(sessionID string, proc *runningPrompt) {
@@ -198,7 +232,7 @@ func (c *Client) removePrompt(sessionID string, proc *runningPrompt) {
 	c.mu.Unlock()
 }
 
-func (c *Client) promptArgs(sessionID string) []string {
+func (c *Client) baseArgs() []string {
 	args := []string{
 		"--print",
 		"--output-format", "stream-json",
@@ -217,12 +251,22 @@ func (c *Client) promptArgs(sessionID string) []string {
 	if len(c.disallowedTools) > 0 {
 		args = append(args, "--disallowedTools", strings.Join(c.disallowedTools, ","))
 	}
+	return args
+}
+
+func (c *Client) promptArgs(sessionID string) []string {
+	args := c.baseArgs()
 	if sessionFile(sessionID) != "" {
 		args = append(args, "--resume", sessionID)
 	} else {
 		args = append(args, "--session-id", sessionID)
 	}
 	return args
+}
+
+func (c *Client) compactArgs(sessionID string) []string {
+	args := c.baseArgs()
+	return append(args, "--resume", sessionID)
 }
 
 func (c *Client) runPrompt(session agent.Session, proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
@@ -386,8 +430,108 @@ func (c *Client) PendingForms(context.Context, string) ([]agent.Form, error) {
 	return nil, agent.ErrFormUnsupported
 }
 
-func (c *Client) Compact(context.Context, string) error {
-	return agent.ErrCompactUnsupported
+// Compact runs a separate headless Claude Code process that resumes the
+// session and submits the built-in /compact command on stdin. Compaction can
+// take longer than the caller's request timeout, so the process runs
+// asynchronously and reports progress through compaction events.
+func (c *Client) Compact(ctx context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return errors.New("claudecode: empty session id")
+	}
+	if !safeSessionID(sessionID) {
+		return fmt.Errorf("claudecode: invalid session id %q", sessionID)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.isClosed() {
+		return errors.New("claudecode: client is closed")
+	}
+	return c.launch(sessionID, c.sessionDir(sessionID), "/compact", c.compactArgs(sessionID), func(proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
+		c.runCompact(sessionID, proc, cmd, stdout, stderr)
+	})
+}
+
+func (c *Client) runCompact(sessionID string, proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
+	stderrCh := make(chan string, 1)
+	go func() { stderrCh <- readTail(stderr, 8*1024) }()
+
+	p := newParser(sessionID)
+	c.emit(agent.Event{Type: agent.EventCompactionStarted, SessionID: sessionID})
+
+	reader := bufio.NewReaderSize(stdout, 64*1024)
+	lastText := ""
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			for _, ev := range p.handleLine(line) {
+				if ev.Type == agent.EventText && strings.TrimSpace(ev.Text) != "" {
+					lastText = ev.Text
+				}
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				c.log.Debug("claude compact stream read failed", "error", err)
+			}
+			break
+		}
+	}
+
+	stderrText := <-stderrCh
+	waitErr := cmd.Wait()
+	c.removePrompt(sessionID, proc)
+
+	if c.wasAborted(proc) {
+		return
+	}
+
+	if rl := p.lastResult; rl != nil {
+		c.recordCompactionUsage(sessionID, p.initModel, rl)
+		c.emit(agent.Event{
+			Type:      agent.EventUsage,
+			SessionID: sessionID,
+			Cost:      rl.TotalCostUSD,
+			Tokens:    tokensFromModelUsage(rl.ModelUsage),
+		})
+	}
+
+	failed, msg := p.compactFailure(lastText)
+	if failed {
+		if msg == "" {
+			msg = exitMessage(waitErr, stderrText)
+		}
+		c.emit(agent.Event{Type: agent.EventCompactionFailed, SessionID: sessionID, Error: msg})
+	} else {
+		c.emit(agent.Event{Type: agent.EventCompactionEnded, SessionID: sessionID})
+	}
+	// The service consumes an idle with Status "execution.succeeded" while a
+	// manual compaction is pending and opens the prompt gate on it.
+	c.emit(agent.Event{Type: agent.EventIdle, SessionID: sessionID, Status: "execution.succeeded"})
+}
+
+func (c *Client) recordCompactionUsage(sessionID, initModel string, rl *resultLine) {
+	model := resultModel(initModel, rl.ModelUsage)
+	modelRef := agent.ModelRef{}
+	if model != "" {
+		modelRef = agent.ModelRef{ProviderID: providerID, ID: model}
+		if mu, ok := rl.ModelUsage[model]; ok && mu.ContextWindow > 0 {
+			c.recordModel(model, mu.ContextWindow)
+		}
+	}
+	tokens := tokensFromModelUsage(rl.ModelUsage)
+	c.mu.Lock()
+	prev := c.sessionUsage[sessionID]
+	usage := agent.SessionUsage{Cost: rl.TotalCostUSD, Tokens: tokens, Model: modelRef}
+	if tokens.Total() == 0 {
+		usage.Tokens = prev.Tokens
+	}
+	if usage.Model.Empty() {
+		usage.Model = prev.Model
+	}
+	c.sessionUsage[sessionID] = usage
+	c.mu.Unlock()
 }
 
 // Messages has no cheap equivalent: Claude Code owns the transcript. resync

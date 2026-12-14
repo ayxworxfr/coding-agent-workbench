@@ -160,6 +160,30 @@ func TestParserErrorResult(t *testing.T) {
 	}
 }
 
+func TestParserCompactStatus(t *testing.T) {
+	p := newParser("ses_1")
+	for _, line := range fakeCompactLines {
+		p.handleLine([]byte(line))
+	}
+	if !p.compactBoundary || p.compactResult != "success" {
+		t.Fatalf("compact state = boundary:%v result:%q", p.compactBoundary, p.compactResult)
+	}
+	if failed, msg := p.compactFailure(""); failed || msg != "" {
+		t.Fatalf("successful compact reported failure: %v %q", failed, msg)
+	}
+
+	q := newParser("ses_1")
+	for _, line := range fakeCompactFailLines {
+		q.handleLine([]byte(line))
+	}
+	if q.compactBoundary || q.compactResult != "failed" {
+		t.Fatalf("failed compact state = boundary:%v result:%q", q.compactBoundary, q.compactResult)
+	}
+	if failed, msg := q.compactFailure(""); !failed || msg != "Not enough messages to compact." {
+		t.Fatalf("failed compact outcome = %v %q", failed, msg)
+	}
+}
+
 func TestParserIgnoresMalformedLines(t *testing.T) {
 	p := newParser("ses_1")
 	if events := p.handleLine([]byte("not json")); len(events) != 0 {

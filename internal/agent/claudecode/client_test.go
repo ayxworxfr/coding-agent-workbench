@@ -46,6 +46,10 @@ func runFakeClaude() {
 		writeLines(fakeToolLines)
 	case "error":
 		writeLines(fakeErrorLines)
+	case "compact":
+		writeLines(fakeCompactLines)
+	case "compact_fail":
+		writeLines(fakeCompactFailLines)
 	case "hang":
 		fmt.Println(fakeInitLine)
 		time.Sleep(60 * time.Second)
@@ -93,6 +97,25 @@ var fakeToolLines = []string{
 var fakeErrorLines = []string{
 	fakeInitLine,
 	`{"type":"result","subtype":"error_max_turns","is_error":true,"result":"Reached max turns","total_cost_usd":0.02,"usage":{"input_tokens":5,"output_tokens":1},"modelUsage":{"claude-sonnet-4-5":{"contextWindow":200000}},"session_id":"cli_session"}`,
+}
+
+const fakeCompactResultLine = `{"type":"result","subtype":"success","is_error":false,"result":"","total_cost_usd":0.09,"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{"claude-sonnet-4-5":{"inputTokens":20,"outputTokens":4,"cacheReadInputTokens":3,"cacheCreationInputTokens":1,"contextWindow":200000,"costUSD":0.09}},"session_id":"cli_session"}`
+
+var fakeCompactLines = []string{
+	`{"type":"system","subtype":"status","status":"compacting","session_id":"cli_session"}`,
+	`{"type":"system","subtype":"status","status":null,"compact_result":"success","session_id":"cli_session"}`,
+	fakeInitLine,
+	`{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":100,"post_tokens":40},"session_id":"cli_session"}`,
+	`{"type":"user","message":{"role":"user","content":"summary"},"session_id":"cli_session"}`,
+	fakeCompactResultLine,
+}
+
+var fakeCompactFailLines = []string{
+	`{"type":"system","subtype":"status","status":"compacting","session_id":"cli_session"}`,
+	`{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"Not enough messages to compact.","session_id":"cli_session"}`,
+	fakeInitLine,
+	`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"Not enough messages to compact."}]},"session_id":"cli_session"}`,
+	`{"type":"result","subtype":"success","is_error":false,"result":"Not enough messages to compact.","total_cost_usd":0.09,"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{"claude-sonnet-4-5":{"inputTokens":20,"outputTokens":4,"cacheReadInputTokens":3,"cacheCreationInputTokens":1,"contextWindow":200000,"costUSD":0.09}},"session_id":"cli_session"}`,
 }
 
 func newFakeClient(t *testing.T, scenario string, extra Config) (*Client, context.Context, context.CancelFunc) {
@@ -440,11 +463,125 @@ func TestPromptRejectsSecondRunForSession(t *testing.T) {
 	}
 }
 
+func TestCompactResumesSessionAndEmitsEvents(t *testing.T) {
+	argsFile := filepath.Join(t.TempDir(), "args")
+	stdinFile := filepath.Join(t.TempDir(), "stdin")
+	t.Setenv("FAKE_CLAUDE_ARGS_FILE", argsFile)
+	t.Setenv("FAKE_CLAUDE_STDIN_FILE", stdinFile)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+
+	c, ctx, _ := newFakeClient(t, "compact", Config{Model: "claude-sonnet-4-5"})
+	events := c.Stream(ctx)
+	session, err := c.CreateSession(ctx, "compact", t.TempDir())
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := c.Compact(ctx, session.ID); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	got := collectUntil(t, events, agent.EventIdle)
+
+	var started, ended, failed, usage int
+	var idleStatus string
+	for _, ev := range got {
+		if ev.SessionID != session.ID {
+			t.Fatalf("event session = %q, want %q", ev.SessionID, session.ID)
+		}
+		switch ev.Type {
+		case agent.EventCompactionStarted:
+			started++
+		case agent.EventCompactionEnded:
+			ended++
+		case agent.EventCompactionFailed:
+			failed++
+		case agent.EventUsage:
+			usage++
+			if ev.Cost != 0.09 || ev.Tokens.Total() != 28 {
+				t.Fatalf("usage event = %+v", ev)
+			}
+		case agent.EventIdle:
+			idleStatus = ev.Status
+		}
+	}
+	if started != 1 || ended != 1 || failed != 0 || usage != 1 {
+		t.Fatalf("started=%d ended=%d failed=%d usage=%d events=%+v", started, ended, failed, usage, got)
+	}
+	if idleStatus != "execution.succeeded" {
+		t.Fatalf("idle status = %q", idleStatus)
+	}
+
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	if !containsPair(args, "--resume", session.ID) || hasArg(args, "--session-id") {
+		t.Fatalf("compact args = %v", args)
+	}
+	rawStdin, _ := os.ReadFile(stdinFile)
+	if string(rawStdin) != "/compact" {
+		t.Fatalf("stdin = %q", string(rawStdin))
+	}
+	sessionUsage, err := c.SessionInfo(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("session info: %v", err)
+	}
+	if sessionUsage.Cost != 0.09 || sessionUsage.Model.ID != "claude-sonnet-4-5" || sessionUsage.Tokens.Total() != 28 {
+		t.Fatalf("session usage = %+v", sessionUsage)
+	}
+}
+
+func TestCompactFailureEmitsFailed(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	c, ctx, _ := newFakeClient(t, "compact_fail", Config{})
+	events := c.Stream(ctx)
+	session, _ := c.CreateSession(ctx, "compact", t.TempDir())
+	if err := c.Compact(ctx, session.ID); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	got := collectUntil(t, events, agent.EventIdle)
+	var failed, ended int
+	var errMsg string
+	for _, ev := range got {
+		switch ev.Type {
+		case agent.EventCompactionFailed:
+			failed++
+			errMsg = ev.Error
+		case agent.EventCompactionEnded:
+			ended++
+		case agent.EventIdle:
+			if ev.Status != "execution.succeeded" {
+				t.Fatalf("idle = %+v", ev)
+			}
+		}
+	}
+	if failed != 1 || ended != 0 || errMsg != "Not enough messages to compact." {
+		t.Fatalf("failed=%d ended=%d err=%q events=%+v", failed, ended, errMsg, got)
+	}
+}
+
+func TestCompactCrashReportsStderr(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	c, ctx, _ := newFakeClient(t, "crash", Config{})
+	events := c.Stream(ctx)
+	session, _ := c.CreateSession(ctx, "compact", t.TempDir())
+	if err := c.Compact(ctx, session.ID); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	got := collectUntil(t, events, agent.EventIdle)
+	var errMsg string
+	for _, ev := range got {
+		if ev.Type == agent.EventCompactionFailed {
+			errMsg = ev.Error
+		}
+	}
+	if !strings.Contains(errMsg, "fatal: fake claude failed to start") {
+		t.Fatalf("failure = %q events=%+v", errMsg, got)
+	}
+}
+
 func TestUnsupportedCapabilities(t *testing.T) {
 	c := New(Config{})
-	if err := c.Compact(context.Background(), "ses_1"); !errors.Is(err, agent.ErrCompactUnsupported) {
-		t.Fatalf("compact err = %v", err)
-	}
 	if _, err := c.PendingForms(context.Background(), "ses_1"); !errors.Is(err, agent.ErrFormUnsupported) {
 		t.Fatalf("pending forms err = %v", err)
 	}

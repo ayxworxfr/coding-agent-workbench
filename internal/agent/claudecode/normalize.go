@@ -56,6 +56,14 @@ type parser struct {
 	blocks    map[int]*contentState
 	streamed  map[string]bool // assistant message ID -> text streamed
 	textCount map[string]int  // assistant message ID -> fallback text blocks
+
+	// Compaction status lines from headless /compact. A too-short session
+	// reports a successful result line with explanatory text and no
+	// compact_boundary, so the system status is authoritative for failure.
+	compactBoundary bool
+	compactResult   string
+	compactError    string
+	lastResult      *resultLine
 }
 
 type contentState struct {
@@ -73,13 +81,16 @@ func newParser(sessionID string) *parser {
 }
 
 type lineEnvelope struct {
-	Type      string          `json:"type"`
-	Subtype   string          `json:"subtype"`
-	Event     json.RawMessage `json:"event"`
-	Message   json.RawMessage `json:"message"`
-	Model     string          `json:"model"`
-	SessionID string          `json:"session_id"`
-	Result    json.RawMessage `json:"result"`
+	Type          string          `json:"type"`
+	Subtype       string          `json:"subtype"`
+	Event         json.RawMessage `json:"event"`
+	Message       json.RawMessage `json:"message"`
+	Model         string          `json:"model"`
+	SessionID     string          `json:"session_id"`
+	Result        json.RawMessage `json:"result"`
+	Status        string          `json:"status"`
+	CompactResult string          `json:"compact_result"`
+	CompactError  string          `json:"compact_error"`
 }
 
 func (p *parser) handleLine(raw []byte) []agent.Event {
@@ -93,8 +104,20 @@ func (p *parser) handleLine(raw []byte) []agent.Event {
 	}
 	switch env.Type {
 	case "system":
-		if env.Subtype == "init" && env.Model != "" {
-			p.initModel = env.Model
+		switch env.Subtype {
+		case "init":
+			if env.Model != "" {
+				p.initModel = env.Model
+			}
+		case "compact_boundary":
+			p.compactBoundary = true
+		case "status":
+			if env.CompactResult != "" {
+				p.compactResult = env.CompactResult
+			}
+			if env.CompactError != "" {
+				p.compactError = env.CompactError
+			}
 		}
 		return nil
 	case "stream_event":
@@ -325,6 +348,8 @@ func (p *parser) handleResult(raw []byte) []agent.Event {
 	if err := json.Unmarshal(raw, &rl); err != nil {
 		return nil
 	}
+	copied := rl
+	p.lastResult = &copied
 	model := resultModel(p.initModel, rl.ModelUsage)
 	contextLimit := int64(0)
 	if mu, ok := rl.ModelUsage[model]; ok {
@@ -386,6 +411,37 @@ func resultError(rl resultLine) string {
 		return "claude code: " + rl.Subtype
 	}
 	return "claude code reported an error"
+}
+
+// compactFailure reports whether the compact stream ended without a summary.
+// The returned message is empty when no result text exists and the caller
+// should fall back to the process exit error.
+func (p *parser) compactFailure(lastText string) (bool, string) {
+	if rl := p.lastResult; rl != nil && (rl.IsError || (rl.Subtype != "" && rl.Subtype != "success")) {
+		return true, resultError(*rl)
+	}
+	if p.compactResult == "failed" {
+		msg := strings.TrimSpace(p.compactError)
+		if msg == "" && p.lastResult != nil {
+			msg = strings.TrimSpace(rawText(p.lastResult.Result))
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(lastText)
+		}
+		if msg == "" {
+			msg = "claude code compaction failed"
+		}
+		return true, msg
+	}
+	if !p.compactBoundary && p.compactResult != "success" {
+		if p.lastResult != nil {
+			if msg := strings.TrimSpace(rawText(p.lastResult.Result)); msg != "" {
+				return true, msg
+			}
+		}
+		return true, ""
+	}
+	return false, ""
 }
 
 func blockTextID(index int) string {

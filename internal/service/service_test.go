@@ -1427,20 +1427,22 @@ func TestCompactFailures(t *testing.T) {
 	})
 
 	t.Run("nothing to compact", func(t *testing.T) {
-		svc, _, fc, ctx := newTestService(t)
-		if err := svc.Handle(ctx, inbound("hello")); err != nil {
-			t.Fatal(err)
-		}
-		if err := svc.Handle(ctx, inbound("/stop")); err != nil {
-			t.Fatal(err)
-		}
-		if err := svc.Handle(ctx, inbound("/compact")); err != nil {
-			t.Fatal(err)
-		}
-		svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventCompactionStarted, SessionID: "ses_1"})
-		svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventCompactionFailed, SessionID: "ses_1", Error: "Nothing to compact yet"})
-		if got := fc.lastSent().Text; !strings.Contains(got, "不需要压缩") {
-			t.Fatalf("failure notice = %q", got)
+		for _, errMsg := range []string{"Nothing to compact yet", "Not enough messages to compact."} {
+			svc, _, fc, ctx := newTestService(t)
+			if err := svc.Handle(ctx, inbound("hello")); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Handle(ctx, inbound("/stop")); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Handle(ctx, inbound("/compact")); err != nil {
+				t.Fatal(err)
+			}
+			svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventCompactionStarted, SessionID: "ses_1"})
+			svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventCompactionFailed, SessionID: "ses_1", Error: errMsg})
+			if got := fc.lastSent().Text; !strings.Contains(got, "不需要压缩") {
+				t.Fatalf("%q failure notice = %q", errMsg, got)
+			}
 		}
 	})
 }
