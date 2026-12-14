@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
-	"github.com/ayxworxfr/coding-agent-workbench/internal/agent/opencode"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 )
 
@@ -370,7 +369,7 @@ func (s *Service) submitFormChoice(ctx context.Context, in domain.Inbound, p *pe
 	if err != nil {
 		var unsupported bool
 		switch {
-		case opencode.IsNotFound(err):
+		case agent.IsNotFound(err):
 			s.markFormTool(p, "denied", "表单已过期")
 			s.updateResolvedForm(ctx, p, "⌛ 表单已过期", domain.ToneWarning, "内核中已不存在该表单，可能已超时或被其他操作处理。")
 			return nil

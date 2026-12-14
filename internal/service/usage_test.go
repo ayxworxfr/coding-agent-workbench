@@ -5,8 +5,27 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 )
+
+func TestApplyTokenUsageFallsBackToEventContextLimit(t *testing.T) {
+	svc := &Service{}
+	sess := &sessionState{}
+	svc.applyTokenUsage(sess, agent.Event{
+		Type:         agent.EventStepUsage,
+		Model:        agent.ModelRef{ProviderID: "anthropic", ID: "claude-sonnet-4-5"},
+		Tokens:       agent.TokenUsage{Input: 1000, Output: 100},
+		ContextLimit: 200_000,
+	})
+	if sess.modelName != "claude-sonnet-4-5" || sess.contextMax != 200_000 {
+		t.Fatalf("model=%q contextMax=%d", sess.modelName, sess.contextMax)
+	}
+	stats := usageStatsFor(sess, nil)
+	if got, _ := buildTitle("done", stats); !strings.Contains(got, "claude-sonnet-4-5") || !strings.Contains(got, "<1%") {
+		t.Fatalf("title = %q", got)
+	}
+}
 
 func TestBuildTitleWithStats(t *testing.T) {
 	stats := usageStats{

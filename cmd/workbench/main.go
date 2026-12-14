@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ayxworxfr/coding-agent-workbench/internal/agent/opencode"
+	"github.com/ayxworxfr/coding-agent-workbench/internal/agent/factory"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/channel/feishu"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/channel/telegram"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/config"
@@ -38,7 +38,10 @@ func run() error {
 		return err
 	}
 	log := logging.Setup(cfg.Workbench.LogLevel, cfg.Workbench.LogFormat)
-	log.Info("workbench starting", "version", version, "commit", commit, "built", date)
+	log.Info("workbench starting", "version", version, "commit", commit, "built", date, "agent", cfg.Agent.Backend)
+	if cfg.Agent.Backend == config.BackendClaudeCode && cfg.Agent.ClaudeCode.PermissionMode == "bypassPermissions" {
+		log.Warn("Claude Code runs with bypassPermissions; every tool call is auto-approved")
+	}
 
 	st, err := store.Open(cfg.Workbench.DBPath)
 	if err != nil {
@@ -46,15 +49,10 @@ func run() error {
 	}
 	defer st.Close()
 
-	ag := opencode.New(opencode.Config{
-		BaseURL:        cfg.Agent.BaseURL,
-		Username:       cfg.Agent.Username,
-		Password:       cfg.Agent.Password,
-		Provider:       cfg.Agent.Provider,
-		Model:          cfg.Agent.Model,
-		RequestTimeout: cfg.Agent.RequestTimeout,
-		Logger:         log,
-	})
+	ag, err := factory.New(cfg.Agent, log)
+	if err != nil {
+		return err
+	}
 
 	var channels []domain.Channel
 	if cfg.Feishu.Enabled() {

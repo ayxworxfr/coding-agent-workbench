@@ -130,7 +130,7 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 	go s.flushLoop(ctx, run)
 	go s.runTimeout(ctx, run)
 
-	if err := s.agent.Prompt(ctx, kernelID, text); err != nil {
+	if err := s.agent.Prompt(ctx, agent.Session{ID: kernelID, Directory: workdir}, text); err != nil {
 		s.finishRun(ctx, sess, run, "error", "提交任务失败: "+err.Error())
 		return nil
 	}

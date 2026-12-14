@@ -115,7 +115,7 @@ func TestV2ClientLifecycle(t *testing.T) {
 	if err != nil || session.ID != "ses_1" || !created {
 		t.Fatalf("create session: %+v err=%v", session, err)
 	}
-	if err := c.Prompt(ctx, "ses_1", "hi"); err != nil || !prompted {
+	if err := c.Prompt(ctx, agent.Session{ID: "ses_1"}, "hi"); err != nil || !prompted {
 		t.Fatalf("prompt: %v", err)
 	}
 	if err := c.Abort(ctx, "ses_1"); err != nil || !interrupted {
@@ -228,7 +228,7 @@ func TestV2StreamOnce(t *testing.T) {
 	if first := <-ch; first.Type != agent.EventConnected {
 		t.Fatalf("first = %+v", first)
 	}
-	if second := <-ch; second.Type != EventTextDelta || second.Delta != "hi" {
+	if second := <-ch; second.Type != agent.EventTextDelta || second.Delta != "hi" {
 		t.Fatalf("second = %+v", second)
 	}
 }

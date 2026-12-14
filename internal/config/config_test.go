@@ -20,11 +20,76 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Workbench.StreamInterval != 1500*time.Millisecond {
 		t.Fatalf("stream interval = %s", cfg.Workbench.StreamInterval)
 	}
-	if cfg.Agent.BaseURL != "http://127.0.0.1:4096" {
-		t.Fatalf("agent base = %q", cfg.Agent.BaseURL)
+	if cfg.Agent.Backend != BackendClaudeCode {
+		t.Fatalf("agent backend = %q", cfg.Agent.Backend)
+	}
+	if cfg.Agent.OpenCode.BaseURL != "http://127.0.0.1:4096" {
+		t.Fatalf("agent base = %q", cfg.Agent.OpenCode.BaseURL)
+	}
+	if cfg.Agent.ClaudeCode.Binary != "claude" || cfg.Agent.ClaudeCode.PermissionMode != "bypassPermissions" {
+		t.Fatalf("claude defaults = %+v", cfg.Agent.ClaudeCode)
 	}
 	if !cfg.Feishu.RequireMention {
 		t.Fatal("FEISHU_REQUIRE_MENTION should default to true")
+	}
+}
+
+func TestLoadClaudeBackend(t *testing.T) {
+	t.Setenv("WORKBENCH_WORKDIR", t.TempDir())
+	t.Setenv("WORKBENCH_ENV_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("WORKBENCH_AGENT", " ClaudeCode ")
+	t.Setenv("CLAUDE_BIN", "/opt/claude")
+	t.Setenv("CLAUDE_MODEL", "sonnet")
+	t.Setenv("CLAUDE_PERMISSION_MODE", "acceptedits")
+	t.Setenv("CLAUDE_ALLOWED_TOOLS", "Bash(git *), Read")
+	t.Setenv("CLAUDE_DISALLOWED_TOOLS", "WebFetch")
+	t.Setenv("AGENT_STARTUP_TIMEOUT", "45s")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.Backend != BackendClaudeCode {
+		t.Fatalf("backend = %q", cfg.Agent.Backend)
+	}
+	cc := cfg.Agent.ClaudeCode
+	if cc.Binary != "/opt/claude" || cc.Model != "sonnet" || cc.PermissionMode != "acceptEdits" {
+		t.Fatalf("claude config = %+v", cc)
+	}
+	if len(cc.AllowedTools) != 2 || cc.AllowedTools[0] != "Bash(git *)" || cc.AllowedTools[1] != "Read" {
+		t.Fatalf("allowed tools = %+v", cc.AllowedTools)
+	}
+	if len(cc.DisallowedTools) != 1 || cc.DisallowedTools[0] != "WebFetch" {
+		t.Fatalf("disallowed tools = %+v", cc.DisallowedTools)
+	}
+	if cfg.Agent.StartupTimeout != 45*time.Second {
+		t.Fatalf("startup timeout = %s", cfg.Agent.StartupTimeout)
+	}
+}
+
+func TestLoadRejectsBadAgentSettings(t *testing.T) {
+	t.Setenv("WORKBENCH_WORKDIR", t.TempDir())
+	t.Setenv("WORKBENCH_ENV_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("WORKBENCH_AGENT", "cursor")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an error for an unknown backend")
+	}
+	t.Setenv("WORKBENCH_AGENT", BackendClaudeCode)
+	t.Setenv("CLAUDE_PERMISSION_MODE", "yolo")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an error for an unknown permission mode")
+	}
+}
+
+func TestLoadStartupTimeoutFallback(t *testing.T) {
+	t.Setenv("WORKBENCH_WORKDIR", t.TempDir())
+	t.Setenv("WORKBENCH_ENV_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("OPENCODE_STARTUP_TIMEOUT", "25s")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.StartupTimeout != 25*time.Second {
+		t.Fatalf("startup timeout = %s", cfg.Agent.StartupTimeout)
 	}
 }
 

@@ -1,0 +1,454 @@
+package claudecode
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
+)
+
+// providerID is the synthetic provider reported for Claude Code. Model IDs in
+// the stream are the actual model names (for example "sonnet" or
+// "deepseek-flash" behind an Anthropic-compatible gateway).
+const providerID = "anthropic"
+
+type rawUsage struct {
+	InputTokens              int64 `json:"input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+}
+
+func (u rawUsage) tokenUsage() agent.TokenUsage {
+	return agent.TokenUsage{
+		Input:  u.InputTokens,
+		Output: u.OutputTokens,
+		Cache: agent.CacheUsage{
+			Read:  u.CacheReadInputTokens,
+			Write: u.CacheCreationInputTokens,
+		},
+	}
+}
+
+type modelUsage struct {
+	InputTokens              int64   `json:"inputTokens"`
+	OutputTokens             int64   `json:"outputTokens"`
+	CacheReadInputTokens     int64   `json:"cacheReadInputTokens"`
+	CacheCreationInputTokens int64   `json:"cacheCreationInputTokens"`
+	ContextWindow            int64   `json:"contextWindow"`
+	CostUSD                  float64 `json:"costUSD"`
+}
+
+// parser turns one Claude Code stream-json line sequence into normalized
+// agent events. A prompt owns one parser; it is not safe for concurrent use.
+//
+// Claude Code emits both partial API events (--include-partial-messages) and
+// complete assistant/user messages. Text is streamed via content_block_delta
+// and finalized on content_block_stop; the complete assistant event is the
+// fallback when no partial events arrived (for example a non-streaming proxy).
+type parser struct {
+	sessionID string
+	initModel string
+	messageID string
+	blocks    map[int]*contentState
+	streamed  map[string]bool // assistant message ID -> text streamed
+	textCount map[string]int  // assistant message ID -> fallback text blocks
+}
+
+type contentState struct {
+	kind string // "text" or "tool_use"
+	text strings.Builder
+}
+
+func newParser(sessionID string) *parser {
+	return &parser{
+		sessionID: sessionID,
+		blocks:    make(map[int]*contentState),
+		streamed:  make(map[string]bool),
+		textCount: make(map[string]int),
+	}
+}
+
+type lineEnvelope struct {
+	Type      string          `json:"type"`
+	Subtype   string          `json:"subtype"`
+	Event     json.RawMessage `json:"event"`
+	Message   json.RawMessage `json:"message"`
+	Model     string          `json:"model"`
+	SessionID string          `json:"session_id"`
+	Result    json.RawMessage `json:"result"`
+}
+
+func (p *parser) handleLine(raw []byte) []agent.Event {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil
+	}
+	var env lineEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil
+	}
+	switch env.Type {
+	case "system":
+		if env.Subtype == "init" && env.Model != "" {
+			p.initModel = env.Model
+		}
+		return nil
+	case "stream_event":
+		return p.handleStreamEvent(env.Event)
+	case "assistant":
+		return p.handleAssistant(env.Message)
+	case "user":
+		return p.handleUser(env.Message)
+	case "result":
+		return p.handleResult(raw)
+	default:
+		return nil
+	}
+}
+
+type apiStreamEvent struct {
+	Type    string `json:"type"`
+	Index   int    `json:"index"`
+	Message *struct {
+		ID    string    `json:"id"`
+		Model string    `json:"model"`
+		Usage *rawUsage `json:"usage"`
+	} `json:"message"`
+	ContentBlock *struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+		Text string `json:"text"`
+	} `json:"content_block"`
+	Delta *struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"delta"`
+}
+
+func (p *parser) handleStreamEvent(raw json.RawMessage) []agent.Event {
+	var ev apiStreamEvent
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return nil
+	}
+	switch ev.Type {
+	case "message_start":
+		if ev.Message != nil {
+			if ev.Message.ID != "" {
+				p.messageID = ev.Message.ID
+			}
+			if ev.Message.Model != "" {
+				p.initModel = ev.Message.Model
+			}
+		}
+		p.blocks = make(map[int]*contentState)
+		return nil
+	case "content_block_start":
+		if ev.ContentBlock == nil {
+			return nil
+		}
+		switch ev.ContentBlock.Type {
+		case "text":
+			p.blocks[ev.Index] = &contentState{kind: "text"}
+			return nil
+		case "tool_use":
+			p.blocks[ev.Index] = &contentState{kind: "tool_use"}
+			return []agent.Event{{
+				Type:               agent.EventToolCalled,
+				SessionID:          p.sessionID,
+				AssistantMessageID: p.messageID,
+				ToolCallID:         ev.ContentBlock.ID,
+				Tool:               ev.ContentBlock.Name,
+			}}
+		default:
+			p.blocks[ev.Index] = &contentState{kind: ev.ContentBlock.Type}
+			return nil
+		}
+	case "content_block_delta":
+		if ev.Delta == nil || ev.Delta.Type != "text_delta" || ev.Delta.Text == "" {
+			return nil
+		}
+		block := p.blocks[ev.Index]
+		if block == nil {
+			block = &contentState{kind: "text"}
+			p.blocks[ev.Index] = block
+		}
+		block.text.WriteString(ev.Delta.Text)
+		if p.messageID != "" {
+			p.streamed[p.messageID] = true
+		}
+		return []agent.Event{{
+			Type:               agent.EventTextDelta,
+			SessionID:          p.sessionID,
+			AssistantMessageID: p.messageID,
+			TextID:             blockTextID(ev.Index),
+			Delta:              ev.Delta.Text,
+		}}
+	case "content_block_stop":
+		block := p.blocks[ev.Index]
+		if block == nil || block.kind != "text" {
+			return nil
+		}
+		text := block.text.String()
+		if text == "" {
+			return nil
+		}
+		return []agent.Event{{
+			Type:               agent.EventText,
+			SessionID:          p.sessionID,
+			AssistantMessageID: p.messageID,
+			TextID:             blockTextID(ev.Index),
+			Text:               text,
+		}}
+	default:
+		return nil
+	}
+}
+
+type assistantMessage struct {
+	ID      string         `json:"id"`
+	Model   string         `json:"model"`
+	Content []contentBlock `json:"content"`
+}
+
+type contentBlock struct {
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
+	ToolUseID string          `json:"tool_use_id"`
+	Content   json.RawMessage `json:"content"`
+	IsError   bool            `json:"is_error"`
+}
+
+func (p *parser) handleAssistant(raw json.RawMessage) []agent.Event {
+	if len(raw) == 0 {
+		return nil
+	}
+	var msg assistantMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return nil
+	}
+	if msg.Model != "" && p.initModel == "" {
+		p.initModel = msg.Model
+	}
+	var events []agent.Event
+	for _, block := range msg.Content {
+		switch block.Type {
+		case "text":
+			if strings.TrimSpace(block.Text) == "" {
+				continue
+			}
+			// Partial stream events already emitted this message's text with
+			// the stream block key; use the complete message only as fallback.
+			if msg.ID != "" && p.streamed[msg.ID] {
+				continue
+			}
+			n := p.textCount[msg.ID]
+			p.textCount[msg.ID] = n + 1
+			events = append(events, agent.Event{
+				Type:               agent.EventText,
+				SessionID:          p.sessionID,
+				AssistantMessageID: msg.ID,
+				TextID:             fmt.Sprintf("fallback:%d", n),
+				Text:               block.Text,
+			})
+		case "tool_use":
+			events = append(events, agent.Event{
+				Type:               agent.EventToolCalled,
+				SessionID:          p.sessionID,
+				AssistantMessageID: msg.ID,
+				ToolCallID:         block.ID,
+				Tool:               block.Name,
+				Text:               rawJSONObject(block.Input),
+			})
+		}
+	}
+	return events
+}
+
+type userMessage struct {
+	Content []contentBlock `json:"content"`
+}
+
+func (p *parser) handleUser(raw json.RawMessage) []agent.Event {
+	if len(raw) == 0 {
+		return nil
+	}
+	var msg userMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return nil
+	}
+	var events []agent.Event
+	for _, block := range msg.Content {
+		if block.Type != "tool_result" {
+			continue
+		}
+		text := toolResultText(block.Content)
+		if block.IsError {
+			events = append(events, agent.Event{
+				Type:       agent.EventToolFailed,
+				SessionID:  p.sessionID,
+				ToolCallID: block.ToolUseID,
+				Error:      text,
+			})
+			continue
+		}
+		events = append(events, agent.Event{
+			Type:       agent.EventToolSuccess,
+			SessionID:  p.sessionID,
+			ToolCallID: block.ToolUseID,
+			Text:       text,
+		})
+	}
+	return events
+}
+
+type resultLine struct {
+	Subtype           string                `json:"subtype"`
+	IsError           bool                  `json:"is_error"`
+	Result            json.RawMessage       `json:"result"`
+	Error             json.RawMessage       `json:"error"`
+	TotalCostUSD      float64               `json:"total_cost_usd"`
+	Usage             *rawUsage             `json:"usage"`
+	ModelUsage        map[string]modelUsage `json:"modelUsage"`
+	PermissionDenials []json.RawMessage     `json:"permission_denials"`
+}
+
+func (p *parser) handleResult(raw []byte) []agent.Event {
+	var rl resultLine
+	if err := json.Unmarshal(raw, &rl); err != nil {
+		return nil
+	}
+	model := resultModel(p.initModel, rl.ModelUsage)
+	contextLimit := int64(0)
+	if mu, ok := rl.ModelUsage[model]; ok {
+		contextLimit = mu.ContextWindow
+	}
+	var tokens agent.TokenUsage
+	if rl.Usage != nil {
+		tokens = rl.Usage.tokenUsage()
+	}
+	var modelRef agent.ModelRef
+	if model != "" {
+		modelRef = agent.ModelRef{ProviderID: providerID, ID: model}
+	}
+	events := []agent.Event{
+		{Type: agent.EventUsage, SessionID: p.sessionID, Cost: rl.TotalCostUSD, Tokens: tokens},
+		{Type: agent.EventStepUsage, SessionID: p.sessionID, Tokens: tokens, Model: modelRef, ContextLimit: contextLimit},
+	}
+	if rl.IsError || (rl.Subtype != "" && rl.Subtype != "success") {
+		events = append(events, agent.Event{Type: agent.EventRunError, SessionID: p.sessionID, Error: resultError(rl)})
+	} else {
+		events = append(events, agent.Event{Type: agent.EventIdle, SessionID: p.sessionID})
+	}
+	return events
+}
+
+// resultModel prefers the model the init event named and falls back to the
+// modelUsage entry with the highest cost (or the first name for determinism).
+func resultModel(initModel string, usage map[string]modelUsage) string {
+	if len(usage) == 0 {
+		return initModel
+	}
+	if initModel != "" {
+		if _, ok := usage[initModel]; ok {
+			return initModel
+		}
+	}
+	names := make([]string, 0, len(usage))
+	for name := range usage {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		ci, cj := usage[names[i]].CostUSD, usage[names[j]].CostUSD
+		if ci != cj {
+			return ci > cj
+		}
+		return names[i] < names[j]
+	})
+	return names[0]
+}
+
+func resultError(rl resultLine) string {
+	if msg := rawText(rl.Result); msg != "" {
+		return msg
+	}
+	if msg := rawText(rl.Error); msg != "" {
+		return msg
+	}
+	if rl.Subtype != "" && rl.Subtype != "success" {
+		return "claude code: " + rl.Subtype
+	}
+	return "claude code reported an error"
+}
+
+func blockTextID(index int) string {
+	return "text:" + fmt.Sprint(index)
+}
+
+func rawJSONObject(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	return string(raw)
+}
+
+func rawText(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Text    string `json:"text"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		if obj.Message != "" {
+			return obj.Message
+		}
+		if obj.Text != "" {
+			return obj.Text
+		}
+	}
+	return string(raw)
+}
+
+// toolResultText flattens a tool_result content value, which the API may send
+// as a plain string or as an array of content blocks.
+func toolResultText(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		var b strings.Builder
+		for _, part := range parts {
+			if part.Text != "" {
+				b.WriteString(part.Text)
+			}
+		}
+		if b.Len() > 0 {
+			return b.String()
+		}
+	}
+	return string(raw)
+}

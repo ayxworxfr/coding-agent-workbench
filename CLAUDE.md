@@ -6,9 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `workbench` is a Go control plane for a remote coding agent. Feishu (WebSocket
 long connection) and Telegram (long polling) are the only inbound channels.
-OpenCode `serve` is the execution kernel; it is a separate process that listens
-on `127.0.0.1:4096` and owns tools, permissions and model calls. The Go process
-never executes model-generated commands itself.
+Claude Code CLI is the default execution kernel; OpenCode `serve` is the optional
+alternative. OpenCode runs as a separate process on `127.0.0.1:4096` that owns
+tools, permissions and model calls; the Claude Code adapter spawns `claude` per
+turn. The Go process never executes model-generated commands itself.
 
 The old Python + Open WebUI + Open Terminal implementation is archived on
 `archive/python-v1` and tagged `python-v1.0.0`. Do not resurrect it.
@@ -51,13 +52,16 @@ packages both binaries plus README/env/systemd/license, publishes via
 flowchart LR
     F["Feishu channel"] --> S["service"]
     T["Telegram channel"] --> S
-    S --> A["opencode agent adapter"]
-    A --> K["opencode serve"]
+    S --> A["agent.Agent port"]
+    A --> O["opencode adapter"]
+    A --> C["claudecode adapter"]
+    O --> K["opencode serve"]
+    C --> CLI["claude CLI subprocess"]
     S --> DB[("SQLite")]
     S --> H["httpapi"]
 ```
 
-- `cmd/workbench/main.go` — config, logging, store, agent client, channel
+- `cmd/workbench/main.go` — config, logging, store, agent factory, channel
   construction, HTTP server, signal handling.
 - `internal/domain` — transport-neutral `Inbound`, structured `Outbound`
   (`Title`/`Tone`/`Text`/`Tools`/`Footer`/`Approval`/`Form`), `Channel`,
@@ -75,12 +79,69 @@ flowchart LR
 - `internal/service` — session mapping, one active run per session, event
   normalization, throttled stream updates, approval and form lifecycles, `/new`, `/stop`,
   `/status`, `/cwd`, `/help`; `buildOutbound` fills the structured sections.
+  It imports only `internal/agent`, never a concrete adapter.
+- `internal/agent` — the `Agent` port, normalized event constants
+  (`EventTextDelta`, `EventIdle`, ...), sentinel errors (`ErrNotFound`,
+  `ErrFormUnsupported`, `ErrUsageUnsupported`, `ErrCompactUnsupported`) and the
+  optional `Bootstrapper` startup hook.
+- `internal/agent/factory` — selects the adapter from `config.Agent.Backend`
+  (`WORKBENCH_AGENT`).
 - `internal/agent/opencode` — HTTP/SSE adapter. `normalize.go` folds
   `message.part.*`, `session.next.*`, `permission.asked` and
   `permission.v2.asked` into `agent.Event`.
+- `internal/agent/claudecode` — Claude Code CLI adapter. `normalize.go` parses
+  stream-json lines into `agent.Event`; `transcript.go` reads Claude's
+  `cost-state` for the usage baseline after a restart.
 - `internal/store` — pure-Go SQLite (`modernc.org/sqlite`), embedded schema.
-- `internal/httpapi` — `/healthz`, `/readyz`, `/api/v1/sessions`,
-  `/api/v1/providers`; spec in `api/openapi.yaml`.
+  `sessions.backend` records which adapter owns `kernel_session_id`.
+- `internal/httpapi` — `/healthz`, `/readyz` (includes `backend`),
+  `/api/v1/sessions`, `/api/v1/providers`; spec in `api/openapi.yaml`.
+
+## Agent adapter contract
+
+`internal/agent.Agent` is the port the service talks to. Both adapters
+implement it; the service must not import an adapter package or switch on
+adapter-specific event strings.
+
+- `Name()` returns the backend identifier (`opencode` or `claudecode`) that is
+  stored in `sessions.backend`, shown by `/status`, logged at startup, and
+  compared during a config switch.
+- `Prompt(ctx, session, text)` starts one turn. `session.ID` is the kernel
+  session ID; `session.Directory` is the session workdir at that moment. Hosted
+  kernels (OpenCode) ignore the directory because the kernel session owns it;
+  CLI kernels (Claude Code) use it as `cmd.Dir`, so the service passes the
+  current `row.Workdir` on every prompt.
+- Events must use the constants in `internal/agent/events.go` and carry the
+  same `SessionID` the service knows. Adapters own translation and identity
+  keys (`AssistantMessageID`/`TextID` for text, `ToolCallID` for tools).
+- `Event.ContextLimit` is an optional hint from a step-usage event: when the
+  model catalog has no context window for the model, the service falls back to
+  this value before computing the title percentage.
+- Capabilities that a kernel lacks return the sentinels: `ErrFormUnsupported`
+  for forms, `ErrUsageUnsupported` for usage, `ErrCompactUnsupported` for
+  compaction. `ErrNotFound` marks a missing kernel resource (OpenCode HTTP 404)
+  and is checked with `agent.IsNotFound` in the service.
+- A kernel that needs a one-time startup step implements `Bootstrapper`; the
+  service calls `Bootstrap` once after `Health` succeeds. OpenCode uses it to
+  install the configured provider key; the service no longer reads
+  `OPENCODE_*` credential settings.
+- `Stream(ctx)` owns the event channel for the process lifetime and closes it
+  after `ctx` ends and all in-flight prompts have stopped.
+
+Kernel selection and switching:
+
+- `WORKBENCH_AGENT` is `claudecode` (default) or `opencode`; `factory.New`
+  builds the adapter (an empty backend also means `claudecode`). Config is
+  nested as `config.Agent{Backend, StartupTimeout, OpenCode, ClaudeCode}`.
+- `sessions.backend` defaults to `claudecode` in the schema; `migrate` adds the
+  column to older databases with default `opencode` because rows created
+  before the column existed are OpenCode sessions. On first use of a session,
+  `Service.syncBackend` compares `row.Backend` with `agent.Name()`; when they
+  differ it clears `kernel_session_id` and updates the row. Chat mapping and
+  workdir survive a backend switch, agent context does not.
+- `Store.ResetRunningRuns(ctx, backend)` only returns stale kernel sessions
+  belonging to the current backend, so switching backends does not abort or
+  misreport the other kernel's sessions.
 
 ## OpenCode contract
 
@@ -164,6 +225,62 @@ tests, and this contract together. Do not add retries for prompt 4xx; surface
 the error to the user. Never expose port 4096 publicly. The kernel has its own
 Basic Auth, but it is still a local trust boundary.
 
+## Claude Code contract
+
+`internal/agent/claudecode` drives the `claude` CLI (verified with v2.1.334).
+Requirements: `claude` on PATH or `CLAUDE_BIN`, authenticated through
+`claude auth login` or `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` (optional
+`ANTHROPIC_BASE_URL`). The child inherits workbench's environment, so `.env`
+values reach it.
+
+- Health: `claude --version` -> trimmed stdout (for example
+  `2.1.334 (Claude Code)`).
+- Create session: generates a UUID locally (`google/uuid`); Claude has no
+  create-without-prompt call.
+- Prompt: spawn `claude --print --output-format stream-json --verbose
+  --include-partial-messages [--model M] [--permission-mode P] [--allowedTools
+  a,b] [--disallowedTools c,d]`, with the prompt on stdin and `cmd.Dir` set to
+  `Session.Directory`. First turn uses `--session-id <uuid>`; when Claude's
+  transcript file exists (`<CLAUDE_CONFIG_DIR or ~/.claude>/projects/*/<uuid>.jsonl`)
+  use `--resume <uuid>`. Do not pass both.
+- stream-json shapes:
+  - `{"type":"system","subtype":"init","session_id","model","claude_code_version"}`
+    supplies the default model name.
+  - `{"type":"stream_event","event":{...}}` wraps API SSE events:
+    `message_start` (message ID/model), `content_block_start` (`text` or
+    `tool_use` with `id`/`name`), `content_block_delta` (`text_delta` streams
+    text; `thinking_delta` and `signature_delta` are ignored),
+    `content_block_stop`.
+  - `{"type":"assistant","message":{"id","content":[...]}}` carries complete
+    blocks: `text` is the fallback when no partial text was streamed; `tool_use`
+    carries the complete `input` JSON.
+  - `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id","content","is_error"}]}}`
+    becomes `EventToolSuccess` or `EventToolFailed`; `content` may be a string
+    or an array of text blocks.
+  - `{"type":"result","subtype","is_error","result","total_cost_usd","usage","modelUsage"}`
+    emits `EventUsage` (cumulative `total_cost_usd`), `EventStepUsage` (this
+    turn's `usage` tokens, `modelUsage` key as the model ID, and
+    `contextWindow` as `ContextLimit`), then `EventIdle` on success or
+    `EventRunError` on error. `usage.output_tokens` already includes thinking
+    tokens, so `Reasoning` stays zero to avoid double counting.
+- Transcript usage: Claude appends `{"type":"cost-state","totalCostUSD":...,
+  "modelUsage":{...}}` after each turn with cumulative totals. `SessionInfo`
+  returns the live counter after a result, otherwise the last `cost-state` from
+  the transcript (used for the per-run baseline after a workbench restart).
+- Abort/stream shutdown kills the whole process group (`Setpgid` + kill
+  `-pgid` on Unix; plain process kill elsewhere) and waits for exit. The
+  terminal event (`EventIdle`/`EventRunError`) is held until stdout EOF,
+  `cmd.Wait`, and removal from the running-prompt map, so a prompt sent right
+  after a final update is not rejected as "already running".
+- Unsupported: interactive permissions (`ResolvePermission` errors), forms
+  (`ErrFormUnsupported`), compaction (`ErrCompactUnsupported`), `Messages`
+  (returns empty). Permission behavior comes from `CLAUDE_PERMISSION_MODE`
+  (default `bypassPermissions`, with a startup warning) plus
+  `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS`.
+- The adapter has no persistent stream: it never emits `EventConnected`, and
+  `Stream` simply closes its event channel after `ctx` ends and all prompt
+  goroutines finish.
+
 ## Behavioral invariants
 
 - `Outbound` is structured on purpose. Keep the assistant answer in `Text`, the
@@ -225,6 +342,16 @@ Basic Auth, but it is still a local trust boundary.
   `/clear` is an alias for `/new`.
 - Session rows are unique on `(platform,user_id,chat_id,thread_id)`;
   `thread_id` is stored as `''` not NULL. Telegram topics are not wired yet.
+- A backend switch is detected per session, not at startup: `sessionFor` calls
+  `syncBackend`, which clears `kernel_session_id` and rewrites `backend` when it
+  differs from `agent.Name()`. Never pass one kernel's session ID to the other
+  adapter, and never abort another backend's stale kernel sessions
+  (`ResetRunningRuns` filters by backend).
+- A CLI adapter must release its running-session entry before emitting the
+  terminal `EventIdle`/`EventRunError`, otherwise an immediate next prompt is
+  rejected as "already running". Terminal events are held until stdout EOF,
+  `cmd.Wait`, and map removal; usage counters and model metadata are flushed
+  before the terminal event is emitted.
 - `run.final` is the single finish guard. `finishRun` clears `sess.run`, closes
   `run.done`, writes `runs.status`, and sends exactly one final update.
 - `flushRun` and `finishRun` share `run.flushMu`; final updates therefore
@@ -298,6 +425,21 @@ Basic Auth, but it is still a local trust boundary.
   `session.compaction.*` lifecycle. `client_v2_test.go` covers the compact
   request path and required `{}` body.
 - `internal/agent` tests cover `TokenUsage.Total`/`CacheRate`.
+- `internal/agent/claudecode` tests run the test binary itself as a fake
+  `claude` (via `GO_FAKE_CLAUDE`/`TestMain`) to cover args (`--session-id` vs
+  `--resume`, model/permission/tools), cwd/stdin wiring, text streaming, tool
+  and tool-result events, error results, abort, process crash stderr, and the
+  "already running" guard. `normalize_test.go` covers stream-json mapping;
+  `transcript_test.go` covers transcript lookup, unsafe IDs and `cost-state`
+  parsing. No network or real Claude Code is required.
+- `internal/config` tests cover `WORKBENCH_AGENT`, Claude settings, permission
+  mode normalization and the startup-timeout fallback.
+- `internal/store` tests cover the `backend` column migration and the
+  backend-scoped `ResetRunningRuns`.
+- `internal/service/integration_test.go` has opt-in real-model tests:
+  `OPENCODE_E2E=1` and `CLAUDE_E2E=1` (the latter exercises two turns, resume,
+  usage and a Write tool call; set `CLAUDE_E2E=1` only where `claude` is
+  authenticated).
 - `internal/render` tests cover labels, icons and JSON tool-argument summaries.
 - `internal/channel/feishu` tests assert card header/sections and
   `adaptMarkdown`; `card_test.go` covers approval buttons, form option rows,
@@ -310,9 +452,12 @@ Basic Auth, but it is still a local trust boundary.
   no-outer-pipe forms), UTF-16 message chunking with balanced tags across code
   fences, the streaming tail, and token redaction.
 - Run `go test -race ./...` before finishing concurrency changes. The test suite
-  must not require network, a bot token or a running OpenCode.
-- If the OpenCode event/endpoint shape changes, update `normalize.go`,
-  `client.go`, the adapter tests, and this contract together.
+  must not require network, a bot token, a running OpenCode or a real Claude
+  Code install (real-model tests are gated by `OPENCODE_E2E` / `CLAUDE_E2E`).
+- If the OpenCode event/endpoint shape changes, update its `normalize.go`,
+  `client.go`, adapter tests, and this contract together. If Claude Code's
+  stream-json shape changes, update `internal/agent/claudecode` and its
+  contract likewise.
 
 ## Skills
 
@@ -367,8 +512,11 @@ index at startup, so restart it after changing skills.
   directory the kernel works in; `/cwd` changes it in SQLite and resets the
   kernel session.
 - systemd units assume `/srv/workbench/workspace`, `/var/lib/workbench`, and
-  `/etc/workbench/env`. `opencode.service` needs `OPENCODE_SERVER_PASSWORD`;
-  `workbench` reads `OPENCODE_PASSWORD` or `OPENCODE_SERVER_PASSWORD`.
+  `/etc/workbench/env`. `workbench.service` does not require `opencode.service`
+  because Claude Code is the default backend; enable `opencode.service` only
+  with `WORKBENCH_AGENT=opencode`. `opencode.service` needs
+  `OPENCODE_SERVER_PASSWORD`; `workbench` reads `OPENCODE_PASSWORD` or
+  `OPENCODE_SERVER_PASSWORD`.
 - Feishu card updates require interactive card messages; the channel sends every
   reply as a Card 2.0 message so `PATCH` remains valid.
 - Feishu long connection and Telegram polling need outbound access only. A
@@ -376,6 +524,18 @@ index at startup, so restart it after changing skills.
   Telegram channel.
 - The pinned OpenCode release is `v2.4.4`; `scripts/fetch-opencode.sh` verifies
   `SHA256SUMS`. Do not replace it with an unverified download.
+- Claude Code backend (`WORKBENCH_AGENT=claudecode`, the default) requires the
+  `claude` binary and auth (`~/.claude` login or `ANTHROPIC_API_KEY` /
+  `ANTHROPIC_AUTH_TOKEN`) for the workbench user; `opencode.service` is not
+  needed. Default permission mode is
+  `bypassPermissions` (startup logs a warning); prefer `acceptEdits`/`dontAsk`/
+  `plan` plus tool allow/deny lists on shared hosts. The container image ships
+  only OpenCode; `docker/entrypoint.sh` skips starting `opencode serve` (and no
+  longer requires `OPENCODE_SERVER_PASSWORD`) when the backend is `claudecode`,
+  so a custom image/mount can provide `claude` and its credentials. Because the
+  stock image ships only OpenCode, set `WORKBENCH_AGENT=opencode` when running
+  it unchanged; the Dockerfile pre-creates a workbench-owned
+  `/home/workbench/.claude` so Claude Code can write transcripts and config.
 - The Docker image runs both processes in one container: `docker/entrypoint.sh`
   starts `opencode serve` on loopback and `workbench` in the foreground, and
   forwards TERM to both. `WORKBENCH_LISTEN` defaults to `0.0.0.0:8090` inside

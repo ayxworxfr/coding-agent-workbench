@@ -2,7 +2,7 @@
 
 用飞书或 Telegram 远程指挥一个能读写文件、执行命令的编码 Agent。
 
-控制面是 Go 单二进制，执行内核是 [OpenCode](https://github.com/anomalyco/opencode) `serve`。两者同机旁挂：控制面只监听本机 HTTP，内核只监听 `127.0.0.1:4096`，手机端通过两条出站长连接接入，不需要公网域名、证书或端口映射。
+控制面是 Go 单二进制，执行内核可选 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI（默认）或 [OpenCode](https://github.com/anomalyco/opencode) `serve`，由 `WORKBENCH_AGENT` 配置切换。OpenCode 模式下两者同机旁挂：控制面只监听本机 HTTP，内核只监听 `127.0.0.1:4096`；Claude Code 模式下控制面按轮启动 `claude` 子进程并解析 stream-json。手机端都通过出站长连接接入，不需要公网域名、证书或端口映射。
 
 > `main` 是 Go 重写版本。旧的 Python + Open WebUI + Open Terminal 实现归档在 `archive/python-v1` 分支和 `python-v1.0.0` tag。
 
@@ -14,53 +14,58 @@
 flowchart LR
     F["飞书 App"] -->|WebSocket 长连接| W["workbench<br/>Go 单二进制"]
     T["Telegram"] -->|getUpdates 长轮询| W
-    W -->|HTTP + SSE<br/>127.0.0.1:4096| O["opencode serve<br/>编码内核"]
-    O -->|HTTPS| D["DeepSeek / OpenAI 兼容模型"]
+    W -->|"WORKBENCH_AGENT=opencode<br/>HTTP + SSE"| O["opencode serve<br/>127.0.0.1:4096"]
+    W -->|"WORKBENCH_AGENT=claudecode<br/>子进程 stream-json"| C["claude CLI<br/>Claude Code"]
+    O -->|HTTPS| D["DeepSeek / Anthropic 兼容模型"]
+    C -->|HTTPS| D
     W --> S[("SQLite<br/>会话 / 任务 / 审批 / 去重")]
     W -->|/healthz + REST| A["本地观测 / 后续 Web"]
 ```
 
 - `internal/channel/feishu`：飞书官方 Go SDK，长连接收事件，Card 2.0 状态标题、分区正文、工具活动与审批按钮。
 - `internal/channel/telegram`：Telegram Bot API 长轮询，Markdown→HTML 渲染、`editMessageText` 流式更新与内联键盘。
-- `internal/service`：会话映射、单轮串行、事件归一、流式节流、审批生命周期，输出结构化 `Outbound`。
+- `internal/service`：会话映射、单轮串行、事件归一、流式节流、审批生命周期，输出结构化 `Outbound`。只依赖 `internal/agent` 端口，不感知具体内核。
 - `internal/render`：两个渠道共用的工具名称、状态图标、工具参数摘要和 Markdown 扫描规则。
+- `internal/agent`：内核接口 `Agent`、归一化事件常量、`Bootstrapper` 可选启动阶段。
+- `internal/agent/factory`：按 `WORKBENCH_AGENT` 构造 OpenCode 或 Claude Code 适配器。
 - `internal/agent/opencode`：OpenCode HTTP/SSE 适配器，同时兼容 1.x 的 `permission.asked` 和 2.x 的 `permission.v2.asked`。
-- `internal/store`：纯 Go SQLite（`modernc.org/sqlite`），无 CGO。
+- `internal/agent/claudecode`：Claude Code CLI 适配器，按轮拉取 stream-json，支持会话恢复、工具活动、用量和中止。
+- `internal/store`：纯 Go SQLite（`modernc.org/sqlite`），无 CGO；会话记录当前内核后端，切换后端时自动重置内核会话。
 - `internal/httpapi`：`/healthz`、`/readyz` 和只读会话/模型接口，为后续 Web 页面预留。
 
 ## 能力
 
 - 飞书和 Telegram 双入口，各自独立会话，互不串上下文。
 - 流式文本；按状态显示标题（执行中 / 已完成 / 失败 / 超时 / 已停止），飞书用不同卡片颜色区分。
-- 标题同时显示模型、上下文占用和会话累计花费；页脚显示上下文 token、缓存命中率、本轮花费和用时。数据来自 OpenCode 的模型列表、`session.usage.updated` 和 `session.step.ended`；未知指标自动省略，免费模型显示“免费”。例如：`✅ DeepSeek Flash · 2% · 会话 $0.024`，页脚 `上下文 19K/1M · 缓存 88% · 本轮 $0.001 · 用时 1m23s`。
+- 标题同时显示模型、上下文占用和会话累计花费；页脚显示上下文 token、缓存命中率、本轮花费和用时。OpenCode 的数据来自模型列表、`session.usage.updated` 和 `session.step.ended`；Claude Code 的数据来自 `result` 事件和 `modelUsage`。未知指标自动省略，免费模型显示“免费”。例如：`✅ DeepSeek Flash · 2% · 会话 $0.024`，页脚 `上下文 19K/1M · 缓存 88% · 本轮 $0.001 · 用时 1m23s`。
 - 正文、工具调用、审批、用时按区域分开；工具调用显示中文名称、关键参数和状态图标，最多展示最近 6 条。
 - 飞书 Markdown 适配：`---` 转 `<hr>`、标题补空格、任务列表转 ☑/☐、表格前后留空、流式未闭合代码块自动收口；Telegram 把 Markdown 转成 HTML，代码块、链接和任务列表都能正常显示，表格转成表头加列表行。
-- 工具审批：允许一次 / 总是允许 / 拒绝；超时自动拒绝。是否弹出审批由 OpenCode 的权限规则决定；默认 `build` agent 允许大多数工具，需要更严格时在 OpenCode 侧配置 `permissions`。
-- `/stop` 中断当前轮，`/new` 或 `/clear` 重置内核会话，`/compact` 把当前上下文压缩成摘要，`/cwd` 切换工作目录。压缩期间不会接受新任务，完成或失败都会单独通知。
+- 工具审批（OpenCode）：允许一次 / 总是允许 / 拒绝；超时自动拒绝。是否弹出审批由 OpenCode 的权限规则决定；默认 `build` agent 允许大多数工具，需要更严格时在 OpenCode 侧配置 `permissions`。Claude Code 暂不支持交互审批，权限由 `CLAUDE_PERMISSION_MODE` 与工具白/黑名单控制。
+- `/stop` 中断当前轮（Claude Code 会终止整个进程组），`/new` 或 `/clear` 重置内核会话，`/compact` 把当前上下文压缩成摘要（OpenCode），`/cwd` 切换工作目录。压缩期间不会接受新任务，完成或失败都会单独通知。
 - 重启后把未完成任务标记为 aborted，不伪造“仍在运行”。
 - 事件去重持久化到 SQLite，长连接重投不会重复执行。
 - 跨平台构建：Linux / macOS / Windows × amd64 / arm64。
-- GitHub Actions 自动测试、打包 workbench + 匹配平台的 OpenCode 二进制，并构建容器镜像。
+- GitHub Actions 自动测试、打包 workbench + 匹配平台的 OpenCode 二进制，并构建容器镜像（Claude Code 模式需要宿主机另行安装 `claude`）。
 
 ## 快速开始
 
-依赖：Go 1.26+、OpenCode `v2.4.4`、一个模型供应商的 API Key。
+默认执行内核是 Claude Code CLI。依赖：Go 1.26+、本机 `claude` CLI 2.x（已登录或配置了 `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`）、一个模型供应商的 API Key。
 
 ```bash
-# 1. 下载当前平台的 OpenCode 到 ./bin（校验 SHA256）
-make opencode
+# 1. 确认 Claude Code 可用并已登录
+claude --version
+claude auth status
 
 # 2. 配置
 cp .env.example .env
 chmod 600 .env
 $EDITOR .env
 
-# 3. 启动内核（另开一个终端；读取 .env 里的 OPENCODE_SERVER_PASSWORD）
-make opencode-serve
-
-# 4. 启动控制面
+# 3. 启动控制面（默认 WORKBENCH_AGENT=claudecode，不需要 opencode serve）
 make run
 ```
+
+想改用 OpenCode 作为内核：在 `.env` 写入 `WORKBENCH_AGENT=opencode`，下载 OpenCode `v2.4.4`，另开终端启动 `make opencode-serve`，再 `make run`。详见[Claude Code 与配置切换](#claude-code-与配置切换)。
 
 看到 `kernel ready`、`http api listening`、`channel starting` 后，在飞书或 Telegram 给机器人发消息。
 
@@ -83,6 +88,8 @@ curl -s http://127.0.0.1:8090/readyz
 | `WORKBENCH_STREAM_INTERVAL` | 流式刷新间隔，默认 `1500ms` |
 | `WORKBENCH_APPROVAL_TIMEOUT` | 审批超时，默认 `10m` |
 | `WORKBENCH_RUN_TIMEOUT` | 单轮超时，默认 `30m` |
+| `WORKBENCH_AGENT` | 执行内核：`claudecode`（默认）或 `opencode` |
+| `AGENT_STARTUP_TIMEOUT` | 启动时等待内核就绪的超时，默认 `60s`；未设置时回退 `OPENCODE_STARTUP_TIMEOUT` |
 | `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书企业自建应用 |
 | `FEISHU_ALLOWED_OPEN_IDS` | 允许的飞书用户 `open_id`，逗号分隔 |
 | `FEISHU_REQUIRE_MENTION` | 群聊里是否必须 @机器人，默认 `true` |
@@ -94,16 +101,22 @@ curl -s http://127.0.0.1:8090/readyz
 | `OPENCODE_MODEL` | `provider/model` 或只写模型名；留空用内核默认 |
 | `OPENCODE_AUTH_PROVIDER` | 启动时写入 Key 的供应商，默认 `deepseek` |
 | `OPENCODE_API_KEY` | 供应商 Key；留空回退 `DEEPSEEK_API_KEY` |
+| `CLAUDE_BIN` | `claude` 可执行文件，默认从 `PATH` 查找 `claude` |
+| `CLAUDE_MODEL` | 传给 `claude --model`；留空使用 Claude Code 自己的默认模型 |
+| `CLAUDE_PERMISSION_MODE` | `bypassPermissions`（默认）、`acceptEdits`、`auto`、`manual`、`dontAsk`、`plan` |
+| `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS` | 传给 `--allowedTools` / `--disallowedTools`，逗号分隔，如 `Bash(git *),Read,Edit` |
 
 白名单为空时拒绝所有人，并回复对方的 ID，方便首次接入。生产环境不要留空运行。
 
 ## Docker
 
-镜像内同时包含 workbench 和匹配架构的 OpenCode 内核，不需要再装 Go、OpenCode 或 systemd。
+镜像内同时包含 workbench 和匹配架构的 OpenCode 内核，不需要再装 Go、OpenCode 或 systemd。镜像默认只带 OpenCode，使用仓库内置镜像时请在 `.env` 中设置 `WORKBENCH_AGENT=opencode`；Claude Code 模式需要另行提供 `claude` 二进制和登录态或 API 凭据。
 
 ```bash
 cp .env.example .env
 chmod 600 .env
+# 内置镜像只包含 OpenCode，先切到 opencode 后端
+sed -i.bak 's/^WORKBENCH_AGENT=.*/WORKBENCH_AGENT=opencode/' .env
 $EDITOR .env
 
 # 构建并后台启动（首次会下载 OpenCode，之后复用 docker/opencode 缓存）
@@ -214,7 +227,7 @@ Telegram 的编辑接口有频率限制，控制面默认 1.5 秒合并一次更
 | `/clear` | 同 `/new`，清空当前上下文 |
 | `/compact` | 压缩当前会话上下文（保留摘要），完成后单独通知 |
 | `/stop` | 中断当前轮 |
-| `/status` | 查看会话 ID、内核会话、工作目录、任务状态 |
+| `/status` | 查看会话 ID、当前后端、内核会话、工作目录、任务状态 |
 | `/cwd /absolute/path` | 切换工作目录并新建内核会话 |
 | `/help` | 帮助 |
 
@@ -224,9 +237,9 @@ Telegram 的编辑接口有频率限制，控制面默认 1.5 秒合并一次更
 
 控制面启动时会：
 
-1. 轮询 `GET /global/health`，超过 `OPENCODE_STARTUP_TIMEOUT` 失败退出。
-2. 如果配置了 `OPENCODE_API_KEY`，调用 `PUT /auth/{provider}` 写入供应商凭据。
-3. 连接 `GET /global/event`，断线指数退避重连；重连后拉取一次会话消息补齐文本。
+1. 轮询内核健康检查（2.x 用 `GET /api/info`，1.x 用 `GET /global/health`），超过 `AGENT_STARTUP_TIMEOUT`（或旧变量 `OPENCODE_STARTUP_TIMEOUT`）失败退出。
+2. 如果配置了 `OPENCODE_API_KEY`，调用适配器写入供应商凭据（2.x `POST /api/credential`，1.x `PUT /auth/{provider}`）。
+3. 连接事件流（2.x `GET /api/event`，1.x `GET /global/event`），断线指数退避重连；重连后拉取一次会话消息补齐文本。
 
 适配器启动时会探测内核版本：
 
@@ -245,12 +258,57 @@ OPENCODE_MODEL=deepseek/deepseek-flash
 `OPENCODE_MODEL` 留空时使用内核当前默认模型；`make run` 启动后可通过
 `GET /api/v1/providers` 查看可用模型。
 
+## Claude Code 与配置切换
+
+`WORKBENCH_AGENT` 是内核选择开关：
+
+```dotenv
+# 默认，使用本机 Claude Code CLI
+WORKBENCH_AGENT=claudecode
+
+# 或连接 opencode serve
+WORKBENCH_AGENT=opencode
+```
+
+切换后重启 workbench 即可。每个会话在 SQLite 里记录 `backend`；启动时如果发现记录的后端和当前配置不同，会自动清空 `kernel_session_id` 和用量统计（聊天映射和工作目录保留），下一条消息在新后端里新建会话，不会把 OpenCode 的会话 ID 误传给 Claude Code。`/status` 会显示当前后端。
+
+前置条件：
+
+- 本机有 Claude Code CLI 2.x（`claude --version`；也可以用 `CLAUDE_BIN` 指定路径）。
+- 已通过 `claude auth login` 登录，或者给进程提供 `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`。需要兼容网关时再设置 `ANTHROPIC_BASE_URL`。workbench 会把环境变量原样传给子进程，因此这些变量也可以写进 `.env`（不要提交）。
+- 该模式下不需要启动 `opencode serve`，也不需要 `OPENCODE_*` 变量。
+
+每一轮的控制面行为：
+
+1. 第一次对某会话发消息时用 `--session-id <uuid>` 新建 Claude Code 会话；之后检测到 transcript 存在，改用 `--resume <uuid>` 续接上下文。
+2. 以会话工作目录作为 `cmd.Dir`，通过 stdin 传入任务文本，启动 `claude --print --output-format stream-json --verbose --include-partial-messages`。
+3. 解析 stream-json：`stream_event` 里的文本增量/完整块变成流式回答，`assistant` / `user` 里的 `tool_use` / `tool_result` 变成工具区，`result` 里的 `total_cost_usd`、`usage`、`modelUsage.contextWindow` 变成标题和页脚的模型、上下文、本轮花费与缓存命中率。
+4. `/stop`、超时和进程退出会终止整个进程组；workbench 重启后，下一轮开始前会从 transcript 最后一条 `cost-state` 恢复累计花费基线。
+
+配置示例：
+
+```dotenv
+WORKBENCH_AGENT=claudecode
+CLAUDE_MODEL=sonnet
+CLAUDE_PERMISSION_MODE=acceptEdits
+CLAUDE_ALLOWED_TOOLS=Bash(git *),Read,Edit,Write
+CLAUDE_DISALLOWED_TOOLS=WebFetch,WebSearch
+```
+
+权限与限制：
+
+- Claude Code 不支持 workbench 的交互审批和表单；`ResolvePermission`/表单接口会明确返回未支持。权限由 `CLAUDE_PERMISSION_MODE` 与 `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS` 控制。
+- 默认 `CLAUDE_PERMISSION_MODE=bypassPermissions`，和 OpenCode 默认 `build` agent 的宽松行为接近，但意味着**所有工具调用自动放行**。需要更严格时改成 `acceptEdits`、`auto`、`dontAsk`、`manual` 或 `plan`；启动日志会为默认模式打印警告。
+- `/compact` 在 Claude Code 下不可用（没有等价的无头命令），提示用 `/clear` 开新会话；Claude Code 自身也会在长上下文时自动压缩。
+- 每次调用都会创建 `claude` 子进程，首次启动比 HTTP 内核慢一点；`/readyz` 的 `kernel_version` 来自 `claude --version`，`backend` 为 `claudecode`。
+- 容器镜像默认只打包 OpenCode；Claude Code 模式建议在宿主机或用自定义镜像提供 `claude` 与登录态。
+
 ## VS Code
 
 仓库自带 `.vscode`，用 VS Code 打开仓库根目录即可：
 
 - 推荐扩展：Go、Makefile Tools、YAML、GitHub Actions、EditorConfig。
-- `F5` 选择 **Workbench: debug**，会用 `.env` 启动控制面（先 `make opencode-serve` 把内核跑起来）。
+- `F5` 选择 **Workbench: debug**，会用 `.env` 启动控制面；`WORKBENCH_AGENT=opencode` 时先 `make opencode-serve`。
 - **Workbench: test current package** 调试当前包的测试；**Workbench: test service E2E** 需要内核已启动，会真实调用一次模型。
 - `Cmd+Shift+P` → **Tasks: Run Task**：`build`、`test`、`test-race`、`lint`、`run`、`opencode: serve`。
 
@@ -258,7 +316,7 @@ OPENCODE_MODEL=deepseek/deepseek-flash
 
 ## 部署
 
-服务器上建议两个 systemd unit：
+服务器默认使用 Claude Code 后端时只需要 workbench unit；使用 OpenCode 后端时再启用 `opencode.service`。
 
 ```bash
 sudo useradd --system --create-home --home-dir /srv/workbench workbench
@@ -268,12 +326,13 @@ sudo install -d -o workbench -g workbench /srv/workbench/workspace /var/lib/work
 sudo install -m 0600 deploy/workbench.env.example /etc/workbench/env
 sudo install -m 0644 deploy/systemd/opencode.service deploy/systemd/workbench.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now opencode workbench
+sudo systemctl enable --now workbench
+# 使用 OpenCode 后端时再启用：sudo systemctl enable --now opencode
 ```
 
 unit 里已经设置 `Restart=always`、`NoNewPrivileges=true`、`ProtectSystem=strict`，
 只允许写 `/srv/workbench` 和 `/var/lib/workbench`。`opencode` 只监听 `127.0.0.1:4096`，
-`workbench` 的 HTTP 也只监听本机。
+`workbench` 的 HTTP 也只监听本机。Claude Code 模式需要 `claude` 位于 workbench 用户可执行的路径（可用 `CLAUDE_BIN` 指定）并能读写 `~/.claude`。
 
 ## 构建与发布
 
@@ -311,7 +370,8 @@ GET /api/v1/providers
 
 ## 排障
 
-- **`kernel did not become ready`**：确认 `opencode serve --hostname 127.0.0.1 --port 4096` 已启动，`OPENCODE_BASE_URL` 一致；如果设置了 Basic Auth，确认 `OPENCODE_PASSWORD` 与内核的 `OPENCODE_SERVER_PASSWORD` 相同。
+- **`kernel did not become ready`**：OpenCode 后端确认 `opencode serve --hostname 127.0.0.1 --port 4096` 已启动、`OPENCODE_BASE_URL` 一致、Basic Auth 密码匹配；Claude Code 后端确认 `claude --version` 能在 workbench 用户下执行，必要时用 `CLAUDE_BIN` 指定绝对路径。
+- **Claude Code 提示“提交任务失败”或工具被拒绝**：任务是否真的执行看最终消息里的 `claude 执行失败` / `未返回结果就退出` 和 stderr；鉴权失败请检查 `ANTHROPIC_API_KEY` 或 `claude auth status`；工具返回 permission denied 说明当前权限模式不允许，调整 `CLAUDE_PERMISSION_MODE` 或 `CLAUDE_ALLOWED_TOOLS`。
 - **飞书没反应**：看日志是否有 `feishu websocket ready`；确认应用版本已发布、事件订阅是长连接、机器人被拉进群；确认发送者在白名单。
 - **Telegram 一直 401/409**：token 错误，或同一个 bot 还有另一个进程在 `getUpdates`。同一 token 只能有一个长轮询消费者。
 - **Telegram 连接 EOF/超时**：需要出站代理。确认 `HTTPS_PROXY` 对 workbench 进程可见（`make run` 会读取 `.env`）；日志里的 `telegram connect failed; retrying` 不会影响飞书。
@@ -327,3 +387,4 @@ GET /api/v1/providers
 - `.env` / `/etc/workbench/env` 权限保持 `600`，不要提交。
 - Agent 以内核进程用户运行，能读写 `WORKBENCH_WORKDIR`；不要指向 `/` 或包含密钥的目录。
 - 审批超时默认拒绝，避免内核无限等待。
+- Claude Code 默认 `CLAUDE_PERMISSION_MODE=bypassPermissions`，所有工具调用自动放行且不支持交互审批；在多人或高权限主机上建议改为 `acceptEdits`/`dontAsk`/`plan`，并限制 `CLAUDE_ALLOWED_TOOLS`。

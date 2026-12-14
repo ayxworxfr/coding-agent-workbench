@@ -26,6 +26,8 @@ type Config struct {
 	Password       string
 	Provider       string
 	Model          string
+	AuthProvider   string
+	APIKey         string
 	RequestTimeout time.Duration
 	Logger         *slog.Logger
 }
@@ -36,19 +38,28 @@ const (
 	modeV2
 )
 
+var (
+	_ agent.Agent        = (*Client)(nil)
+	_ agent.Bootstrapper = (*Client)(nil)
+)
+
 type Client struct {
-	baseURL  string
-	username string
-	password string
-	provider string
-	model    string
-	http     *http.Client
-	stream   *http.Client
-	log      *slog.Logger
-	mode     atomic.Int32
+	baseURL      string
+	username     string
+	password     string
+	provider     string
+	model        string
+	authProvider string
+	apiKey       string
+	http         *http.Client
+	stream       *http.Client
+	log          *slog.Logger
+	mode         atomic.Int32
 }
 
 func (c *Client) isV2() bool { return c.mode.Load() == modeV2 }
+
+func (c *Client) Name() string { return "opencode" }
 
 func New(cfg Config) *Client {
 	timeout := cfg.RequestTimeout
@@ -60,12 +71,14 @@ func New(cfg Config) *Client {
 		log = slog.Default()
 	}
 	return &Client{
-		baseURL:  strings.TrimRight(cfg.BaseURL, "/"),
-		username: cfg.Username,
-		password: cfg.Password,
-		provider: cfg.Provider,
-		model:    cfg.Model,
-		http:     &http.Client{Timeout: timeout},
+		baseURL:      strings.TrimRight(cfg.BaseURL, "/"),
+		username:     cfg.Username,
+		password:     cfg.Password,
+		provider:     cfg.Provider,
+		model:        cfg.Model,
+		authProvider: cfg.AuthProvider,
+		apiKey:       cfg.APIKey,
+		http:         &http.Client{Timeout: timeout},
 		stream: &http.Client{
 			// SSE connections are long-lived; the request context owns the
 			// lifetime. A header timeout still catches a hung handshake.
@@ -90,14 +103,16 @@ func (e *httpError) Error() string {
 	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Method, e.URL, e.Status, body)
 }
 
-func isNotFound(err error) bool {
-	var he *httpError
-	return errors.As(err, &he) && he.Status == http.StatusNotFound
+// Unwrap lets callers classify a 404 with errors.Is(err, agent.ErrNotFound)
+// without depending on this package.
+func (e *httpError) Unwrap() error {
+	if e.Status == http.StatusNotFound {
+		return agent.ErrNotFound
+	}
+	return nil
 }
 
-// IsNotFound reports whether the kernel rejected a request because the
-// addressed resource (a permission request, usually) is already gone.
-func IsNotFound(err error) bool { return isNotFound(err) }
+func isNotFound(err error) bool { return agent.IsNotFound(err) }
 
 func isConflict(err error) bool {
 	var he *httpError
@@ -281,7 +296,8 @@ type promptRequest struct {
 	Model *promptModel `json:"model,omitempty"`
 }
 
-func (c *Client) Prompt(ctx context.Context, sessionID, text string) error {
+func (c *Client) Prompt(ctx context.Context, session agent.Session, text string) error {
+	sessionID := session.ID
 	escaped := url.PathEscape(sessionID)
 	if c.isV2() {
 		path := "/api/session/" + escaped + "/prompt"
@@ -592,6 +608,20 @@ func isFreeCost(cost []modelCost) bool {
 		}
 	}
 	return true
+}
+
+// Bootstrap installs the configured provider key into the kernel once. It
+// implements agent.Bootstrapper so the service does not need OpenCode-specific
+// credential settings.
+func (c *Client) Bootstrap(ctx context.Context) error {
+	if c.authProvider == "" || c.apiKey == "" {
+		return nil
+	}
+	if err := c.SetAuth(ctx, c.authProvider, c.apiKey); err != nil {
+		return fmt.Errorf("install %s credentials: %w", c.authProvider, err)
+	}
+	c.log.Info("kernel credentials installed", "provider", c.authProvider)
+	return nil
 }
 
 func (c *Client) SetAuth(ctx context.Context, providerID, apiKey string) error {

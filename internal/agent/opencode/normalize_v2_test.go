@@ -1,6 +1,10 @@
 package opencode
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
+)
 
 func TestNormalizeV2ConnectedIsDropped(t *testing.T) {
 	raw := []byte(`{"id":"evt_1","type":"server.connected","data":{"stream":"x"}}`)
@@ -12,7 +16,7 @@ func TestNormalizeV2ConnectedIsDropped(t *testing.T) {
 func TestNormalizeV2Text(t *testing.T) {
 	raw := []byte(`{"id":"evt_2","type":"session.text.delta","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","ordinal":0,"delta":"OK"}}`)
 	ev, ok := normalizeEvent(raw)
-	if !ok || ev.Type != EventTextDelta || ev.Delta != "OK" || ev.SessionID != "ses_1" {
+	if !ok || ev.Type != agent.EventTextDelta || ev.Delta != "OK" || ev.SessionID != "ses_1" {
 		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
 	}
 	if ev.AssistantMessageID != "msg_1" || ev.TextID != "text:0" {
@@ -20,7 +24,7 @@ func TestNormalizeV2Text(t *testing.T) {
 	}
 	ended := []byte(`{"id":"evt_2b","type":"session.text.ended","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","ordinal":1,"text":"done"}}`)
 	ev, ok = normalizeEvent(ended)
-	if !ok || ev.Type != EventText || ev.Text != "done" || ev.TextID != "text:1" {
+	if !ok || ev.Type != agent.EventText || ev.Text != "done" || ev.TextID != "text:1" {
 		t.Fatalf("unexpected ended event: %+v ok=%v", ev, ok)
 	}
 }
@@ -28,17 +32,17 @@ func TestNormalizeV2Text(t *testing.T) {
 func TestNormalizeV2Tool(t *testing.T) {
 	started := []byte(`{"id":"evt_3","type":"session.tool.input.started","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","id":"call_1","name":"shell"}}`)
 	ev, ok := normalizeEvent(started)
-	if !ok || ev.Type != EventToolCalled || ev.Tool != "shell" || ev.ToolCallID != "call_1" {
+	if !ok || ev.Type != agent.EventToolCalled || ev.Tool != "shell" || ev.ToolCallID != "call_1" {
 		t.Fatalf("unexpected started event: %+v ok=%v", ev, ok)
 	}
 	called := []byte(`{"id":"evt_4","type":"session.tool.called","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","id":"call_1","input":{"command":"echo hi"},"executed":false}}`)
 	ev, ok = normalizeEvent(called)
-	if !ok || ev.Type != EventToolCalled || ev.ToolCallID != "call_1" || ev.Text == "" {
+	if !ok || ev.Type != agent.EventToolCalled || ev.ToolCallID != "call_1" || ev.Text == "" {
 		t.Fatalf("unexpected called event: %+v ok=%v", ev, ok)
 	}
 	success := []byte(`{"id":"evt_5","type":"session.tool.success","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","id":"call_1","content":[{"type":"text","text":"hi\n"}],"executed":false}}`)
 	ev, ok = normalizeEvent(success)
-	if !ok || ev.Type != EventToolSuccess || ev.Text != "hi\n" {
+	if !ok || ev.Type != agent.EventToolSuccess || ev.Text != "hi\n" {
 		t.Fatalf("unexpected success event: %+v ok=%v", ev, ok)
 	}
 }
@@ -46,7 +50,7 @@ func TestNormalizeV2Tool(t *testing.T) {
 func TestNormalizeV2PermissionAndExecution(t *testing.T) {
 	perm := []byte(`{"id":"evt_6","type":"permission.asked","data":{"id":"per_1","sessionID":"ses_1","action":"read","resources":[".env"],"message":"read .env"}}`)
 	ev, ok := normalizeEvent(perm)
-	if !ok || ev.Type != EventPermission || ev.Permission == nil {
+	if !ok || ev.Type != agent.EventPermission || ev.Permission == nil {
 		t.Fatalf("unexpected permission event: %+v ok=%v", ev, ok)
 	}
 	if !ev.Permission.V2 || ev.Permission.Tool != "read" || len(ev.Permission.Patterns) != 1 {
@@ -54,7 +58,7 @@ func TestNormalizeV2PermissionAndExecution(t *testing.T) {
 	}
 	done := []byte(`{"id":"evt_7","type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}`)
 	ev, ok = normalizeEvent(done)
-	if !ok || ev.Type != EventIdle || ev.SessionID != "ses_1" {
+	if !ok || ev.Type != agent.EventIdle || ev.SessionID != "ses_1" {
 		t.Fatalf("unexpected execution event: %+v ok=%v", ev, ok)
 	}
 }
@@ -62,22 +66,22 @@ func TestNormalizeV2PermissionAndExecution(t *testing.T) {
 func TestNormalizeV2Compaction(t *testing.T) {
 	started := []byte(`{"id":"evt_c1","type":"session.compaction.started","data":{"sessionID":"ses_1","reason":"manual","inputID":"msg_1"}}`)
 	ev, ok := normalizeEvent(started)
-	if !ok || ev.Type != EventCompactionStarted || ev.SessionID != "ses_1" || ev.Status != "manual" {
+	if !ok || ev.Type != agent.EventCompactionStarted || ev.SessionID != "ses_1" || ev.Status != "manual" {
 		t.Fatalf("unexpected started event: %+v ok=%v", ev, ok)
 	}
 	ended := []byte(`{"id":"evt_c2","type":"session.compaction.ended","data":{"sessionID":"ses_1","reason":"manual","cost":0.0001,"tokens":{"input":10,"output":2,"reasoning":0,"cache":{"read":3,"write":0}}}}`)
 	ev, ok = normalizeEvent(ended)
-	if !ok || ev.Type != EventCompactionEnded || ev.SessionID != "ses_1" || ev.Cost != 0.0001 || ev.Tokens.Input != 10 || ev.Tokens.Cache.Read != 3 {
+	if !ok || ev.Type != agent.EventCompactionEnded || ev.SessionID != "ses_1" || ev.Cost != 0.0001 || ev.Tokens.Input != 10 || ev.Tokens.Cache.Read != 3 {
 		t.Fatalf("unexpected ended event: %+v ok=%v", ev, ok)
 	}
 	failed := []byte(`{"id":"evt_c3","type":"session.compaction.failed","data":{"sessionID":"ses_1","reason":"manual","error":{"type":"compaction.unavailable","message":"Nothing to compact yet"}}}`)
 	ev, ok = normalizeEvent(failed)
-	if !ok || ev.Type != EventCompactionFailed || ev.Error != "Nothing to compact yet" {
+	if !ok || ev.Type != agent.EventCompactionFailed || ev.Error != "Nothing to compact yet" {
 		t.Fatalf("unexpected failed event: %+v ok=%v", ev, ok)
 	}
 	done := []byte(`{"id":"evt_c4","type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}`)
 	ev, ok = normalizeEvent(done)
-	if !ok || ev.Type != EventIdle || ev.Status != "execution.succeeded" {
+	if !ok || ev.Type != agent.EventIdle || ev.Status != "execution.succeeded" {
 		t.Fatalf("execution idle marker = %+v ok=%v", ev, ok)
 	}
 }
@@ -85,7 +89,7 @@ func TestNormalizeV2Compaction(t *testing.T) {
 func TestNormalizeV2Form(t *testing.T) {
 	raw := []byte(`{"id":"evt_9","type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"Web Search","metadata":{"kind":"websearch.provider"},"fields":[{"key":"choice","description":"Allow OpenCode to search the web?","type":"string","required":true,"custom":false,"options":[{"value":"allow","label":"Allow"},{"value":"disable","label":"Disable"}]}]}}}`)
 	ev, ok := normalizeEvent(raw)
-	if !ok || ev.Type != EventQuestion || ev.ID != "frm_1" || ev.SessionID != "ses_1" {
+	if !ok || ev.Type != agent.EventQuestion || ev.ID != "frm_1" || ev.SessionID != "ses_1" {
 		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
 	}
 	if ev.Text == "" {
@@ -128,7 +132,7 @@ func TestNormalizeV2MultiselectForm(t *testing.T) {
 func TestNormalizeV2SessionUsage(t *testing.T) {
 	raw := []byte(`{"id":"evt_u","type":"session.usage.updated","data":{"sessionID":"ses_1","cost":0.024,"tokens":{"input":32214,"output":13351,"reasoning":11833,"cache":{"read":1354496,"write":0}}}}`)
 	ev, ok := normalizeEvent(raw)
-	if !ok || ev.Type != EventUsage || ev.SessionID != "ses_1" {
+	if !ok || ev.Type != agent.EventUsage || ev.SessionID != "ses_1" {
 		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
 	}
 	if ev.Cost != 0.024 {
@@ -142,7 +146,7 @@ func TestNormalizeV2SessionUsage(t *testing.T) {
 func TestNormalizeV2StepUsage(t *testing.T) {
 	raw := []byte(`{"id":"evt_s","type":"session.step.ended","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","cost":0.000054372,"tokens":{"input":138,"output":3,"reasoning":0,"cache":{"read":10624,"write":0}},"finish":"stop"}}`)
 	ev, ok := normalizeEvent(raw)
-	if !ok || ev.Type != EventStepUsage || ev.AssistantMessageID != "msg_1" {
+	if !ok || ev.Type != agent.EventStepUsage || ev.AssistantMessageID != "msg_1" {
 		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
 	}
 	if ev.Cost != 0.000054372 || ev.Tokens.Input != 138 || ev.Tokens.Cache.Read != 10624 {
@@ -153,7 +157,7 @@ func TestNormalizeV2StepUsage(t *testing.T) {
 func TestNormalizeV2MessageUsage(t *testing.T) {
 	raw := []byte(`{"id":"evt_m","type":"message.updated","data":{"sessionID":"ses_1","info":{"id":"msg_1","role":"assistant","time":{"completed":1796401923840},"cost":0.00089505,"tokens":{"input":2103,"output":448,"reasoning":438,"cache":{"read":16000,"write":0}},"model":{"id":"deepseek-flash","providerID":"deepseek","variant":"default"}}}}`)
 	ev, ok := normalizeEvent(raw)
-	if !ok || ev.Type != EventMessageDone || ev.SessionID != "ses_1" {
+	if !ok || ev.Type != agent.EventMessageDone || ev.SessionID != "ses_1" {
 		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
 	}
 	if ev.Cost != 0.00089505 {
@@ -181,7 +185,7 @@ func TestNormalizeV2FormConditionalField(t *testing.T) {
 func TestNormalizeV2Interrupted(t *testing.T) {
 	raw := []byte(`{"id":"evt_8","type":"session.execution.interrupted","data":{"sessionID":"ses_1","reason":"user"}}`)
 	ev, ok := normalizeEvent(raw)
-	if !ok || ev.Type != EventInterrupted || ev.Status != "user" {
+	if !ok || ev.Type != agent.EventInterrupted || ev.Status != "user" {
 		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
-	"github.com/ayxworxfr/coding-agent-workbench/internal/agent/opencode"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/render"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
@@ -135,7 +134,7 @@ func (s *Service) handleApproval(ctx context.Context, in domain.Inbound) error {
 	decision := in.Approval.Decision
 	err := s.agent.ResolvePermission(ctx, p.perm, string(decision))
 	if err != nil {
-		if opencode.IsNotFound(err) {
+		if agent.IsNotFound(err) {
 			_ = s.store.ResolveApproval(context.Background(), p.id, "expired")
 			s.update(ctx, p.message, domain.Outbound{
 				Title:         "⌛ 审批已过期",

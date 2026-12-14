@@ -88,7 +88,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
  && apt-get install -y --no-install-recommends \
       bash ca-certificates curl git jq less openssh-client procps ripgrep tini tzdata \
  && useradd --create-home --home-dir /home/workbench --shell /bin/bash workbench \
- && mkdir -p /workspace /data \
+ && mkdir -p /workspace /data /home/workbench/.claude \
  && chown -R workbench:workbench /home/workbench /workspace /data
 
 COPY --from=build /out/workbench /usr/local/bin/workbench

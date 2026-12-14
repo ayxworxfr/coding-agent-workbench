@@ -1,8 +1,7 @@
 [Unit]
 Description=Workbench IM control plane
-After=network-online.target opencode.service
+After=network-online.target
 Wants=network-online.target
-Requires=opencode.service
 
 [Service]
 Type=simple

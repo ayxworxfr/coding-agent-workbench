@@ -23,6 +23,7 @@ type Session struct {
 	ChatID          string    `json:"chat_id"`
 	ThreadID        string    `json:"thread_id"`
 	KernelSessionID string    `json:"kernel_session_id"`
+	Backend         string    `json:"backend"`
 	Workdir         string    `json:"workdir"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
@@ -77,7 +78,51 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// migrate adds columns introduced after the initial schema. CREATE TABLE IF
+// NOT EXISTS does not alter an existing table, so upgrades need explicit
+// ALTERs. Existing rows predate the backend column and are OpenCode sessions.
+func migrate(db *sql.DB) error {
+	has, err := hasColumn(db, "sessions", "backend")
+	if err != nil {
+		return err
+	}
+	if has {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE sessions ADD COLUMN backend TEXT NOT NULL DEFAULT 'opencode'`)
+	return err
+}
+
+func hasColumn(db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			typ     string
+			notNull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -100,14 +145,14 @@ func (s *Store) GetOrCreateSession(ctx context.Context, platform, userID, chatID
 
 func (s *Store) GetSessionByKernelID(ctx context.Context, kernelID string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, workdir, created_at, updated_at
+		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, created_at, updated_at
 		FROM sessions WHERE kernel_session_id = ? LIMIT 1`, kernelID)
 	return scanSession(row)
 }
 
 func (s *Store) getSession(ctx context.Context, platform, userID, chatID, threadID string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, workdir, created_at, updated_at
+		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, created_at, updated_at
 		FROM sessions
 		WHERE platform = ? AND user_id = ? AND chat_id = ? AND thread_id = ?`,
 		platform, userID, chatID, threadID)
@@ -122,7 +167,7 @@ func scanSession(row scanner) (Session, error) {
 	var out Session
 	var created, updated int64
 	err := row.Scan(&out.ID, &out.Platform, &out.UserID, &out.ChatID, &out.ThreadID,
-		&out.KernelSessionID, &out.Workdir, &created, &updated)
+		&out.KernelSessionID, &out.Backend, &out.Workdir, &created, &updated)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Session{}, err
@@ -138,6 +183,13 @@ func (s *Store) SetKernelSession(ctx context.Context, id int64, kernelID string)
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE sessions SET kernel_session_id = ?, updated_at = ? WHERE id = ?`,
 		kernelID, time.Now().Unix(), id)
+	return err
+}
+
+func (s *Store) SetSessionBackend(ctx context.Context, id int64, backend string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET backend = ?, updated_at = ? WHERE id = ?`,
+		backend, time.Now().Unix(), id)
 	return err
 }
 
@@ -176,12 +228,13 @@ func (s *Store) FinishRun(ctx context.Context, id, status string) error {
 // It also returns the kernel sessions those runs belonged to so the service
 // can interrupt them: an in-flight form or permission lives only in the dead
 // process, and leaving the kernel blocked would make the next prompt look
-// stuck at "processing".
-func (s *Store) ResetRunningRuns(ctx context.Context) (int64, []string, error) {
+// stuck at "processing". Only sessions belonging to backend are returned; a
+// backend switch leaves the other kernel's sessions alone.
+func (s *Store) ResetRunningRuns(ctx context.Context, backend string) (int64, []string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT DISTINCT sessions.kernel_session_id
 		FROM runs JOIN sessions ON sessions.id = runs.session_id
-		WHERE runs.status IN ('pending', 'running') AND sessions.kernel_session_id <> ''`)
+		WHERE runs.status IN ('pending', 'running') AND sessions.kernel_session_id <> '' AND sessions.backend = ?`, backend)
 	if err != nil {
 		return 0, nil, fmt.Errorf("list stale kernel sessions: %w", err)
 	}
@@ -272,7 +325,7 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]Session, error) 
 		limit = 100
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, workdir, created_at, updated_at
+		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, created_at, updated_at
 		FROM sessions ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -70,7 +71,7 @@ func TestRunsAndApprovals(t *testing.T) {
 	if err := st.SetKernelSession(ctx, sess.ID, "ses_stale"); err != nil {
 		t.Fatalf("set kernel session: %v", err)
 	}
-	n, kernels, err := st.ResetRunningRuns(ctx)
+	n, kernels, err := st.ResetRunningRuns(ctx, "claudecode")
 	if err != nil || n != 1 {
 		t.Fatalf("reset running runs: n=%d err=%v", n, err)
 	}
@@ -80,7 +81,7 @@ func TestRunsAndApprovals(t *testing.T) {
 	if err := st.FinishRun(ctx, run.ID, "done"); err != nil {
 		t.Fatalf("finish run: %v", err)
 	}
-	if n, kernels, err := st.ResetRunningRuns(ctx); err != nil || n != 0 || len(kernels) != 0 {
+	if n, kernels, err := st.ResetRunningRuns(ctx, "claudecode"); err != nil || n != 0 || len(kernels) != 0 {
 		t.Fatalf("finished run was reset: n=%d kernels=%v err=%v", n, kernels, err)
 	}
 
@@ -107,6 +108,86 @@ func TestRunsAndApprovals(t *testing.T) {
 	}
 	if got.Status != "approved" || got.ResolvedAt == nil {
 		t.Fatalf("approval was not resolved: %+v", got)
+	}
+}
+
+func TestResetRunningRunsOnlyMatchesBackend(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	oc, err := st.GetOrCreateSession(ctx, "feishu", "ou_1", "chat_1", "", "/work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc, err := st.GetOrCreateSession(ctx, "telegram", "42", "chat_2", "", "/work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSessionBackend(ctx, oc.ID, "opencode"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSessionBackend(ctx, cc.ID, "claudecode"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetKernelSession(ctx, oc.ID, "oc_stale"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetKernelSession(ctx, cc.ID, "cc_stale"); err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range []Run{
+		{ID: "run-oc", SessionID: oc.ID, Status: "running", StartedAt: time.Now()},
+		{ID: "run-cc", SessionID: cc.ID, Status: "running", StartedAt: time.Now()},
+	} {
+		if err := st.CreateRun(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, kernels, err := st.ResetRunningRuns(ctx, "claudecode")
+	if err != nil || n != 2 || len(kernels) != 1 || kernels[0] != "cc_stale" {
+		t.Fatalf("reset claudecode: n=%d kernels=%v err=%v", n, kernels, err)
+	}
+}
+
+func TestOpenMigratesBackendColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE sessions (
+			id                INTEGER PRIMARY KEY AUTOINCREMENT,
+			platform          TEXT    NOT NULL,
+			user_id           TEXT    NOT NULL,
+			chat_id           TEXT    NOT NULL,
+			thread_id         TEXT    NOT NULL DEFAULT '',
+			kernel_session_id TEXT    NOT NULL DEFAULT '',
+			workdir           TEXT    NOT NULL DEFAULT '',
+			created_at        INTEGER NOT NULL,
+			updated_at        INTEGER NOT NULL,
+			UNIQUE (platform, user_id, chat_id, thread_id)
+		);
+		INSERT INTO sessions (platform, user_id, chat_id, thread_id, kernel_session_id, workdir, created_at, updated_at)
+		VALUES ('feishu', 'ou_1', 'chat_1', '', 'ses_old', '/work', 1, 1);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("open old database: %v", err)
+	}
+	defer st.Close()
+	row, err := st.GetOrCreateSession(context.Background(), "feishu", "ou_1", "chat_1", "", "/work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Backend != "opencode" || row.KernelSessionID != "ses_old" {
+		t.Fatalf("migrated row = %+v", row)
 	}
 }
 

@@ -21,6 +21,16 @@ var ErrUsageUnsupported = errors.New("kernel does not expose session usage")
 // summarize a session in place. The service then points the user at /new.
 var ErrCompactUnsupported = errors.New("kernel does not support context compaction")
 
+// ErrNotFound marks a request for a kernel resource that is already gone.
+// Adapters wrap it (for example on HTTP 404) so the service can tell an
+// expired approval or form apart from a transport failure without importing
+// the adapter package.
+var ErrNotFound = errors.New("kernel resource not found")
+
+// IsNotFound reports whether err means the addressed kernel resource no
+// longer exists.
+func IsNotFound(err error) bool { return errors.Is(err, ErrNotFound) }
+
 // TokenUsage mirrors the kernel's token counters for one assistant message or
 // a whole session.
 type TokenUsage struct {
@@ -66,10 +76,9 @@ type SessionUsage struct {
 	Model  ModelRef
 }
 
-// Event is a normalized kernel event. The OpenCode adapter is responsible for
-// collapsing the different event generations (message.part.* and
-// session.next.*) into these fields, so the service never parses transport
-// payloads.
+// Event is a normalized kernel event. Adapters collapse their transport
+// payloads (OpenCode's SSE events, Claude Code's stream-json lines) into these
+// fields, so the service never parses transport payloads.
 type Event struct {
 	ID                 string
 	Type               string
@@ -89,9 +98,13 @@ type Event struct {
 	Cost       float64
 	Tokens     TokenUsage
 	Model      ModelRef
-	Permission *Permission
-	Form       *Form
-	Raw        json.RawMessage
+	// ContextLimit is the model's context window when the kernel reports it
+	// with a step-usage event; the service uses it if the model catalog has no
+	// entry for the model.
+	ContextLimit int64
+	Permission   *Permission
+	Form         *Form
+	Raw          json.RawMessage
 }
 
 const (
@@ -169,13 +182,18 @@ type Message struct {
 	Text string
 }
 
-// Agent is the execution kernel. OpenCode is the only implementation today;
-// keeping this interface small makes a second kernel a new package rather than
-// a service rewrite.
+// Agent is the execution kernel. OpenCode and Claude Code are the concrete
+// adapters; keeping this interface transport-neutral lets a second kernel be a
+// new package rather than a service rewrite.
 type Agent interface {
+	// Name identifies the adapter for logs, status output and the backend
+	// recorded on each session ("opencode", "claudecode").
+	Name() string
 	Health(ctx context.Context) (version string, err error)
 	CreateSession(ctx context.Context, title, directory string) (Session, error)
-	Prompt(ctx context.Context, sessionID, text string) error
+	// Prompt starts one turn. Kernels that run a local process use
+	// Session.Directory as the working directory; hosted kernels ignore it.
+	Prompt(ctx context.Context, session Session, text string) error
 	Abort(ctx context.Context, sessionID string) error
 	ResolvePermission(ctx context.Context, permission Permission, decision string) error
 	// ReplyForm answers an interactive form with field key -> option value.
@@ -195,8 +213,15 @@ type Agent interface {
 	Compact(ctx context.Context, sessionID string) error
 	Messages(ctx context.Context, sessionID string) ([]Message, error)
 	ListProviders(ctx context.Context) ([]Provider, error)
-	SetAuth(ctx context.Context, providerID, apiKey string) error
 	Stream(ctx context.Context) <-chan Event
+}
+
+// Bootstrapper is an optional interface for kernels that need a one-time setup
+// step after Health succeeds, such as installing provider credentials through
+// the kernel's own API. The service calls it once during Start; adapters that
+// need nothing simply do not implement it.
+type Bootstrapper interface {
+	Bootstrap(ctx context.Context) error
 }
 
 type StartupError struct {

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
-	"github.com/ayxworxfr/coding-agent-workbench/internal/agent/opencode"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/config"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
@@ -200,7 +199,7 @@ func New(cfg config.Config, log *slog.Logger, st *store.Store, ag agent.Agent, c
 // ready; channel failures after that are logged and do not take down the
 // process.
 func (s *Service) Start(ctx context.Context) error {
-	staleRuns, staleKernels, err := s.store.ResetRunningRuns(ctx)
+	staleRuns, staleKernels, err := s.store.ResetRunningRuns(ctx, s.agent.Name())
 	if err != nil {
 		s.log.Warn("reset stale runs", "error", err)
 	} else if staleRuns > 0 {
@@ -224,11 +223,10 @@ func (s *Service) Start(ctx context.Context) error {
 		}
 		s.log.Info("aborted stale kernel session", "kernel_session", kernelID)
 	}
-	if s.cfg.Agent.APIKey != "" {
-		if err := s.agent.SetAuth(ctx, s.cfg.Agent.AuthProvider, s.cfg.Agent.APIKey); err != nil {
-			return fmt.Errorf("install %s credentials: %w", s.cfg.Agent.AuthProvider, err)
+	if b, ok := s.agent.(agent.Bootstrapper); ok {
+		if err := b.Bootstrap(ctx); err != nil {
+			return err
 		}
-		s.log.Info("kernel credentials installed", "provider", s.cfg.Agent.AuthProvider)
 	}
 	// Model names and context windows are display-only; a failure here must
 	// not keep the channels from starting.
@@ -270,7 +268,7 @@ func (s *Service) waitForKernel(ctx context.Context) error {
 	for {
 		version, err := s.agent.Health(ctx)
 		if err == nil {
-			s.log.Info("kernel ready", "version", version, "base_url", s.cfg.Agent.BaseURL)
+			s.log.Info("kernel ready", "backend", s.agent.Name(), "version", version)
 			return nil
 		}
 		last = err
@@ -312,13 +310,13 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 	// Compaction is an independent kernel execution, so its lifecycle must be
 	// handled before the run checks. While a manual compaction is pending
 	// there is no run, and its execution idle must not close a later turn.
-	if ev.Type == opencode.EventCompactionStarted ||
-		ev.Type == opencode.EventCompactionEnded ||
-		ev.Type == opencode.EventCompactionFailed {
+	if ev.Type == agent.EventCompactionStarted ||
+		ev.Type == agent.EventCompactionEnded ||
+		ev.Type == agent.EventCompactionFailed {
 		s.handleCompactionEvent(ctx, sess, ev)
 		return
 	}
-	if ev.Type == opencode.EventIdle && ev.Status == "execution.succeeded" {
+	if ev.Type == agent.EventIdle && ev.Status == "execution.succeeded" {
 		sess.mu.Lock()
 		consume := sess.isCompacting() && sess.compactSeenStart
 		if consume {
@@ -332,13 +330,13 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 
 	// Usage events also matter between runs: the session's cumulative cost is
 	// cached so the next run's title starts with the right total.
-	if ev.Type == opencode.EventUsage {
+	if ev.Type == agent.EventUsage {
 		sess.mu.Lock()
 		sess.applyUsage(ev.Cost, ev.Tokens)
 		sess.mu.Unlock()
 		return
 	}
-	if ev.Type == opencode.EventMessageDone || ev.Type == opencode.EventStepUsage {
+	if ev.Type == agent.EventMessageDone || ev.Type == agent.EventStepUsage {
 		if ev.Tokens.Total() > 0 {
 			sess.mu.Lock()
 			s.applyTokenUsage(sess, ev)
@@ -353,21 +351,21 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		return
 	}
 	switch ev.Type {
-	case opencode.EventTextDelta, opencode.EventText, opencode.EventToolCalled,
-		opencode.EventToolSuccess, opencode.EventToolFailed, opencode.EventPrompted,
-		opencode.EventMessageDone, opencode.EventStepUsage:
+	case agent.EventTextDelta, agent.EventText, agent.EventToolCalled,
+		agent.EventToolSuccess, agent.EventToolFailed, agent.EventPrompted,
+		agent.EventMessageDone, agent.EventStepUsage:
 		run.sawActivity = true
 	}
 	switch ev.Type {
-	case opencode.EventTextDelta:
+	case agent.EventTextDelta:
 		run.appendText(textEventKey(ev), ev.Delta)
 		run.dirty = true
-	case opencode.EventText:
+	case agent.EventText:
 		if ev.Text != "" {
 			run.setMessageText(textEventKey(ev), ev.Text)
 			run.dirty = true
 		}
-	case opencode.EventToolCalled:
+	case agent.EventToolCalled:
 		line := findTool(run, ev.ToolCallID)
 		if line == nil {
 			line = &toolLine{CallID: ev.ToolCallID, Tool: ev.Tool, Status: "running"}
@@ -378,7 +376,7 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		}
 		line.Input = truncate(ev.Text, 600)
 		run.dirty = true
-	case opencode.EventToolSuccess:
+	case agent.EventToolSuccess:
 		line := findTool(run, ev.ToolCallID)
 		if line == nil {
 			line = &toolLine{CallID: ev.ToolCallID, Tool: "tool"}
@@ -387,7 +385,7 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		line.Status = "done"
 		line.Output = truncate(ev.Text, 800)
 		run.dirty = true
-	case opencode.EventToolFailed:
+	case agent.EventToolFailed:
 		line := findTool(run, ev.ToolCallID)
 		if line == nil {
 			line = &toolLine{CallID: ev.ToolCallID, Tool: "tool"}
@@ -396,13 +394,13 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		line.Status = "failed"
 		line.Error = truncate(firstNonEmpty(ev.Error, ev.Text), 800)
 		run.dirty = true
-	case opencode.EventPermission:
+	case agent.EventPermission:
 		if ev.Permission != nil {
 			sess.mu.Unlock()
 			s.requestApproval(ctx, sess, run, *ev.Permission)
 			return
 		}
-	case opencode.EventIdle:
+	case agent.EventIdle:
 		if !run.sawActivity && time.Since(run.started) < 2*time.Second {
 			// A late idle event from the previous turn can arrive just after a
 			// new prompt was accepted. Do not let it close the new run.
@@ -411,7 +409,7 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		sess.mu.Unlock()
 		s.finishRun(ctx, sess, run, "done", "")
 		return
-	case opencode.EventStatus:
+	case agent.EventStatus:
 		if ev.Status == "busy" {
 			run.sawActivity = true
 			break
@@ -424,19 +422,19 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 			s.finishRun(ctx, sess, run, "done", "")
 			return
 		}
-	case opencode.EventMessageDone:
+	case agent.EventMessageDone:
 		// message.updated is only a completion hint; session.idle remains the
 		// authoritative end of a turn. Do not finish here, otherwise tool calls
 		// after the first assistant message would be cut off.
-	case opencode.EventRunError, opencode.EventStepFailed:
+	case agent.EventRunError, agent.EventStepFailed:
 		sess.mu.Unlock()
 		s.finishRun(ctx, sess, run, "error", truncate(ev.Error, 1200))
 		return
-	case opencode.EventInterrupted:
+	case agent.EventInterrupted:
 		sess.mu.Unlock()
 		s.finishRun(ctx, sess, run, "aborted", "执行已中断")
 		return
-	case opencode.EventQuestion:
+	case agent.EventQuestion:
 		sess.mu.Unlock()
 		if ev.Form != nil {
 			s.requestForm(ctx, sess, run, *ev.Form)
@@ -454,7 +452,7 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 // turn.
 func (s *Service) handleCompactionEvent(ctx context.Context, sess *sessionState, ev agent.Event) {
 	sess.mu.Lock()
-	if ev.Type == opencode.EventCompactionStarted {
+	if ev.Type == agent.EventCompactionStarted {
 		if sess.compacting {
 			sess.compactSeenStart = true
 		}
@@ -471,7 +469,7 @@ func (s *Service) handleCompactionEvent(ctx context.Context, sess *sessionState,
 	sess.mu.Unlock()
 
 	text := "✅ 上下文压缩完成。"
-	if ev.Type == opencode.EventCompactionFailed {
+	if ev.Type == agent.EventCompactionFailed {
 		s.log.Warn("context compaction failed", "kernel_session", ev.SessionID, "error", ev.Error)
 		switch {
 		case strings.Contains(strings.ToLower(ev.Error), "nothing to compact"):
@@ -742,6 +740,9 @@ func (s *Service) sessionFor(ctx context.Context, in domain.Inbound) (*sessionSt
 	if err != nil {
 		return nil, err
 	}
+	if err := s.syncBackend(ctx, &row); err != nil {
+		return nil, err
+	}
 	st := &sessionState{row: row}
 	s.mu.Lock()
 	if existing := s.sessions[key]; existing != nil {
@@ -754,6 +755,32 @@ func (s *Service) sessionFor(ctx context.Context, in domain.Inbound) (*sessionSt
 	}
 	s.mu.Unlock()
 	return st, nil
+}
+
+// syncBackend resets the stored kernel session when WORKBENCH_AGENT changed.
+// Kernel session IDs are opaque to the other backend, so continuing with the
+// old ID would make every prompt fail; the IM conversation mapping and workdir
+// are kept, only the agent context starts fresh.
+func (s *Service) syncBackend(ctx context.Context, row *store.Session) error {
+	backend := s.agent.Name()
+	if row.Backend == backend {
+		return nil
+	}
+	oldKernel := row.KernelSessionID
+	if oldKernel != "" {
+		if err := s.store.SetKernelSession(ctx, row.ID, ""); err != nil {
+			return fmt.Errorf("reset kernel session: %w", err)
+		}
+	}
+	if err := s.store.SetSessionBackend(ctx, row.ID, backend); err != nil {
+		return fmt.Errorf("save session backend: %w", err)
+	}
+	row.KernelSessionID = ""
+	row.Backend = backend
+	if oldKernel != "" {
+		s.log.Info("agent backend changed; kernel session reset", "session", row.ID, "backend", backend)
+	}
+	return nil
 }
 
 func sessionKey(in domain.Inbound) string {

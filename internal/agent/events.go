@@ -1,8 +1,10 @@
-package opencode
+package agent
 
-// Kernel event names. OpenCode 1.x emits message.part.* plus session.next.*;
-// 2.x keeps both and adds the permission.v2 family. The adapter accepts all of
-// them and normalizes to the small set below.
+// Normalized event kinds shared by every kernel adapter and the service.
+//
+// Adapters translate their transport payloads (OpenCode's SSE events, Claude
+// Code's stream-json lines) into these values so the service never depends on
+// a concrete adapter's event vocabulary.
 const (
 	EventTextDelta    = "text.delta"
 	EventText         = "text"

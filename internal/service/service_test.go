@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
-	"github.com/ayxworxfr/coding-agent-workbench/internal/agent/opencode"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/config"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
@@ -20,8 +19,10 @@ import (
 
 type fakeAgent struct {
 	mu              sync.Mutex
+	name            string
 	sessions        []string
 	prompts         []string
+	promptDirs      []string
 	aborts          []string
 	compacts        []string
 	compactErr      error
@@ -51,6 +52,13 @@ type resolveCall struct {
 	Decision   string
 }
 
+func (f *fakeAgent) Name() string {
+	if f.name != "" {
+		return f.name
+	}
+	return "opencode"
+}
+
 func (f *fakeAgent) Health(context.Context) (string, error) { return "test", f.healthErr }
 
 func (f *fakeAgent) CreateSession(_ context.Context, title, directory string) (agent.Session, error) {
@@ -61,10 +69,11 @@ func (f *fakeAgent) CreateSession(_ context.Context, title, directory string) (a
 	return agent.Session{ID: fmt.Sprintf("ses_%d", f.nextID), Title: title, Directory: directory}, nil
 }
 
-func (f *fakeAgent) Prompt(_ context.Context, sessionID, text string) error {
+func (f *fakeAgent) Prompt(_ context.Context, session agent.Session, text string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.prompts = append(f.prompts, sessionID+": "+text)
+	f.prompts = append(f.prompts, session.ID+": "+text)
+	f.promptDirs = append(f.promptDirs, session.Directory)
 	return nil
 }
 
@@ -135,8 +144,7 @@ func (f *fakeAgent) ListProviders(context.Context) ([]agent.Provider, error) {
 	return append([]agent.Provider(nil), f.providers...), nil
 }
 
-func (f *fakeAgent) SetAuth(context.Context, string, string) error { return nil }
-func (f *fakeAgent) Stream(context.Context) <-chan agent.Event     { return f.stream }
+func (f *fakeAgent) Stream(context.Context) <-chan agent.Event { return f.stream }
 
 type callbackMarkerKey struct{}
 
@@ -289,6 +297,9 @@ func TestStartAbortsStaleKernelSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := svc.store.SetSessionBackend(ctx, sess.ID, fa.Name()); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.store.SetKernelSession(ctx, sess.ID, "ses_stale"); err != nil {
 		t.Fatal(err)
 	}
@@ -304,6 +315,54 @@ func TestStartAbortsStaleKernelSessions(t *testing.T) {
 	defer fa.mu.Unlock()
 	if len(fa.aborts) != 1 || fa.aborts[0] != "ses_stale" {
 		t.Fatalf("aborts = %v", fa.aborts)
+	}
+}
+
+func TestBackendSwitchResetsKernelSession(t *testing.T) {
+	svc, fa, _, ctx := newTestService(t)
+	fa.name = "claudecode"
+	workdir := t.TempDir()
+	sess, err := svc.store.GetOrCreateSession(ctx, "feishu", "ou_1", "chat_1", "", workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Backend != "claudecode" {
+		t.Fatalf("new row backend = %q, want the schema default claudecode", sess.Backend)
+	}
+	if err := svc.store.SetSessionBackend(ctx, sess.ID, "opencode"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.store.SetKernelSession(ctx, sess.ID, "ses_old"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	prompts := append([]string(nil), fa.prompts...)
+	sessions := append([]string(nil), fa.sessions...)
+	dirs := append([]string(nil), fa.promptDirs...)
+	fa.mu.Unlock()
+	if len(sessions) != 1 {
+		t.Fatalf("expected the kernel session to be recreated after a backend switch: %v", sessions)
+	}
+	if len(prompts) != 1 || !strings.HasPrefix(prompts[0], "ses_1: ") {
+		t.Fatalf("prompts = %v; the old kernel session must not be reused", prompts)
+	}
+	if len(dirs) != 1 || dirs[0] != workdir {
+		t.Fatalf("prompt dirs = %v, want %q", dirs, workdir)
+	}
+
+	rows, err := svc.store.ListSessions(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("sessions = %+v", rows)
+	}
+	if rows[0].Backend != "claudecode" || rows[0].KernelSessionID != "ses_1" || rows[0].Workdir != workdir {
+		t.Fatalf("session row after switch = %+v", rows[0])
 	}
 }
 
@@ -341,7 +400,7 @@ func TestPromptStreamsAndFinishes(t *testing.T) {
 	fa.mu.Unlock()
 
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventTextDelta, SessionID: "ses_1", Delta: "world",
+		Type: agent.EventTextDelta, SessionID: "ses_1", Delta: "world",
 	})
 	sess := svc.sessions["feishu|ou_1|chat_1|"]
 	if sess == nil {
@@ -358,7 +417,7 @@ func TestPromptStreamsAndFinishes(t *testing.T) {
 		t.Fatalf("updated text = %q", got)
 	}
 
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, SessionID: "ses_1"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
 	got := fc.lastUpdated()
 	if !strings.Contains(got, "完成") {
 		t.Fatalf("final text = %q", got)
@@ -379,22 +438,22 @@ func TestPromptKeepsEveryTextPartOfOneAssistantMessage(t *testing.T) {
 	// OpenCode 2.x puts multiple text blocks in one assistant message and
 	// distinguishes them with ordinal.
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:0", Delta: "我先看一下",
+		Type: agent.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:0", Delta: "我先看一下",
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:0", Text: "我先看一下",
+		Type: agent.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:0", Text: "我先看一下",
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventToolCalled, SessionID: "ses_1", ToolCallID: "call_1", Tool: "read",
+		Type: agent.EventToolCalled, SessionID: "ses_1", ToolCallID: "call_1", Tool: "read",
 		Text: `{"filePath":"a.go"}`,
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:1", Delta: "改好了",
+		Type: agent.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:1", Delta: "改好了",
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:1", Text: "改好了",
+		Type: agent.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", TextID: "text:1", Text: "改好了",
 	})
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, SessionID: "ses_1"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
 
 	final := fc.lastUpdatedMsg()
 	if !strings.Contains(final.Text, "我先看一下") || !strings.Contains(final.Text, "改好了") {
@@ -409,22 +468,22 @@ func TestPromptKeepsTextFromEveryAssistantMessage(t *testing.T) {
 	}
 
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", Delta: "我先看一下",
+		Type: agent.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", Delta: "我先看一下",
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", Text: "我先看一下",
+		Type: agent.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", Text: "我先看一下",
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventToolCalled, SessionID: "ses_1", ToolCallID: "call_1", Tool: "read",
+		Type: agent.EventToolCalled, SessionID: "ses_1", ToolCallID: "call_1", Tool: "read",
 		Text: `{"filePath":"a.go"}`,
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_2", Delta: "改好了",
+		Type: agent.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_2", Delta: "改好了",
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_2", Text: "改好了",
+		Type: agent.EventText, SessionID: "ses_1", AssistantMessageID: "msg_2", Text: "改好了",
 	})
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, SessionID: "ses_1"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
 
 	final := fc.lastUpdatedMsg()
 	if !strings.Contains(final.Text, "我先看一下") || !strings.Contains(final.Text, "改好了") {
@@ -441,15 +500,15 @@ func TestPromptRepeatedTextEndedDoesNotDuplicate(t *testing.T) {
 		t.Fatalf("handle: %v", err)
 	}
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", Delta: "完整",
+		Type: agent.EventTextDelta, SessionID: "ses_1", AssistantMessageID: "msg_1", Delta: "完整",
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", Text: "完整内容",
+		Type: agent.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", Text: "完整内容",
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", Text: "完整内容",
+		Type: agent.EventText, SessionID: "ses_1", AssistantMessageID: "msg_1", Text: "完整内容",
 	})
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, SessionID: "ses_1"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
 
 	final := fc.lastUpdatedMsg()
 	if got := strings.Count(final.Text, "完整内容"); got != 1 || strings.Contains(final.Text, "完整完整") {
@@ -517,14 +576,14 @@ func TestRunStatsInTitleAndFooter(t *testing.T) {
 	// The live 2.4.4 stream reports per-step tokens on session.step.ended;
 	// message.updated is not emitted for every step.
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventStepUsage, SessionID: "ses_1", AssistantMessageID: "msg_1",
+		Type: agent.EventStepUsage, SessionID: "ses_1", AssistantMessageID: "msg_1",
 		Tokens: agent.TokenUsage{
 			Input: 2000, Output: 400, Reasoning: 400,
 			Cache: agent.CacheUsage{Read: 16000},
 		},
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventUsage, SessionID: "ses_1", Cost: 0.023,
+		Type: agent.EventUsage, SessionID: "ses_1", Cost: 0.023,
 	})
 
 	sess := svc.sessions["feishu|ou_1|chat_1|"]
@@ -549,7 +608,7 @@ func TestRunStatsInTitleAndFooter(t *testing.T) {
 	sess.mu.Lock()
 	run.started = time.Now().Add(-2 * time.Second)
 	sess.mu.Unlock()
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, SessionID: "ses_1"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
 	final := fc.lastUpdatedMsg()
 	if final.Title != "✅ DeepSeek Flash · 2% · 会话 $0.023" {
 		t.Fatalf("final title = %q", final.Title)
@@ -623,7 +682,7 @@ func TestRunStatsRecoverAfterEmptyCatalog(t *testing.T) {
 	// cached fallback instead of leaving the title without a percentage.
 	svc.loadModels(ctx)
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventStepUsage, SessionID: "ses_1", AssistantMessageID: "msg_1",
+		Type: agent.EventStepUsage, SessionID: "ses_1", AssistantMessageID: "msg_1",
 		Model: agent.ModelRef{ProviderID: "deepseek", ID: "deepseek-flash"},
 		Tokens: agent.TokenUsage{
 			Input: 2000, Output: 400, Reasoning: 400,
@@ -631,7 +690,7 @@ func TestRunStatsRecoverAfterEmptyCatalog(t *testing.T) {
 		},
 	})
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventUsage, SessionID: "ses_1", Cost: 0.023,
+		Type: agent.EventUsage, SessionID: "ses_1", Cost: 0.023,
 	})
 
 	sess.mu.Lock()
@@ -660,11 +719,11 @@ func TestNewKernelResetsUsageStats(t *testing.T) {
 		t.Fatalf("handle: %v", err)
 	}
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventMessageDone, SessionID: "ses_1", AssistantMessageID: "msg_1",
+		Type: agent.EventMessageDone, SessionID: "ses_1", AssistantMessageID: "msg_1",
 		Model:  agent.ModelRef{ProviderID: "deepseek", ID: "deepseek-flash"},
 		Tokens: agent.TokenUsage{Input: 100, Output: 50},
 	})
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventUsage, SessionID: "ses_1", Cost: 0.01})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventUsage, SessionID: "ses_1", Cost: 0.01})
 
 	sess := svc.sessions["feishu|ou_1|chat_1|"]
 	if err := svc.clearKernel(ctx, sess); err != nil {
@@ -726,7 +785,7 @@ func TestApprovalResolves(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventPermission, SessionID: "ses_1",
+		Type: agent.EventPermission, SessionID: "ses_1",
 		Permission: &agent.Permission{ID: "per_1", SessionID: "ses_1", Tool: "bash", Summary: "rm -rf build"},
 	})
 	sent := fc.lastSent()
@@ -757,7 +816,7 @@ func TestQuestionIsCancelled(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc.handleAgentEvent(ctx, agent.Event{
-		Type: opencode.EventQuestion, SessionID: "ses_1", ID: "form_1", Text: "Pick one",
+		Type: agent.EventQuestion, SessionID: "ses_1", ID: "form_1", Text: "Pick one",
 	})
 	fa.mu.Lock()
 	if len(fa.forms) != 1 || fa.forms[0] != "ses_1:form_1" {
@@ -801,7 +860,7 @@ func TestSingleFieldFormResolves(t *testing.T) {
 		t.Fatal(err)
 	}
 	form := webSearchForm()
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
 
 	sent := fc.lastSent()
 	if sent.Form == nil || len(sent.Form.Fields) != 1 {
@@ -830,7 +889,7 @@ func TestFormResolutionKeepsCallbackContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	form := webSearchForm()
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
 	id := fc.lastSent().Form.ID
 
 	callbackCtx := context.WithValue(context.Background(), callbackMarkerKey{}, true)
@@ -858,7 +917,7 @@ func TestMultiFieldFormSelectionAndSubmit(t *testing.T) {
 			{Key: "b", Title: "Field B", Type: "string", Required: true, Options: []agent.FormOption{{Value: "b1", Label: "B1"}, {Value: "b2", Label: "B2"}}},
 		},
 	}
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
 	id := fc.lastSent().Form.ID
 	if fc.lastSent().Form.SubmitAllowed {
 		t.Fatal("submit should be hidden before required fields are answered")
@@ -939,7 +998,7 @@ func TestCustomOptionFormIsSupported(t *testing.T) {
 			}},
 		},
 	}
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
 
 	sent := fc.lastSent()
 	if sent.Form == nil || len(sent.Form.Fields) != 2 {
@@ -983,7 +1042,7 @@ func TestMultiselectFormToggleAndSubmit(t *testing.T) {
 			},
 		}},
 	}
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
 	prompt := fc.lastSent().Form
 	if prompt == nil || !prompt.Fields[0].Multiple || prompt.SubmitAllowed {
 		t.Fatalf("prompt = %+v", prompt)
@@ -1064,7 +1123,7 @@ func TestTelegramFormAsksFieldsOneAtATime(t *testing.T) {
 			}},
 		},
 	}
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
 
 	first := fc.lastSent()
 	if first.Form == nil || len(first.Form.Fields) != 1 {
@@ -1151,7 +1210,7 @@ func TestBooleanFormAnswer(t *testing.T) {
 			Options: []agent.FormOption{{Value: "true", Label: "是"}, {Value: "false", Label: "否"}},
 		}},
 	}
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
 	id := fc.lastSent().Form.ID
 	if err := svc.Handle(ctx, formChoice(id, 0, 1)); err != nil {
 		t.Fatal(err)
@@ -1175,7 +1234,7 @@ func TestUnsupportedFormIsCancelled(t *testing.T) {
 		ID: "frm_3", SessionID: "ses_1", Title: "Text input",
 		Fields: []agent.FormField{{Key: "name", Title: "Name", Type: "string", Required: true}},
 	}
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
 	fa.mu.Lock()
 	if len(fa.forms) != 1 || fa.forms[0] != "ses_1:frm_3" {
 		t.Fatalf("cancel calls = %+v", fa.forms)
@@ -1193,7 +1252,7 @@ func TestFormTimeoutCancels(t *testing.T) {
 		t.Fatal(err)
 	}
 	form := webSearchForm()
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1219,7 +1278,7 @@ func TestFormInvalidatedWhenRunFinishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	form := webSearchForm()
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventQuestion, SessionID: "ses_1", ID: form.ID, Form: &form})
 
 	sess := svc.sessions["feishu|ou_1|chat_1|"]
 	if sess == nil {
@@ -1290,14 +1349,14 @@ func TestCompactCommand(t *testing.T) {
 		t.Fatalf("busy notice = %q", got)
 	}
 
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventCompactionStarted, SessionID: "ses_1"})
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventCompactionEnded, SessionID: "ses_1"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventCompactionStarted, SessionID: "ses_1"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventCompactionEnded, SessionID: "ses_1"})
 	if got := fc.lastSent().Text; !strings.Contains(got, "压缩完成") {
 		t.Fatalf("completion notice = %q", got)
 	}
 	// The compaction execution emits its own idle; consuming it opens the
 	// prompt gate without touching the next turn.
-	svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventIdle, Status: "execution.succeeded", SessionID: "ses_1"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, Status: "execution.succeeded", SessionID: "ses_1"})
 	if err := svc.Handle(ctx, inbound("after")); err != nil {
 		t.Fatal(err)
 	}
@@ -1378,8 +1437,8 @@ func TestCompactFailures(t *testing.T) {
 		if err := svc.Handle(ctx, inbound("/compact")); err != nil {
 			t.Fatal(err)
 		}
-		svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventCompactionStarted, SessionID: "ses_1"})
-		svc.handleAgentEvent(ctx, agent.Event{Type: opencode.EventCompactionFailed, SessionID: "ses_1", Error: "Nothing to compact yet"})
+		svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventCompactionStarted, SessionID: "ses_1"})
+		svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventCompactionFailed, SessionID: "ses_1", Error: "Nothing to compact yet"})
 		if got := fc.lastSent().Text; !strings.Contains(got, "不需要压缩") {
 			t.Fatalf("failure notice = %q", got)
 		}

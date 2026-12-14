@@ -32,9 +32,10 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [status, kernel_version]
+                required: [status, backend, kernel_version]
                 properties:
                   status: { type: string, const: ready }
+                  backend: { type: string, enum: [opencode, claudecode] }
                   kernel_version: { type: string }
         "503":
           description: Kernel is not reachable
@@ -59,7 +60,7 @@ paths:
       summary: List kernel providers and models
       responses:
         "200":
-          description: Providers reported by OpenCode
+          description: Providers reported by the configured kernel
           content:
             application/json:
               schema:
@@ -83,6 +84,7 @@ components:
         chat_id: { type: string }
         thread_id: { type: string }
         kernel_session_id: { type: string }
+        backend: { type: string, enum: [opencode, claudecode] }
         workdir: { type: string }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }

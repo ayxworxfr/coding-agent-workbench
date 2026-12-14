@@ -68,7 +68,7 @@ func TestHealthCreateAndPrompt(t *testing.T) {
 	if session.ID != "ses_1" || !created {
 		t.Fatalf("unexpected session: %+v", session)
 	}
-	if err := c.Prompt(ctx, session.ID, "hi"); err != nil {
+	if err := c.Prompt(ctx, session, "hi"); err != nil {
 		t.Fatalf("prompt: %v", err)
 	}
 	if !prompted {
@@ -153,8 +153,41 @@ func TestStreamOnce(t *testing.T) {
 		t.Fatalf("first event = %+v", first)
 	}
 	second := <-ch
-	if second.Type != EventTextDelta || second.Delta != "hi" {
+	if second.Type != agent.EventTextDelta || second.Delta != "hi" {
 		t.Fatalf("second event = %+v", second)
+	}
+}
+
+func TestBootstrapInstallsV2Credential(t *testing.T) {
+	var posted map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/info":
+			writeTestJSON(w, map[string]any{"version": "2.4.4"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/credential":
+			writeTestJSON(w, map[string]any{"data": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/credential":
+			_ = json.NewDecoder(r.Body).Decode(&posted)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(Config{BaseURL: srv.URL, AuthProvider: "deepseek", APIKey: "sk-test"})
+	if _, err := c.Health(context.Background()); err != nil {
+		t.Fatalf("health: %v", err)
+	}
+	if err := c.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if posted["integrationID"] != "deepseek" || posted["activate"] != true {
+		t.Fatalf("posted = %+v", posted)
+	}
+	value, _ := posted["value"].(map[string]any)
+	if value["type"] != "key" || value["key"] != "sk-test" {
+		t.Fatalf("posted value = %+v", posted["value"])
 	}
 }
 

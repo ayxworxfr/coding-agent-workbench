@@ -133,8 +133,8 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			status = "启动中"
 		}
 		sess.mu.Unlock()
-		s.send(ctx, in, fmt.Sprintf("平台: %s\n会话 ID: %d\n内核会话: %s\n工作目录: %s\n任务: %s",
-			row.Platform, row.ID, fallback(row.KernelSessionID, "未创建"), row.Workdir, status))
+		s.send(ctx, in, fmt.Sprintf("平台: %s\n会话 ID: %d\n后端: %s\n内核会话: %s\n工作目录: %s\n任务: %s",
+			row.Platform, row.ID, fallback(row.Backend, s.agent.Name()), fallback(row.KernelSessionID, "未创建"), row.Workdir, status))
 	case "/cwd":
 		if len(fields) < 2 {
 			s.send(ctx, in, "用法: /cwd /absolute/path")

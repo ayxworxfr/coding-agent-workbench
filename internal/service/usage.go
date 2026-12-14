@@ -120,6 +120,9 @@ func (s *Service) applyTokenUsage(sess *sessionState, ev agent.Event) {
 		// title recovers on the next step instead of keeping the fallback ID.
 		if ev.Model != sess.modelRef || sess.contextMax == 0 {
 			info := s.lookupModel(ev.Model)
+			if info.contextLimit == 0 && ev.ContextLimit > 0 {
+				info.contextLimit = ev.ContextLimit
+			}
 			sess.modelRef = ev.Model
 			sess.modelName = info.name
 			sess.contextMax = info.contextLimit

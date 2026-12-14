@@ -45,7 +45,22 @@ type Telegram struct {
 
 func (t Telegram) Enabled() bool { return t.BotToken != "" }
 
+const (
+	BackendOpenCode   = "opencode"
+	BackendClaudeCode = "claudecode"
+)
+
+// Agent holds the kernel selection plus each adapter's own settings. Keeping
+// the backend-specific knobs in sub-structs means the service only depends on
+// Backend and StartupTimeout.
 type Agent struct {
+	Backend        string
+	StartupTimeout time.Duration
+	OpenCode       OpenCode
+	ClaudeCode     ClaudeCode
+}
+
+type OpenCode struct {
 	BaseURL        string
 	Username       string
 	Password       string
@@ -54,7 +69,14 @@ type Agent struct {
 	AuthProvider   string
 	APIKey         string
 	RequestTimeout time.Duration
-	StartupTimeout time.Duration
+}
+
+type ClaudeCode struct {
+	Binary          string
+	Model           string
+	PermissionMode  string
+	AllowedTools    []string
+	DisallowedTools []string
 }
 
 // Load reads and validates the configuration. Only fields required by an
@@ -83,15 +105,24 @@ func Load() (Config, error) {
 			BotToken: env("TELEGRAM_BOT_TOKEN", ""),
 		},
 		Agent: Agent{
-			BaseURL:        strings.TrimRight(env("OPENCODE_BASE_URL", "http://127.0.0.1:4096"), "/"),
-			Username:       env("OPENCODE_USERNAME", env("OPENCODE_SERVER_USERNAME", "")),
-			Password:       env("OPENCODE_PASSWORD", env("OPENCODE_SERVER_PASSWORD", "")),
-			Provider:       env("OPENCODE_PROVIDER", "deepseek"),
-			Model:          env("OPENCODE_MODEL", ""),
-			AuthProvider:   env("OPENCODE_AUTH_PROVIDER", "deepseek"),
-			APIKey:         env("OPENCODE_API_KEY", env("DEEPSEEK_API_KEY", "")),
-			RequestTimeout: envDuration("OPENCODE_REQUEST_TIMEOUT", 30*time.Second),
-			StartupTimeout: envDuration("OPENCODE_STARTUP_TIMEOUT", 60*time.Second),
+			Backend:        strings.ToLower(env("WORKBENCH_AGENT", BackendClaudeCode)),
+			StartupTimeout: envDuration("AGENT_STARTUP_TIMEOUT", envDuration("OPENCODE_STARTUP_TIMEOUT", 60*time.Second)),
+			OpenCode: OpenCode{
+				BaseURL:        strings.TrimRight(env("OPENCODE_BASE_URL", "http://127.0.0.1:4096"), "/"),
+				Username:       env("OPENCODE_USERNAME", env("OPENCODE_SERVER_USERNAME", "")),
+				Password:       env("OPENCODE_PASSWORD", env("OPENCODE_SERVER_PASSWORD", "")),
+				Provider:       env("OPENCODE_PROVIDER", "deepseek"),
+				Model:          env("OPENCODE_MODEL", ""),
+				AuthProvider:   env("OPENCODE_AUTH_PROVIDER", "deepseek"),
+				APIKey:         env("OPENCODE_API_KEY", env("DEEPSEEK_API_KEY", "")),
+				RequestTimeout: envDuration("OPENCODE_REQUEST_TIMEOUT", 30*time.Second),
+			},
+			ClaudeCode: ClaudeCode{
+				Binary:          env("CLAUDE_BIN", "claude"),
+				Model:           env("CLAUDE_MODEL", ""),
+				AllowedTools:    envList("CLAUDE_ALLOWED_TOOLS"),
+				DisallowedTools: envList("CLAUDE_DISALLOWED_TOOLS"),
+			},
 		},
 	}
 
@@ -132,7 +163,38 @@ func Load() (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("WORKBENCH_LOG_FORMAT must be json or text")
 	}
+	switch cfg.Agent.Backend {
+	case BackendOpenCode, BackendClaudeCode:
+	default:
+		return Config{}, fmt.Errorf("WORKBENCH_AGENT must be %s or %s", BackendOpenCode, BackendClaudeCode)
+	}
+	mode, err := parseClaudePermissionMode(env("CLAUDE_PERMISSION_MODE", ""))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Agent.ClaudeCode.PermissionMode = mode
 	return cfg, nil
+}
+
+// parseClaudePermissionMode accepts the option names from `claude --help` in
+// any letter case and returns the spelling the CLI expects.
+func parseClaudePermissionMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "bypasspermissions":
+		return "bypassPermissions", nil
+	case "acceptedits":
+		return "acceptEdits", nil
+	case "auto":
+		return "auto", nil
+	case "manual":
+		return "manual", nil
+	case "dontask":
+		return "dontAsk", nil
+	case "plan":
+		return "plan", nil
+	default:
+		return "", fmt.Errorf("CLAUDE_PERMISSION_MODE must be one of acceptEdits, auto, bypassPermissions, manual, dontAsk, plan")
+	}
 }
 
 // loadDotEnv makes `make run` and a directly executed binary behave the same

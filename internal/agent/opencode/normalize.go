@@ -222,72 +222,72 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 
 	switch head.Type {
 	case "session.text.delta":
-		ev.Type = EventTextDelta
+		ev.Type = agent.EventTextDelta
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.TextID = textOrdinal(props)
 		ev.Delta = props.str("delta")
 	case "session.text.ended":
-		ev.Type = EventText
+		ev.Type = agent.EventText
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.TextID = textOrdinal(props)
 		ev.Text = props.str("text")
 	case "session.tool.input.started":
-		ev.Type = EventToolCalled
+		ev.Type = agent.EventToolCalled
 		ev.Tool = props.str("name")
 		ev.ToolCallID = props.str("id")
 		ev.AssistantMessageID = props.str("assistantMessageID")
 	case "session.tool.input.ended":
-		ev.Type = EventToolCalled
+		ev.Type = agent.EventToolCalled
 		ev.ToolCallID = props.str("id")
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.Text = props.str("text")
 	case "session.tool.called":
-		ev.Type = EventToolCalled
+		ev.Type = agent.EventToolCalled
 		ev.ToolCallID = props.str("id")
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.Text = jsonText(props.raw("input"))
 	case "session.tool.success":
-		ev.Type = EventToolSuccess
+		ev.Type = agent.EventToolSuccess
 		ev.ToolCallID = props.str("id")
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.Text = toolContentText(props.raw("content"))
 	case "session.tool.failed":
-		ev.Type = EventToolFailed
+		ev.Type = agent.EventToolFailed
 		ev.ToolCallID = props.str("id")
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.Error = firstNonEmpty(jsonText(props.raw("error")), toolContentText(props.raw("content")))
 	case "session.execution.started", "session.inbox.delivered":
-		ev.Type = EventPrompted
+		ev.Type = agent.EventPrompted
 	case "session.execution.succeeded":
-		ev.Type = EventIdle
+		ev.Type = agent.EventIdle
 		// Compaction runs as its own execution; the service consumes this
 		// idle instead of treating it as the end of a user turn.
 		ev.Status = "execution.succeeded"
 	case "session.execution.failed":
-		ev.Type = EventRunError
+		ev.Type = agent.EventRunError
 		ev.Error = jsonText(props.raw("error"))
 	case "session.execution.interrupted":
-		ev.Type = EventInterrupted
+		ev.Type = agent.EventInterrupted
 		ev.Status = props.str("reason")
 	case "session.compaction.started":
-		ev.Type = EventCompactionStarted
+		ev.Type = agent.EventCompactionStarted
 		ev.Status = props.str("reason")
 	case "session.compaction.ended":
-		ev.Type = EventCompactionEnded
+		ev.Type = agent.EventCompactionEnded
 		ev.Status = props.str("reason")
 		ev.Cost = props.number("cost")
 		ev.Tokens = tokenUsage(props.obj("tokens"))
 	case "session.compaction.failed":
-		ev.Type = EventCompactionFailed
+		ev.Type = agent.EventCompactionFailed
 		ev.Status = props.str("reason")
 		ev.Error = firstNonEmpty(props.obj("error").str("message"), jsonText(props.raw("error")))
 	case "session.next.text.delta":
-		ev.Type = EventTextDelta
+		ev.Type = agent.EventTextDelta
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.TextID = props.str("textID")
 		ev.Delta = props.str("delta")
 	case "session.next.text.ended":
-		ev.Type = EventText
+		ev.Type = agent.EventText
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.TextID = props.str("textID")
 		ev.Text = props.str("text")
@@ -295,7 +295,7 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 		if props.str("field") != "text" {
 			return agent.Event{}, false
 		}
-		ev.Type = EventTextDelta
+		ev.Type = agent.EventTextDelta
 		ev.MessageID = props.str("messageID")
 		ev.TextID = props.str("partID")
 		ev.Delta = props.str("delta")
@@ -308,58 +308,58 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 		ev.TextID = part.str("id")
 		switch part.str("type") {
 		case "text":
-			ev.Type = EventText
+			ev.Type = agent.EventText
 			ev.Text = part.str("text")
 		case "tool":
-			ev.Type = EventToolCalled
+			ev.Type = agent.EventToolCalled
 			ev.Tool = part.str("tool")
 			ev.ToolCallID = part.str("callID")
 			state := part.obj("state")
 			ev.Text = jsonText(state.raw("input"))
 			switch state.str("status") {
 			case "completed", "success":
-				ev.Type = EventToolSuccess
+				ev.Type = agent.EventToolSuccess
 				ev.Text = firstNonEmpty(jsonText(state.raw("output")), jsonText(state.raw("result")), ev.Text)
 			case "error", "failed":
-				ev.Type = EventToolFailed
+				ev.Type = agent.EventToolFailed
 				ev.Error = firstNonEmpty(jsonText(state.raw("error")), jsonText(state.raw("output")))
 			}
 		default:
 			return agent.Event{}, false
 		}
 	case "session.next.tool.called":
-		ev.Type = EventToolCalled
+		ev.Type = agent.EventToolCalled
 		ev.Tool = props.str("tool")
 		ev.ToolCallID = props.str("callID")
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.Text = jsonText(props.raw("input"))
 	case "session.next.tool.success":
-		ev.Type = EventToolSuccess
+		ev.Type = agent.EventToolSuccess
 		ev.ToolCallID = props.str("callID")
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.Text = firstNonEmpty(jsonText(props.raw("result")), jsonText(props.raw("structured")), jsonText(props.raw("content")))
 	case "session.next.tool.failed":
-		ev.Type = EventToolFailed
+		ev.Type = agent.EventToolFailed
 		ev.ToolCallID = props.str("callID")
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.Error = firstNonEmpty(jsonText(props.raw("error")), jsonText(props.raw("result")))
 	case "permission.asked":
-		ev.Type = EventPermission
+		ev.Type = agent.EventPermission
 		if len(props.raw("action")) > 0 || len(props.raw("resources")) > 0 {
 			ev.Permission = parseV2Permission(props)
 		} else {
 			ev.Permission = parseLegacyPermission(props)
 		}
 	case "permission.v2.asked":
-		ev.Type = EventPermission
+		ev.Type = agent.EventPermission
 		ev.Permission = parseV2Permission(props)
 	case "question.asked", "question.v2.asked":
-		ev.Type = EventQuestion
+		ev.Type = agent.EventQuestion
 		ev.Text = jsonText(props.raw("questions"))
 		ev.ID = props.str("id")
 	case "form.created":
 		form := props.obj("form")
-		ev.Type = EventQuestion
+		ev.Type = agent.EventQuestion
 		ev.ID = form.str("id")
 		if ev.SessionID == "" {
 			ev.SessionID = form.str("sessionID")
@@ -367,19 +367,19 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 		ev.Text = joined(form.str("title"), jsonText(form.raw("fields")))
 		ev.Form = parseForm(form)
 	case "session.idle":
-		ev.Type = EventIdle
+		ev.Type = agent.EventIdle
 	case "session.status":
-		ev.Type = EventStatus
+		ev.Type = agent.EventStatus
 		ev.Status = props.obj("status").str("type")
 	case "session.error":
-		ev.Type = EventRunError
+		ev.Type = agent.EventRunError
 		ev.Error = jsonText(props.raw("error"))
 	case "session.next.step.failed":
-		ev.Type = EventStepFailed
+		ev.Type = agent.EventStepFailed
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.Error = jsonText(props.raw("error"))
 	case "session.next.prompted", "session.next.prompt.admitted":
-		ev.Type = EventPrompted
+		ev.Type = agent.EventPrompted
 		ev.MessageID = props.str("messageID")
 	case "message.updated":
 		info := props.obj("info")
@@ -388,7 +388,7 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 		}
 		ev.MessageID = info.str("id")
 		if info.str("role") == "assistant" && info.obj("time").number("completed") > 0 {
-			ev.Type = EventMessageDone
+			ev.Type = agent.EventMessageDone
 			ev.AssistantMessageID = ev.MessageID
 			ev.Cost = info.number("cost")
 			ev.Tokens = tokenUsage(info.obj("tokens"))
@@ -397,13 +397,13 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 			return agent.Event{}, false
 		}
 	case "session.usage.updated":
-		ev.Type = EventUsage
+		ev.Type = agent.EventUsage
 		ev.Cost = props.number("cost")
 		ev.Tokens = tokenUsage(props.obj("tokens"))
 	case "session.step.ended", "session.step.failed":
 		// The step event is the reliable per-step usage source; the 2.4.4
 		// stream does not emit message.updated for every completed step.
-		ev.Type = EventStepUsage
+		ev.Type = agent.EventStepUsage
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.Cost = props.number("cost")
 		ev.Tokens = tokenUsage(props.obj("tokens"))

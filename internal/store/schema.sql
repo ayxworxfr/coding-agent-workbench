@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     chat_id           TEXT    NOT NULL,
     thread_id         TEXT    NOT NULL DEFAULT '',
     kernel_session_id TEXT    NOT NULL DEFAULT '',
+    backend           TEXT    NOT NULL DEFAULT 'claudecode',
     workdir           TEXT    NOT NULL DEFAULT '',
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL,

@@ -69,7 +69,7 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "kernel_version": version})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "backend": s.agent.Name(), "kernel_version": version})
 }
 
 func (s *Server) sessions(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +89,9 @@ func (s *Server) providers(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
+	}
+	if providers == nil {
+		providers = []agent.Provider{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"providers": providers})
 }
