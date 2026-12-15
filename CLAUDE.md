@@ -224,23 +224,40 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
 - stream-json:
   - `system/init` (`session_id`, `model`, `claude_code_version`) supplies default
     model.
-  - `stream_event` wraps API SSE: `message_start` (message ID/model),
-    `content_block_start` (`text` or `tool_use` with `id`/`name`),
-    `content_block_delta` (`text_delta` streams; `thinking_delta` /
-    `signature_delta` ignored), `content_block_stop`.
+  - `stream_event` wraps API SSE: `message_start` (message ID/model and
+    prompt-side usage), `content_block_start` (`text` or `tool_use` with
+    `id`/`name`), `content_block_delta` (`text_delta` streams; `thinking_delta`
+    / `signature_delta` ignored), `content_block_stop`, `message_delta` (final
+    per-call `usage`, including output tokens). `message_delta` emits
+    `EventStepUsage` with that call's tokens; missing input/cache counters merge
+    from `message_start`.
   - `assistant` (`message.id`, `message.content[]`) carries complete blocks:
     `text` is fallback when no partial streamed; `tool_use` carries complete
-    `input`.
+    `input`. Its `message.usage` is only a fallback for context stats when no
+    `message_delta` usage arrived.
   - `user` (`msg.content[]` `tool_result`: `tool_use_id`, `content`, `is_error`)
     → `EventToolSuccess` / `EventToolFailed`; `content` is string or text blocks.
   - `result` (`subtype`, `is_error`, `result`, `total_cost_usd`, `usage`,
-    `modelUsage`) emits `EventUsage` (cumulative `total_cost_usd`),
-    `EventStepUsage` (turn `usage`, `modelUsage` key as model ID,
-    `contextWindow` as `ContextLimit`), then `EventIdle` or `EventRunError`.
-    `usage.output_tokens` includes thinking tokens, so `Reasoning` stays zero.
+    `modelUsage`) emits `EventUsage` (cumulative `modelUsage` tokens and
+    `total_cost_usd`), `EventStepUsage` (latest per-call usage plus
+    `modelUsage` key as model ID and `contextWindow` as `ContextLimit`), then
+    `EventIdle` or `EventRunError`. Never use `result.usage` for context: it
+    sums every main-loop call in the turn (a 15-call turn reported 1.46M while
+    the real context was ~109K). `result.usage` is only a fallback when no
+    per-call usage was seen. `usage.output_tokens` includes thinking tokens, so
+    `Reasoning` stays zero.
 - Transcript usage: Claude appends `{"type":"cost-state","totalCostUSD":...,
   "modelUsage":{...}}` after each turn. `SessionInfo` returns live counter after
   a result, else last `cost-state` (baseline after restart).
+- Cost pricing: `modelUsage[].costBasis` is `unknown` for unrecognized model IDs
+  (DeepSeek behind the Anthropic-compatible gateway), so `costUSD` /
+  `total_cost_usd` is priced at the default model rate (for example
+  $5/$25/$0.5 per Mtok on 2.1.334) and can be tens of times the real bill.
+  `CLAUDE_MODEL_PRICING` (JSON map of model ID to USD/Mtok `input`, `output`,
+  `cacheRead`, `cacheWrite`) sets `parser.costFunc` to recompute cost from
+  `modelUsage` counters; transcript baselines and compaction use the same
+  pricing. Configured models override; unpriced models keep their `costUSD`;
+  without any configured price the kernel total is used.
 - Interactive control protocol: `--permission-prompt-tool=stdio` makes the
   CLI emit `control_request` lines (`request_id`, `request.subtype`) and expose
   interactive tools (`AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`). The
@@ -452,14 +469,15 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   (`GO_FAKE_CLAUDE`/`TestMain`) for args, cwd/stream-json stdin, streaming,
   tools/results, errors, abort, crash stderr, already-running guard,
   permission control reasons (once/always/reject), AskUserQuestion form
-  reply/cancel, model-list initialize discovery, and compaction
-  success/failure/crash; stream-json, compact status and transcript/cost-state
-  tests. No network/real Claude needed.
-  Service tests cover tool-row reuse for approvals and CallID forms.
+  reply/cancel, model-list initialize discovery, multi-call context usage,
+  configured model pricing, and compaction success/failure/crash; stream-json,
+  compact status and transcript/cost-state tests. No network/real Claude
+  needed. Service tests cover tool-row reuse for approvals and CallID forms.
 - `internal/config`: `WORKBENCH_AGENT`, Claude settings, permission
-  normalization, startup timeout fallback. `internal/store`: backend migration
-  and backend-scoped `ResetRunningRuns`. `internal/render`: labels, icons, JSON
-  argument summaries.
+  normalization, `CLAUDE_MODEL_PRICING` parsing/validation, startup timeout
+  fallback. `internal/store`: backend migration and backend-scoped
+  `ResetRunningRuns`. `internal/render`: labels, icons, JSON argument
+  summaries.
 - `internal/channel/feishu`: cards, `adaptMarkdown`, approval/form layout and
   callbacks (including callback card response), file/image/post extraction,
   lazy resource download, quoted-file resolution, upload/send via `httptest`.

@@ -64,6 +64,67 @@ func TestParserTextStreamAndResult(t *testing.T) {
 	}
 }
 
+func TestParserStepUsageTracksLatestCall(t *testing.T) {
+	p := newParser("ses_1")
+	lines := []string{
+		`{"type":"system","subtype":"init","session_id":"cli_1","model":"deepseek-flash"}`,
+		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"deepseek-flash","usage":{"input_tokens":1000,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}`,
+		`{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":50}}}`,
+		`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"call_1","name":"Bash","input":{"command":"echo hi"}}],"usage":{"input_tokens":1000,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}`,
+		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","model":"deepseek-flash","usage":{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}}}}`,
+		`{"type":"stream_event","event":{"type":"message_delta","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}}}`,
+		`{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}}}`,
+		`{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.05,"usage":{"input_tokens":1100,"output_tokens":70,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0},"modelUsage":{"deepseek-flash":{"inputTokens":1100,"outputTokens":70,"cacheReadInputTokens":1000,"cacheCreationInputTokens":0,"contextWindow":1000000,"costUSD":0.05,"costBasis":"unknown"}}}`,
+	}
+	var events []agent.Event
+	for _, line := range lines {
+		events = append(events, p.handleLine([]byte(line))...)
+	}
+	var stepTotals []int64
+	for _, ev := range events {
+		switch ev.Type {
+		case agent.EventStepUsage:
+			stepTotals = append(stepTotals, ev.Tokens.Total())
+		case agent.EventUsage:
+			// Session token totals stay cumulative (from modelUsage), even
+			// though the context stat uses only the latest call.
+			if ev.Tokens.Total() != 2170 {
+				t.Fatalf("session tokens = %+v", ev.Tokens)
+			}
+		}
+	}
+	if len(stepTotals) != 3 || stepTotals[0] != 1050 || stepTotals[1] != 1120 || stepTotals[2] != 1120 {
+		t.Fatalf("step totals = %v, want [1050 1120 1120]", stepTotals)
+	}
+}
+
+func TestParserUsesConfiguredModelPricing(t *testing.T) {
+	p := newParser("ses_1")
+	pricing := map[string]ModelPricing{
+		"deepseek-flash": {Input: 0.15, Output: 0.6, CacheRead: 0.003, CacheWrite: 0.15},
+	}
+	p.costFunc = func(models map[string]modelUsage, total float64) float64 {
+		return costFromModelUsage(models, total, pricing)
+	}
+	events := p.handleLine([]byte(`{"type":"result","subtype":"success","total_cost_usd":3.628993,"usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{"deepseek-flash":{"inputTokens":1100,"outputTokens":70,"cacheReadInputTokens":1000,"cacheCreationInputTokens":0,"costUSD":3.628993,"costBasis":"unknown"}}}`))
+	want := (1100*0.15 + 70*0.6 + 1000*0.003) / 1e6
+	var found bool
+	for _, ev := range events {
+		if ev.Type == agent.EventUsage {
+			found = true
+			if diff := ev.Cost - want; diff > 1e-12 || diff < -1e-12 {
+				t.Fatalf("cost = %v, want %v", ev.Cost, want)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("missing usage event: %+v", events)
+	}
+	if p.lastResult == nil || p.lastResult.TotalCostUSD != want {
+		t.Fatalf("lastResult cost = %+v, want %v", p.lastResult, want)
+	}
+}
+
 func TestParserAssistantFallbackWithoutStreamEvents(t *testing.T) {
 	p := newParser("ses_1")
 	lines := []string{

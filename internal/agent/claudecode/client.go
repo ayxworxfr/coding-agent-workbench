@@ -33,7 +33,10 @@ type Config struct {
 	PermissionMode  string
 	AllowedTools    []string
 	DisallowedTools []string
-	Logger          *slog.Logger
+	// ModelPricing overrides Claude Code's cost estimate for models it does
+	// not recognize; rates are USD per million tokens.
+	ModelPricing map[string]ModelPricing
+	Logger       *slog.Logger
 }
 
 var _ agent.Agent = (*Client)(nil)
@@ -44,6 +47,7 @@ type Client struct {
 	permissionMode  string
 	allowedTools    []string
 	disallowedTools []string
+	pricing         map[string]ModelPricing
 	log             *slog.Logger
 
 	events     chan agent.Event
@@ -97,6 +101,7 @@ func New(cfg Config) *Client {
 		permissionMode:  strings.TrimSpace(cfg.PermissionMode),
 		allowedTools:    append([]string(nil), cfg.AllowedTools...),
 		disallowedTools: append([]string(nil), cfg.DisallowedTools...),
+		pricing:         normalizePricing(cfg.ModelPricing),
 		log:             log,
 		events:          make(chan agent.Event, 256),
 		prompts:         make(map[string]*runningPrompt),
@@ -107,6 +112,16 @@ func New(cfg Config) *Client {
 }
 
 func (c *Client) Name() string { return "claudecode" }
+
+func (c *Client) configureParser(p *parser) {
+	if len(c.pricing) == 0 {
+		return
+	}
+	pricing := c.pricing
+	p.costFunc = func(models map[string]modelUsage, total float64) float64 {
+		return costFromModelUsage(models, total, pricing)
+	}
+}
 
 func (c *Client) Health(ctx context.Context) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -366,6 +381,7 @@ func (c *Client) runPrompt(session agent.Session, text string, proc *runningProm
 	go func() { stderrCh <- readTail(stderr, 8*1024) }()
 
 	p := newParser(session.ID)
+	c.configureParser(p)
 	// Mark the run as active immediately: the service ignores an idle event
 	// that arrives too soon after a prompt with no activity (it may belong to
 	// the previous turn).
@@ -385,10 +401,11 @@ func (c *Client) runPrompt(session agent.Session, text string, proc *runningProm
 	var terminalEvents []agent.Event
 
 	var (
-		costKnown  bool
-		runCost    float64
-		stepTokens agent.TokenUsage
-		stepModel  agent.ModelRef
+		costKnown   bool
+		runCost     float64
+		usageTokens agent.TokenUsage
+		stepTokens  agent.TokenUsage
+		stepModel   agent.ModelRef
 	)
 	flushUsage := func() {
 		if !costKnown {
@@ -399,22 +416,26 @@ func (c *Client) runPrompt(session agent.Session, text string, proc *runningProm
 			model = agent.ModelRef{ProviderID: providerID, ID: p.initModel}
 			c.recordModel(p.initModel, 0)
 		}
-		// result.usage is per-turn while result.total_cost_usd is cumulative;
-		// keep SessionUsage.Tokens cumulative too. After a restart the previous
-		// total comes from the transcript's cost-state record.
-		c.mu.Lock()
-		prev, hasPrev := c.sessionUsage[session.ID]
-		c.mu.Unlock()
-		tokens := stepTokens
-		if hasPrev {
-			tokens = addTokens(prev.Tokens, stepTokens)
-		} else if path := sessionFile(session.ID); path != "" {
-			if baseline, ok := readSessionUsage(path); ok {
-				if baseline.Cost < runCost {
-					tokens = addTokens(baseline.Tokens, stepTokens)
-				} else {
-					// The transcript already includes this turn.
-					tokens = baseline.Tokens
+		// modelUsage counters and total_cost_usd are cumulative across the
+		// session, including earlier turns restored from the transcript.
+		tokens := usageTokens
+		if tokens.Total() == 0 {
+			// Older or synthetic result lines without modelUsage counters:
+			// accumulate the turn's usage on the previous total/baseline.
+			c.mu.Lock()
+			prev, hasPrev := c.sessionUsage[session.ID]
+			c.mu.Unlock()
+			tokens = stepTokens
+			if hasPrev {
+				tokens = addTokens(prev.Tokens, stepTokens)
+			} else if path := sessionFile(session.ID); path != "" {
+				if baseline, ok := readSessionUsage(path, c.pricing); ok {
+					if baseline.Cost < runCost {
+						tokens = addTokens(baseline.Tokens, stepTokens)
+					} else {
+						// The transcript already includes this turn.
+						tokens = baseline.Tokens
+					}
 				}
 			}
 		}
@@ -429,6 +450,7 @@ func (c *Client) runPrompt(session agent.Session, text string, proc *runningProm
 			case agent.EventUsage:
 				runCost = ev.Cost
 				costKnown = true
+				usageTokens = ev.Tokens
 			case agent.EventStepUsage:
 				stepTokens = ev.Tokens
 				if !ev.Model.Empty() {
@@ -661,6 +683,7 @@ func (c *Client) runCompact(sessionID string, proc *runningPrompt, cmd *exec.Cmd
 	go func() { stderrCh <- readTail(stderr, 8*1024) }()
 
 	p := newParser(sessionID)
+	c.configureParser(p)
 	c.emit(agent.Event{Type: agent.EventCompactionStarted, SessionID: sessionID})
 
 	reader := bufio.NewReaderSize(stdout, 64*1024)
@@ -754,7 +777,7 @@ func (c *Client) SessionInfo(_ context.Context, sessionID string) (agent.Session
 		return usage, nil
 	}
 	if path := sessionFile(sessionID); path != "" {
-		if usage, ok := readSessionUsage(path); ok {
+		if usage, ok := readSessionUsage(path, c.pricing); ok {
 			return usage, nil
 		}
 	}

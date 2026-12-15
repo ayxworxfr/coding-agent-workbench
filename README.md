@@ -64,7 +64,7 @@ curl -s http://127.0.0.1:8090/readyz
 
 直接发送文字就是任务。同一会话同一时间只允许一轮，运行中发送新任务会被拒绝，需要先 `/stop`。压缩期间不接受新任务，`/new` 和 `/cwd` 也会被拒绝。
 
-回复标题显示模型、上下文占用和会话累计花费；页脚显示上下文 token、缓存命中率、本轮花费和用时。未知指标自动省略，免费模型显示“免费”。例如标题 `✅ DeepSeek Flash · 2% · 会话 $0.024`，页脚 `上下文 19K/1M · 缓存 88% · 本轮 $0.001 · 用时 1m23s`。
+回复标题显示模型、上下文占用和会话累计花费；页脚显示上下文 token、缓存命中率、本轮花费和用时。未知指标自动省略，免费模型显示“免费”。例如标题 `✅ DeepSeek Flash · 2% · 会话 $0.024`，页脚 `上下文 19K/1M · 缓存 88% · 本轮 $0.001 · 用时 1m23s`。上下文占用取最近一次模型 API 调用的 token 数；Claude Code 接入不认识的模型时，成本默认按 Claude Code 的估算单价显示，可配置 `CLAUDE_MODEL_PRICING` 按真实单价重算。
 
 ### 文件收发
 
@@ -138,6 +138,7 @@ curl -s http://127.0.0.1:8090/readyz
 | `CLAUDE_MODEL` | 传给 `claude --model`；留空使用 Claude Code 默认模型 |
 | `CLAUDE_PERMISSION_MODE` | `bypassPermissions`（默认）、`acceptEdits`、`auto`、`manual`（`default` 同义，交互审批）、`dontAsk`、`plan` |
 | `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS` | 传给 `--allowedTools` / `--disallowedTools`，逗号分隔，如 `Bash(git *),Read,Edit` |
+| `CLAUDE_MODEL_PRICING` | 可选 JSON，按每百万 token 的美元单价覆盖 Claude Code 对未知模型的成本估算，如 `{"deepseek-flash":{"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0.15}}` |
 
 `HTTPS_PROXY`、`HTTP_PROXY`、`NO_PROXY` 等由进程继承。白名单为空时会拒绝所有人并回复对方 ID，方便首次接入；生产环境不要留空运行。
 
@@ -151,10 +152,10 @@ curl -s http://127.0.0.1:8090/readyz
 
 - 首次对会话发消息使用 `--session-id <uuid>` 新建 Claude Code 会话；检测到 transcript 后改用 `--resume <uuid>` 续接上下文。
 - 以会话工作目录作为 `cmd.Dir`，运行 `claude --print --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool=stdio`。用户任务以 stream-json 用户消息写入 stdin；stdin 在本轮结束前保持打开，用于回复权限和交互表单的控制请求，收到 `result` 后关闭。
-- 解析 stream-json：文本增量/完整块用于回答，`tool_use` / `tool_result` 用于工具区，`result` 中的 `total_cost_usd`、`usage`、`modelUsage.contextWindow` 用于标题和页脚。
+- 解析 stream-json：文本增量/完整块用于回答，`tool_use` / `tool_result` 用于工具区。上下文占用取每次 API 调用的 `message_start`/`message_delta` 用量（最近一次调用为准）；`result` 的 `modelUsage`、`total_cost_usd` 用于累计 token、上下文窗口和会话花费。`result.usage` 是一轮内多次模型调用的合计，不能当作上下文占用。Claude Code 不认识的模型（如经兼容网关接入的 `deepseek-flash`）默认按 Claude Code 的估算单价计费，配置 `CLAUDE_MODEL_PRICING` 后会用 `modelUsage` 的 token 数和真实单价重算花费。
 - **交互表单**：Claude Code 调用 `AskUserQuestion` 时，工作台将其渲染为与 OpenCode 一致的交互表单（支持单选和多选，飞书卡片 / Telegram 逐题键盘），用户选择后把答案写回 `AskUserQuestion` 的工具结果并继续本轮任务。
 - **交互审批**：当 `CLAUDE_PERMISSION_MODE` 为 `manual`（`default` 同义）、`acceptEdits` 或 `auto` 等会询问的模式时，需要审批的工具调用通过 `can_use_tool` 控制请求发成审批卡片；`允许一次` 放行本次调用，`总是允许` 应用 Claude Code 建议的权限规则（无建议时添加当前会话的允许规则），`拒绝` 会把拒绝原因返回给模型。`ExitPlanMode` 等需要用户确认的工具也走同一审批流程。
-- `/stop`、超时和进程退出会终止整个进程组；重启后从 transcript 最后一条 `cost-state` 恢复累计花费基线。
+- `/stop`、超时和进程退出会终止整个进程组；重启后从 transcript 最后一条 `cost-state` 恢复累计花费基线（配置 `CLAUDE_MODEL_PRICING` 时按相同单价重算）。
 - 模型目录：`GET /api/v1/providers` 通过无头 CLI 的 `initialize` 控制响应读取可用模型并缓存，同时合并 `CLAUDE_MODEL` 和已观测到的会话模型。
 - `/readyz` 的 `kernel_version` 来自 `claude --version`，`backend` 为 `claudecode`。
 

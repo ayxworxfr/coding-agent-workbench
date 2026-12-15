@@ -60,6 +60,8 @@ func runFakeClaude() {
 		writeLines(fakeTextLines)
 	case "tool":
 		writeLines(fakeToolLines)
+	case "multi":
+		writeLines(fakeMultiLines)
 	case "error":
 		writeLines(fakeErrorLines)
 	case "compact":
@@ -193,6 +195,22 @@ var fakeToolLines = []string{
 	`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"hi\n","is_error":false}]},"session_id":"cli_session"}`,
 	`{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"done"}]},"session_id":"cli_session"}`,
 	fakeResultLine,
+}
+
+var fakeMultiLines = []string{
+	`{"type":"system","subtype":"init","session_id":"cli_session","model":"deepseek-flash","claude_code_version":"2.1.346"}`,
+	`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"deepseek-flash","usage":{"input_tokens":1000,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}},"session_id":"cli_session"}`,
+	`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"Bash"}},"session_id":"cli_session"}`,
+	`{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":50}},"session_id":"cli_session"}`,
+	`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"call_1","name":"Bash","input":{"command":"echo hi"}}],"usage":{"input_tokens":1000,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"cli_session"}`,
+	`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"hi\n","is_error":false}]},"session_id":"cli_session"}`,
+	`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","model":"deepseek-flash","usage":{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}}},"session_id":"cli_session"}`,
+	`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"session_id":"cli_session"}`,
+	`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}},"session_id":"cli_session"}`,
+	`{"type":"stream_event","event":{"type":"content_block_stop","index":0},"session_id":"cli_session"}`,
+	`{"type":"stream_event","event":{"type":"message_delta","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}},"session_id":"cli_session"}`,
+	`{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}},"session_id":"cli_session"}`,
+	`{"type":"result","subtype":"success","is_error":false,"total_cost_usd":3.628993,"usage":{"input_tokens":1100,"output_tokens":70,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0},"modelUsage":{"deepseek-flash":{"inputTokens":1100,"outputTokens":70,"cacheReadInputTokens":1000,"cacheCreationInputTokens":0,"contextWindow":1000000,"costUSD":3.628993,"costBasis":"unknown"}},"session_id":"cli_session"}`,
 }
 
 var fakeErrorLines = []string{
@@ -935,6 +953,57 @@ func TestListProvidersDiscoversCLIModels(t *testing.T) {
 	again, err := c.ListProviders(ctx)
 	if err != nil || len(again) != 1 || len(again[0].Models) != 2 {
 		t.Fatalf("second providers = %+v err=%v", again, err)
+	}
+}
+
+func TestPromptMultiCallContextAndPricing(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	c, ctx, _ := newFakeClient(t, "multi", Config{
+		ModelPricing: map[string]ModelPricing{
+			"deepseek-flash": {Input: 0.15, Output: 0.6, CacheRead: 0.003, CacheWrite: 0.15},
+		},
+	})
+	events := c.Stream(ctx)
+	session, err := c.CreateSession(ctx, "multi", t.TempDir())
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := c.Prompt(ctx, session, "run echo"); err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+	got := collectUntil(t, events, agent.EventIdle)
+
+	wantCost := (1100*0.15 + 70*0.6 + 1000*0.003) / 1e6
+	var lastStep agent.Event
+	var sawUsage bool
+	for _, ev := range got {
+		switch ev.Type {
+		case agent.EventStepUsage:
+			lastStep = ev
+		case agent.EventUsage:
+			sawUsage = true
+			if diff := ev.Cost - wantCost; diff > 1e-12 || diff < -1e-12 {
+				t.Fatalf("usage cost = %v, want %v", ev.Cost, wantCost)
+			}
+		}
+	}
+	if !sawUsage || lastStep.Type != agent.EventStepUsage {
+		t.Fatalf("missing usage events: %+v", got)
+	}
+	// Two API calls summed by result.usage would be 2170; context must use
+	// only the latest call (100 + 1000 + 20).
+	if lastStep.Tokens.Total() != 1120 || lastStep.ContextLimit != 1000000 || lastStep.Model.ID != "deepseek-flash" {
+		t.Fatalf("last step usage = %+v", lastStep)
+	}
+	usage, err := c.SessionInfo(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("session info: %v", err)
+	}
+	if diff := usage.Cost - wantCost; diff > 1e-12 || diff < -1e-12 {
+		t.Fatalf("session cost = %v, want %v", usage.Cost, wantCost)
+	}
+	if usage.Tokens.Total() != 2170 {
+		t.Fatalf("session tokens = %+v", usage.Tokens)
 	}
 }
 

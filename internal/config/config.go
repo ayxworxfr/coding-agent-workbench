@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -72,12 +73,22 @@ type OpenCode struct {
 	RequestTimeout time.Duration
 }
 
+// ModelPricing is the USD price per million tokens used to compute Claude
+// Code costs when the CLI does not recognize the model ID.
+type ModelPricing struct {
+	Input      float64 `json:"input"`
+	Output     float64 `json:"output"`
+	CacheRead  float64 `json:"cacheRead"`
+	CacheWrite float64 `json:"cacheWrite"`
+}
+
 type ClaudeCode struct {
 	Binary          string
 	Model           string
 	PermissionMode  string
 	AllowedTools    []string
 	DisallowedTools []string
+	ModelPricing    map[string]ModelPricing
 }
 
 // Load reads and validates the configuration. Only fields required by an
@@ -175,7 +186,37 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.Agent.ClaudeCode.PermissionMode = mode
+	pricing, err := parseModelPricing(env("CLAUDE_MODEL_PRICING", ""))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Agent.ClaudeCode.ModelPricing = pricing
 	return cfg, nil
+}
+
+func parseModelPricing(raw string) (map[string]ModelPricing, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var pricing map[string]ModelPricing
+	if err := dec.Decode(&pricing); err != nil {
+		return nil, fmt.Errorf("CLAUDE_MODEL_PRICING: %w", err)
+	}
+	if len(pricing) == 0 {
+		return nil, nil
+	}
+	for model, p := range pricing {
+		if strings.TrimSpace(model) == "" {
+			return nil, fmt.Errorf("CLAUDE_MODEL_PRICING: model id is empty")
+		}
+		if p.Input < 0 || p.Output < 0 || p.CacheRead < 0 || p.CacheWrite < 0 {
+			return nil, fmt.Errorf("CLAUDE_MODEL_PRICING: %s has a negative rate", model)
+		}
+	}
+	return pricing, nil
 }
 
 // parseClaudePermissionMode accepts the option names from `claude --help` in

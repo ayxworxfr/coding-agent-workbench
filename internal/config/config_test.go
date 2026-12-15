@@ -90,6 +90,28 @@ func TestLoadDefaultPermissionModeAlias(t *testing.T) {
 	}
 }
 
+func TestLoadClaudeModelPricing(t *testing.T) {
+	t.Setenv("WORKBENCH_WORKDIR", t.TempDir())
+	t.Setenv("WORKBENCH_ENV_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("CLAUDE_MODEL_PRICING", `{"deepseek-flash":{"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0.15}}`)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	price, ok := cfg.Agent.ClaudeCode.ModelPricing["deepseek-flash"]
+	if !ok || price.Input != 0.15 || price.Output != 0.6 || price.CacheRead != 0.003 || price.CacheWrite != 0.15 {
+		t.Fatalf("pricing = %+v", cfg.Agent.ClaudeCode.ModelPricing)
+	}
+	t.Setenv("CLAUDE_MODEL_PRICING", `{"deepseek-flash":{"input":-1}}`)
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an error for negative model pricing")
+	}
+	t.Setenv("CLAUDE_MODEL_PRICING", `{"deepseek-flash":{"input":1,"bogus":2}}`)
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an error for an unknown pricing field")
+	}
+}
+
 func TestLoadRejectsBadAgentSettings(t *testing.T) {
 	t.Setenv("WORKBENCH_WORKDIR", t.TempDir())
 	t.Setenv("WORKBENCH_ENV_FILE", filepath.Join(t.TempDir(), "missing"))

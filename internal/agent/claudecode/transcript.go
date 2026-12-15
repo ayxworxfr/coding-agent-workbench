@@ -72,7 +72,7 @@ type costStateRecord struct {
 // record in a transcript. Claude Code writes cost-state after each turn with
 // the session's running total, which makes it the right baseline when the
 // workbench resumes a session after a restart.
-func readSessionUsage(path string) (agent.SessionUsage, bool) {
+func readSessionUsage(path string, pricing map[string]ModelPricing) (agent.SessionUsage, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return agent.SessionUsage{}, false
@@ -98,7 +98,7 @@ func readSessionUsage(path string) (agent.SessionUsage, bool) {
 		return agent.SessionUsage{}, false
 	}
 
-	usage := agent.SessionUsage{Cost: last.TotalCostUSD}
+	usage := agent.SessionUsage{Cost: costFromModelUsage(last.ModelUsage, last.TotalCostUSD, pricing)}
 	var bestModel string
 	var bestWeight int64
 	for model, mu := range last.ModelUsage {

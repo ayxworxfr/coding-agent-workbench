@@ -32,12 +32,25 @@ func New(cfg config.Agent, log *slog.Logger) (agent.Agent, error) {
 			Logger:         log,
 		}), nil
 	case "", config.BackendClaudeCode:
+		var pricing map[string]claudecode.ModelPricing
+		if len(cfg.ClaudeCode.ModelPricing) > 0 {
+			pricing = make(map[string]claudecode.ModelPricing, len(cfg.ClaudeCode.ModelPricing))
+			for model, p := range cfg.ClaudeCode.ModelPricing {
+				pricing[model] = claudecode.ModelPricing{
+					Input:      p.Input,
+					Output:     p.Output,
+					CacheRead:  p.CacheRead,
+					CacheWrite: p.CacheWrite,
+				}
+			}
+		}
 		return claudecode.New(claudecode.Config{
 			Binary:          cfg.ClaudeCode.Binary,
 			Model:           cfg.ClaudeCode.Model,
 			PermissionMode:  cfg.ClaudeCode.PermissionMode,
 			AllowedTools:    cfg.ClaudeCode.AllowedTools,
 			DisallowedTools: cfg.ClaudeCode.DisallowedTools,
+			ModelPricing:    pricing,
 			Logger:          log,
 		}), nil
 	default:
