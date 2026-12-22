@@ -118,7 +118,7 @@ curl -s http://127.0.0.1:8090/readyz
 | `WORKBENCH_LOG_LEVEL` / `WORKBENCH_LOG_FORMAT` | 日志级别默认 `info`；格式 `json` 或 `text`，默认 `json` |
 | `WORKBENCH_STREAM_INTERVAL` | 流式刷新间隔，默认 `1500ms` |
 | `WORKBENCH_APPROVAL_TIMEOUT` | 审批超时，默认 `10m` |
-| `WORKBENCH_RUN_TIMEOUT` | 单轮超时，默认 `30m` |
+| `WORKBENCH_RUN_TIMEOUT` | 单轮超时，默认 `2h` |
 | `WORKBENCH_MAX_FILE_BYTES` | 单个上传/发送文件上限（字节），默认 `20971520`（20 MiB） |
 | `WORKBENCH_AGENT` | 执行内核：`claudecode`（默认）或 `opencode` |
 | `AGENT_STARTUP_TIMEOUT` | 等待内核就绪超时，默认 `60s`；未设置时回退 `OPENCODE_STARTUP_TIMEOUT` |

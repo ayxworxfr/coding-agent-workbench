@@ -23,6 +23,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Workbench.MaxFileBytes != 20<<20 {
 		t.Fatalf("max file bytes = %d", cfg.Workbench.MaxFileBytes)
 	}
+	if cfg.Workbench.RunTimeout != 2*time.Hour {
+		t.Fatalf("run timeout = %s", cfg.Workbench.RunTimeout)
+	}
 	t.Setenv("WORKBENCH_MAX_FILE_BYTES", "1048576")
 	cfg, err = Load()
 	if err != nil {

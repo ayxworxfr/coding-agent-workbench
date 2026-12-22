@@ -105,7 +105,7 @@ func Load() (Config, error) {
 			LogFormat:       strings.ToLower(env("WORKBENCH_LOG_FORMAT", "json")),
 			StreamInterval:  envDuration("WORKBENCH_STREAM_INTERVAL", 1500*time.Millisecond),
 			ApprovalTimeout: envDuration("WORKBENCH_APPROVAL_TIMEOUT", 10*time.Minute),
-			RunTimeout:      envDuration("WORKBENCH_RUN_TIMEOUT", 30*time.Minute),
+			RunTimeout:      envDuration("WORKBENCH_RUN_TIMEOUT", 2*time.Hour),
 			MaxFileBytes:    envInt64("WORKBENCH_MAX_FILE_BYTES", 20<<20),
 		},
 		Feishu: Feishu{
