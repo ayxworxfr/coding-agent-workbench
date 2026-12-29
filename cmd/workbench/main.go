@@ -15,6 +15,7 @@ import (
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/httpapi"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/logging"
+	"github.com/ayxworxfr/coding-agent-workbench/internal/scheduler"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/service"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
 )
@@ -71,11 +72,27 @@ func run() error {
 	}
 
 	svc := service.New(cfg, log, st, ag, channels...)
+	var sched *scheduler.Scheduler
+	if cfg.Workbench.Schedules != "" {
+		tasks, err := scheduler.LoadFile(cfg.Workbench.Schedules)
+		if err != nil {
+			return err
+		}
+		sched, err = scheduler.New(tasks, st, cfg.Workbench.Workdir, log, func(ctx context.Context, action scheduler.Action) error {
+			return svc.RunScheduledPrompt(ctx, action.Platform, action.UserID, action.ChatID, action.ThreadID, action.Prompt)
+		})
+		if err != nil {
+			return err
+		}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := svc.Start(ctx); err != nil {
 		return err
+	}
+	if sched != nil {
+		sched.Start(ctx)
 	}
 	api := httpapi.New(cfg.Workbench.Listen, log, st, ag)
 	apiErr := make(chan error, 1)
@@ -98,6 +115,9 @@ func run() error {
 	done := make(chan struct{})
 	go func() {
 		svc.Wait()
+		if sched != nil {
+			sched.Wait()
+		}
 		close(done)
 	}()
 	select {

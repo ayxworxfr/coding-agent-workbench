@@ -1,0 +1,38 @@
+{
+  "tasks": [
+    {
+      "id": "daily-brief",
+      "name": "每日热点 · 每日 06:00 推送飞书",
+      "cron": "0 6 * * *",
+      "tz": "Asia/Shanghai",
+      "action": {
+        "type": "shell",
+        "command": "python3 /srv/workbench/workspace/.claude/skills/daily-brief/scripts/brief.py --send"
+      }
+    },
+    {
+      "id": "morning-weather",
+      "name": "北京天气 · 每日 08:00 推送飞书",
+      "cron": "0 8 * * *",
+      "tz": "Asia/Shanghai",
+      "action": {
+        "type": "shell",
+        "command": "bash /srv/workbench/scripts/weather-notify.sh"
+      }
+    },
+    {
+      "id": "morning-summary",
+      "name": "每日提醒（通过当前 Agent 后端执行）",
+      "cron": "0 7 * * *",
+      "tz": "Asia/Shanghai",
+      "action": {
+        "type": "prompt",
+        "prompt": "查一下今天北京的天气和限行，简短告诉我。",
+        "platform": "feishu",
+        "user_id": "ou_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "chat_id": "oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "thread_id": ""
+      }
+    }
+  ]
+}

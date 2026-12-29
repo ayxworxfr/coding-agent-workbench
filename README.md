@@ -120,6 +120,7 @@ curl -s http://127.0.0.1:8090/readyz
 | `WORKBENCH_APPROVAL_TIMEOUT` | 审批超时，默认 `10m` |
 | `WORKBENCH_RUN_TIMEOUT` | 单轮超时，默认 `2h` |
 | `WORKBENCH_MAX_FILE_BYTES` | 单个上传/发送文件上限（字节），默认 `20971520`（20 MiB） |
+| `WORKBENCH_SCHEDULES` | 可选，内置定时任务 JSON 文件路径；不依赖 OpenCode |
 | `WORKBENCH_AGENT` | 执行内核：`claudecode`（默认）或 `opencode` |
 | `AGENT_STARTUP_TIMEOUT` | 等待内核就绪超时，默认 `60s`；未设置时回退 `OPENCODE_STARTUP_TIMEOUT` |
 | `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书企业自建应用 |
@@ -141,6 +142,28 @@ curl -s http://127.0.0.1:8090/readyz
 | `CLAUDE_MODEL_PRICING` | 可选 JSON，按每百万 token 的美元单价覆盖 Claude Code 对未知模型的成本估算，如 `{"deepseek-flash":{"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0.15}}` |
 
 `HTTPS_PROXY`、`HTTP_PROXY`、`NO_PROXY` 等由进程继承。白名单为空时会拒绝所有人并回复对方 ID，方便首次接入；生产环境不要留空运行。
+
+### 定时任务
+
+workbench 自带 cron 调度器，读取 `WORKBENCH_SCHEDULES` 指向的 JSON 文件，不依赖 OpenCode；Claude Code 后端只需要 `workbench.service` 就能运行定时任务。配置示例见 [`deploy/schedules.example.json`](deploy/schedules.example.json)：
+
+```json
+{
+  "tasks": [
+    {
+      "id": "daily-brief",
+      "name": "每日热点",
+      "cron": "0 6 * * *",
+      "tz": "Asia/Shanghai",
+      "action": {"type": "shell", "command": "python3 /path/to/brief.py --send"}
+    }
+  ]
+}
+```
+
+- `action.type = "shell"`：直接执行 shell 命令，不经过模型；命令的工作目录是 `WORKBENCH_WORKDIR`，超时 10 分钟。
+- `action.type = "prompt"`：通过当前配置的 Agent 后端（`claudecode` 或 `opencode`）在指定会话执行 prompt，并需要 `platform`、`user_id`、`chat_id`（可选 `thread_id`）。执行结果照常发到对应聊天。
+- 每个任务的最近运行时间与状态保存在 workbench SQLite 的 `scheduled_task_state` 表；重启后最多补跑 30 分钟内错过的任务。修改任务文件后重启 workbench 生效。
 
 ## 执行内核
 

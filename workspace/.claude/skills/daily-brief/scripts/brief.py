@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fetch hot topics, ask an LLM for a short readable brief, and push it to Feishu.
 
-Stdlib only. Designed to be run by a scheduler (OpenCode automation shell action)
+Stdlib only. Designed to be run by a scheduler (workbench scheduled shell task)
 or manually with --dry-run / --send.
 """
 import argparse

@@ -29,6 +29,7 @@ type Workbench struct {
 	ApprovalTimeout time.Duration
 	RunTimeout      time.Duration
 	MaxFileBytes    int64
+	Schedules       string
 }
 
 type Feishu struct {
@@ -107,6 +108,7 @@ func Load() (Config, error) {
 			ApprovalTimeout: envDuration("WORKBENCH_APPROVAL_TIMEOUT", 10*time.Minute),
 			RunTimeout:      envDuration("WORKBENCH_RUN_TIMEOUT", 2*time.Hour),
 			MaxFileBytes:    envInt64("WORKBENCH_MAX_FILE_BYTES", 20<<20),
+			Schedules:       env("WORKBENCH_SCHEDULES", ""),
 		},
 		Feishu: Feishu{
 			AppID:          env("FEISHU_APP_ID", ""),

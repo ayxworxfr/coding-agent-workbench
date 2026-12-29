@@ -48,6 +48,12 @@ type Approval struct {
 	ResolvedAt   *time.Time `json:"resolved_at,omitempty"`
 }
 
+type ScheduledTaskState struct {
+	TaskID     string    `json:"task_id"`
+	LastRunAt  time.Time `json:"last_run_at"`
+	LastStatus string    `json:"last_status"`
+}
+
 type Store struct {
 	db *sql.DB
 }
@@ -340,4 +346,39 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]Session, error) 
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) GetScheduledTaskState(ctx context.Context, taskID string) (ScheduledTaskState, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT task_id, last_run_at, last_status
+		FROM scheduled_task_state WHERE task_id = ?`, taskID)
+	var out ScheduledTaskState
+	var lastRun int64
+	err := row.Scan(&out.TaskID, &lastRun, &out.LastStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ScheduledTaskState{}, false, nil
+	}
+	if err != nil {
+		return ScheduledTaskState{}, false, fmt.Errorf("get scheduled task state: %w", err)
+	}
+	if lastRun > 0 {
+		out.LastRunAt = time.Unix(lastRun, 0)
+	}
+	return out, true, nil
+}
+
+func (s *Store) SaveScheduledTaskState(ctx context.Context, state ScheduledTaskState) error {
+	now := time.Now().Unix()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO scheduled_task_state (task_id, last_run_at, last_status, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (task_id) DO UPDATE SET
+			last_run_at = excluded.last_run_at,
+			last_status = excluded.last_status,
+			updated_at = excluded.updated_at`,
+		state.TaskID, state.LastRunAt.Unix(), state.LastStatus, now)
+	if err != nil {
+		return fmt.Errorf("save scheduled task state: %w", err)
+	}
+	return nil
 }

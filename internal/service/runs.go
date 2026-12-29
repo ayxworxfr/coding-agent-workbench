@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -13,6 +14,28 @@ import (
 	"github.com/ayxworxfr/coding-agent-workbench/internal/render"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
 )
+
+// RunScheduledPrompt starts a scheduled prompt in the target chat through the
+// active agent backend. The scheduler calls this directly instead of going
+// through a channel callback, so no event ID or user whitelist check applies.
+func (s *Service) RunScheduledPrompt(ctx context.Context, platform, userID, chatID, threadID, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return errors.New("scheduled prompt is empty")
+	}
+	if platform == "" || userID == "" || chatID == "" {
+		return errors.New("scheduled prompt requires platform, user_id and chat_id")
+	}
+	if _, ok := s.channels[domain.Platform(platform)]; !ok {
+		return fmt.Errorf("channel %s is not configured", platform)
+	}
+	in := domain.Inbound{
+		Platform: domain.Platform(platform),
+		UserID:   userID,
+		ChatID:   chatID,
+		ThreadID: threadID,
+	}
+	return s.handlePrompt(ctx, in, text)
+}
 
 func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text string) error {
 	sess, err := s.sessionFor(ctx, in)

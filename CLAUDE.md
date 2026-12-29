@@ -78,6 +78,12 @@ flowchart LR
 - `internal/service` — sessions, one active run per session, event
   normalization, throttled updates, approvals/forms, commands, files. Imports
   only `internal/agent`, never a concrete adapter.
+- `internal/scheduler` — built-in cron scheduler configured by
+  `WORKBENCH_SCHEDULES`; independent of the agent backend. Supports shell
+  actions and prompt actions routed through `Service.RunScheduledPrompt` (the
+  configured `claudecode`/`opencode` backend). Per-task state is stored in
+  `scheduled_task_state`; scheduler examples live in
+  `deploy/schedules.example.json`.
 - `internal/agent` — `Agent` port, event constants (`events.go`), sentinels
   (`ErrNotFound`, `ErrFormUnsupported`, `ErrUsageUnsupported`,
   `ErrCompactUnsupported`) and optional `Bootstrapper`.
@@ -477,7 +483,8 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   normalization, `CLAUDE_MODEL_PRICING` parsing/validation, startup timeout
   fallback. `internal/store`: backend migration and backend-scoped
   `ResetRunningRuns`. `internal/render`: labels, icons, JSON argument
-  summaries.
+  summaries. `internal/scheduler`: cron parsing/timezone matching, task
+  validation, shell/prompt execution, catch-up and state persistence.
 - `internal/channel/feishu`: cards, `adaptMarkdown`, approval/form layout and
   callbacks (including callback card response), file/image/post extraction,
   lazy resource download, quoted-file resolution, upload/send via `httptest`.

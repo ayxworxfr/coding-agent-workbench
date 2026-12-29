@@ -104,6 +104,7 @@ jobs:
           cp dist/opencode/OPENCODE_LICENSE "$pkg/" 2>/dev/null || true
           cp README.md THIRD_PARTY_NOTICES.md .env.example "$pkg/"
           cp deploy/workbench.env.example "$pkg/"
+          cp deploy/schedules.example.json "$pkg/"
           mkdir -p "$pkg/systemd"
           cp deploy/systemd/workbench.service deploy/systemd/opencode.service "$pkg/systemd/"
           if [ "$GOOS" = "windows" ]; then

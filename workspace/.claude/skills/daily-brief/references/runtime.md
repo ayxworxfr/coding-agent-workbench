@@ -35,12 +35,12 @@
 
 ## 定时任务接入
 
-本仓库的 OpenCode automation 每天 06:00（Asia/Shanghai）执行：
+workbench 内置调度器读取 `WORKBENCH_SCHEDULES` 指向的 JSON 文件，每天 06:00（Asia/Shanghai）执行，不依赖 OpenCode：
 
 ```bash
 python3 "$WORKBENCH_ROOT/workspace/.claude/skills/daily-brief/scripts/brief.py" --send
 ```
 
-脚本会自动定位项目根目录和 `.env`。其他服务器上把整个 `daily-brief/` 放到任意 skills 目录后，用 cron/systemd timer 执行 `python3 <skill>/scripts/brief.py --send` 即可，也可设置 `HOT_NEWS_CHAT_ID` 指定会话。
+脚本会自动定位项目根目录和 `.env`。其他服务器上把整个 `daily-brief/` 放到任意 skills 目录后，在调度配置或 cron/systemd timer 里执行 `python3 <skill>/scripts/brief.py --send` 即可，也可设置 `HOT_NEWS_CHAT_ID` 指定会话。
 
 预览时把 `--send` 换成 `--dry-run`。

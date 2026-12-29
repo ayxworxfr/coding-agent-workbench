@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Send the Beijing weather brief to the Feishu chat that owns the workbench session.
-# Used by an automation (shell action); does not involve the model or the kernel.
+# Used by a scheduled shell task; does not involve the model or the kernel.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

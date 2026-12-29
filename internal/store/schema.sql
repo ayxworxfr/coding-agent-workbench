@@ -41,3 +41,10 @@ CREATE TABLE IF NOT EXISTS processed_events (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (platform, event_id)
 );
+
+CREATE TABLE IF NOT EXISTS scheduled_task_state (
+    task_id     TEXT    PRIMARY KEY,
+    last_run_at INTEGER NOT NULL,
+    last_status TEXT    NOT NULL DEFAULT '',
+    updated_at  INTEGER NOT NULL
+);

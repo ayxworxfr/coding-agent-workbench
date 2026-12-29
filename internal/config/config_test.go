@@ -26,6 +26,17 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Workbench.RunTimeout != 2*time.Hour {
 		t.Fatalf("run timeout = %s", cfg.Workbench.RunTimeout)
 	}
+	if cfg.Workbench.Schedules != "" {
+		t.Fatalf("schedules default = %q", cfg.Workbench.Schedules)
+	}
+	t.Setenv("WORKBENCH_SCHEDULES", "/etc/workbench/schedules.json")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("load with schedules: %v", err)
+	}
+	if cfg.Workbench.Schedules != "/etc/workbench/schedules.json" {
+		t.Fatalf("schedules = %q", cfg.Workbench.Schedules)
+	}
 	t.Setenv("WORKBENCH_MAX_FILE_BYTES", "1048576")
 	cfg, err = Load()
 	if err != nil {
