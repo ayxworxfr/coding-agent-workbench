@@ -11,7 +11,6 @@
 | `WORKBENCH_ROOT` | workbench 项目根目录（可选；未设置时向上查找 `go.mod` 或 `.env`） |
 | `WORKBENCH_ENV` | 显式指定环境文件路径（可选） |
 | `WORKBENCH_DB` | workbench SQLite 路径，用于在未指定 chat_id 时查最近的飞书会话 |
-| `HOT_NEWS_DRY_RUN=1` | 兼容旧脚本：只预览不发送 |
 
 `.env` 查找顺序：`$WORKBENCH_ENV` → `$WORKBENCH_ROOT/.env` → 当前目录 `.env` → `/etc/workbench/env`，找到第一个存在的文件即停；已存在的进程环境变量优先，不会被覆盖。
 
@@ -39,7 +38,9 @@
 本仓库的 OpenCode automation 每天 06:00（Asia/Shanghai）执行：
 
 ```bash
-bash "$WORKBENCH_ROOT/scripts/hot-news-notify.sh"
+python3 "$WORKBENCH_ROOT/workspace/.claude/skills/daily-brief/scripts/brief.py" --send
 ```
 
-薄封装自动设置 `WORKBENCH_ROOT`，可用 `DAILY_BRIEF_SCRIPT` 覆盖脚本位置，支持 `HOT_NEWS_DRY_RUN=1` 预览。其他服务器上可以直接用 cron/systemd timer 调用 `python3 <skill>/scripts/brief.py --send`，或设置 `HOT_NEWS_CHAT_ID` 后运行脚本。
+脚本会自动定位项目根目录和 `.env`。其他服务器上把整个 `daily-brief/` 放到任意 skills 目录后，用 cron/systemd timer 执行 `python3 <skill>/scripts/brief.py --send` 即可，也可设置 `HOT_NEWS_CHAT_ID` 指定会话。
+
+预览时把 `--send` 换成 `--dry-run`。

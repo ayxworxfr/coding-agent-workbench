@@ -37,7 +37,7 @@ python3 scripts/brief.py --send --raw
 
 ## 配置与接入
 
-环境变量从 `WORKBENCH_ENV`、`WORKBENCH_ROOT/.env`、当前目录 `.env` 或 `/etc/workbench/env` 自动加载，不依赖固定目录；旧式 `scripts/hot-news-notify.sh` 只是本仓库定时任务调用的薄封装。
+环境变量从 `WORKBENCH_ENV`、`WORKBENCH_ROOT/.env`、当前目录 `.env` 或 `/etc/workbench/env` 自动加载，不依赖固定目录。
 
 - 变量与聊天 ID 解析顺序：见 `references/runtime.md`
 - 修改提示词、选材规则和飞书排版：见 `references/customization.md`
