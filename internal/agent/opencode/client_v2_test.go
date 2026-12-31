@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -231,4 +232,41 @@ func TestV2StreamOnce(t *testing.T) {
 	if second := <-ch; second.Type != agent.EventTextDelta || second.Delta != "hi" {
 		t.Fatalf("second = %+v", second)
 	}
+}
+
+func TestSteerSendsDeliverySteer(t *testing.T) {
+	var got struct {
+		Text     string `json:"text"`
+		Delivery string `json:"delivery"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/session/ses_1/prompt" || r.Method != http.MethodPost {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		writeTestJSON(w, map[string]any{"data": map[string]any{"id": "msg_2"}})
+	}))
+	defer srv.Close()
+
+	c := New(Config{BaseURL: srv.URL, RequestTimeout: 5 * time.Second})
+	c.mode.Store(modeV2)
+	if err := c.Steer(context.Background(), agent.Session{ID: "ses_1"}, "补充"); err != nil {
+		t.Fatalf("steer: %v", err)
+	}
+	if got.Text != "补充" || got.Delivery != "steer" {
+		t.Fatalf("steer body = %+v", got)
+	}
+
+	t.Run("v1 unsupported", func(t *testing.T) {
+		c := New(Config{})
+		c.mode.Store(modeV1)
+		err := c.Steer(context.Background(), agent.Session{ID: "ses_1"}, "补充")
+		if !errors.Is(err, agent.ErrSteerUnsupported) {
+			t.Fatalf("steer error = %v, want ErrSteerUnsupported", err)
+		}
+	})
 }

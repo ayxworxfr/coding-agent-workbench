@@ -189,3 +189,11 @@ func TestNormalizeV2Interrupted(t *testing.T) {
 		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
 	}
 }
+
+func TestNormalizeV2InboxDelivered(t *testing.T) {
+	raw := []byte(`{"id":"evt_inbox","type":"session.inbox.delivered","data":{"sessionID":"ses_1"}}`)
+	ev, ok := normalizeEvent(raw)
+	if !ok || ev.Type != agent.EventSteerDelivered || ev.SessionID != "ses_1" {
+		t.Fatalf("unexpected event: %+v ok=%v", ev, ok)
+	}
+}

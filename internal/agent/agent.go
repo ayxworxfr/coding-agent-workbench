@@ -27,6 +27,14 @@ var ErrCompactUnsupported = errors.New("kernel does not support context compacti
 // the adapter package.
 var ErrNotFound = errors.New("kernel resource not found")
 
+// ErrSteerUnsupported is returned when the kernel backend has no active-turn
+// steering support (for example the OpenCode 1.x API).
+var ErrSteerUnsupported = errors.New("kernel does not support steering")
+
+// ErrNoActiveTurn is returned when steering is requested but the kernel has no
+// active turn to receive it. The service falls back to queueing the message.
+var ErrNoActiveTurn = errors.New("kernel has no active turn to steer")
+
 // IsNotFound reports whether err means the addressed kernel resource no
 // longer exists.
 func IsNotFound(err error) bool { return errors.Is(err, ErrNotFound) }
@@ -227,6 +235,14 @@ type Agent interface {
 // need nothing simply do not implement it.
 type Bootstrapper interface {
 	Bootstrap(ctx context.Context) error
+}
+
+// Steerer is an optional interface for kernels that can inject a message into
+// the active turn. Steer only applies while a turn is running; callers handle
+// ErrNoActiveTurn, ErrSteerUnsupported and other errors by falling back to the
+// normal prompt queue.
+type Steerer interface {
+	Steer(ctx context.Context, session Session, text string) error
 }
 
 type StartupError struct {

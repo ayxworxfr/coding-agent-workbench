@@ -41,6 +41,7 @@ const (
 var (
 	_ agent.Agent        = (*Client)(nil)
 	_ agent.Bootstrapper = (*Client)(nil)
+	_ agent.Steerer      = (*Client)(nil)
 )
 
 type Client struct {
@@ -296,12 +297,17 @@ type promptRequest struct {
 	Model *promptModel `json:"model,omitempty"`
 }
 
+type promptV2Request struct {
+	Text     string `json:"text"`
+	Delivery string `json:"delivery,omitempty"`
+}
+
 func (c *Client) Prompt(ctx context.Context, session agent.Session, text string) error {
 	sessionID := session.ID
 	escaped := url.PathEscape(sessionID)
 	if c.isV2() {
 		path := "/api/session/" + escaped + "/prompt"
-		return c.do(ctx, http.MethodPost, path, nil, map[string]string{"text": text}, nil)
+		return c.do(ctx, http.MethodPost, path, nil, promptV2Request{Text: text}, nil)
 	}
 	body := promptRequest{Parts: []promptPart{{Type: "text", Text: text}}}
 	if provider, model, ok := c.modelRef(); ok {
@@ -309,6 +315,16 @@ func (c *Client) Prompt(ctx context.Context, session agent.Session, text string)
 	}
 	path := "/session/" + escaped + "/prompt_async"
 	return c.do(ctx, http.MethodPost, path, nil, body, nil)
+}
+
+// Steer asks OpenCode 2.x to deliver a message into the active execution
+// before its next model call. OpenCode 1.x has no inbox delivery controls.
+func (c *Client) Steer(ctx context.Context, session agent.Session, text string) error {
+	if !c.isV2() {
+		return agent.ErrSteerUnsupported
+	}
+	path := "/api/session/" + url.PathEscape(session.ID) + "/prompt"
+	return c.do(ctx, http.MethodPost, path, nil, promptV2Request{Text: text, Delivery: "steer"}, nil)
 }
 
 func (c *Client) Abort(ctx context.Context, sessionID string) error {

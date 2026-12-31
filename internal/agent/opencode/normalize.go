@@ -256,8 +256,10 @@ func normalizeEvent(raw []byte) (agent.Event, bool) {
 		ev.ToolCallID = props.str("id")
 		ev.AssistantMessageID = props.str("assistantMessageID")
 		ev.Error = firstNonEmpty(jsonText(props.raw("error")), toolContentText(props.raw("content")))
-	case "session.execution.started", "session.inbox.delivered":
+	case "session.execution.started":
 		ev.Type = agent.EventPrompted
+	case "session.inbox.delivered":
+		ev.Type = agent.EventSteerDelivered
 	case "session.execution.succeeded":
 		ev.Type = agent.EventIdle
 		// Compaction runs as its own execution; the service consumes this
