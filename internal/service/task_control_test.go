@@ -172,3 +172,132 @@ func TestSendToTaskQueuedJobClearedByStop(t *testing.T) {
 		t.Fatalf("queued prompt started after stop: %v", prompts)
 	}
 }
+
+func TestStopTaskReusesConfirmedStop(t *testing.T) {
+	svc, fa, _, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	sess := sessionByKey(svc)
+	if _, err := svc.SendToTask(ctx, taskIDFor(sess.row.ID), "queued"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.StopTask(ctx, taskIDFor(sess.row.ID))
+	if err != nil {
+		t.Fatalf("StopTask: %v", err)
+	}
+	if !res.Stopped || !res.KernelConfirmed || res.Cleared != 1 {
+		t.Fatalf("stop result = %+v", res)
+	}
+	if len(fa.aborts) != 1 || fa.aborts[0] != "ses_1" {
+		t.Fatalf("aborts = %v", fa.aborts)
+	}
+	sess.mu.Lock()
+	run := sess.run
+	sess.mu.Unlock()
+	if run != nil || queueLen(sess) != 0 {
+		t.Fatalf("stop did not finish run/clear queue: run=%v queue=%d", run, queueLen(sess))
+	}
+}
+
+func TestStopTaskAbortUnconfirmedFails(t *testing.T) {
+	svc, fa, _, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	sess := sessionByKey(svc)
+	if _, err := svc.SendToTask(ctx, taskIDFor(sess.row.ID), "queued"); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	fa.abortErr = errors.New("kernel timeout")
+	fa.mu.Unlock()
+	res, err := svc.StopTask(ctx, taskIDFor(sess.row.ID))
+	if !errors.Is(err, ErrTaskStopUnconfirmed) {
+		t.Fatalf("err = %v, want ErrTaskStopUnconfirmed", err)
+	}
+	if res != (StopResult{}) {
+		t.Fatalf("unconfirmed stop returned result: %+v", res)
+	}
+	sess.mu.Lock()
+	active := sess.run != nil && !sess.run.final
+	sess.mu.Unlock()
+	if !active || queueLen(sess) != 1 {
+		t.Fatalf("unconfirmed stop changed state: active=%v queue=%d", active, queueLen(sess))
+	}
+}
+
+func TestStopTaskWhileStartingFails(t *testing.T) {
+	svc, _, _, ctx := newTestService(t)
+	target := testTask(t, svc, ctx, "chat_stop_starting")
+	target.mu.Lock()
+	target.starting = true
+	target.mu.Unlock()
+	if _, err := svc.StopTask(ctx, taskIDFor(target.row.ID)); !errors.Is(err, ErrTaskStopUnconfirmed) {
+		t.Fatalf("err = %v, want ErrTaskStopUnconfirmed", err)
+	}
+	target.mu.Lock()
+	starting := target.starting
+	target.mu.Unlock()
+	if !starting {
+		t.Fatal("starting flag changed by failed stop")
+	}
+}
+
+func TestArchiveTaskRejectsBusyAndHidesList(t *testing.T) {
+	svc, _, _, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	sess := sessionByKey(svc)
+	id := taskIDFor(sess.row.ID)
+	if _, err := svc.ArchiveTask(ctx, id); !errors.Is(err, ErrTaskBusy) {
+		t.Fatalf("archive active err = %v", err)
+	}
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventTextDelta, SessionID: "ses_1", Delta: "done"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
+	res, err := svc.ArchiveTask(ctx, id)
+	if err != nil || !res.Archived {
+		t.Fatalf("archive = %+v err=%v", res, err)
+	}
+	row, err := svc.store.GetSessionByID(ctx, sess.row.ID)
+	if err != nil || row.ArchivedAt == nil {
+		t.Fatalf("archived row = %+v err=%v", row, err)
+	}
+	list, err := svc.ListTasks(ctx, TaskFilter{State: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range list.Tasks {
+		if task.TaskID == id {
+			t.Fatalf("archived task in default list: %+v", task)
+		}
+	}
+	all, err := svc.ListTasks(ctx, TaskFilter{State: "all", IncludeArchived: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, task := range all.Tasks {
+		if task.TaskID == id {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("archived task missing with include_archived: %+v", all.Tasks)
+	}
+	if _, err := svc.SendToTask(ctx, id, "hi"); !errors.Is(err, ErrTaskArchived) {
+		t.Fatalf("send archived err = %v", err)
+	}
+	if again, err := svc.ArchiveTask(ctx, id); err != nil || !again.Archived {
+		t.Fatalf("idempotent archive = %+v err=%v", again, err)
+	}
+
+	queued := testTask(t, svc, ctx, "chat_archive_queue")
+	queued.mu.Lock()
+	queued.queue.push(promptJob{titleText: "q"})
+	queued.mu.Unlock()
+	if _, err := svc.ArchiveTask(ctx, taskIDFor(queued.row.ID)); !errors.Is(err, ErrTaskBusy) {
+		t.Fatalf("archive queued err = %v", err)
+	}
+}

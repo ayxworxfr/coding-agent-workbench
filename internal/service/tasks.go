@@ -16,12 +16,14 @@ import (
 )
 
 var (
-	ErrTaskNotFound    = errors.New("task not found")
-	ErrTaskArchived    = errors.New("task archived")
-	ErrTaskUnreachable = errors.New("task unreachable")
-	ErrTaskEmptyText   = errors.New("task message is empty")
-	ErrTaskQueueFull   = errors.New("task queue full")
-	ErrTaskCompacting  = errors.New("task compacting")
+	ErrTaskNotFound        = errors.New("task not found")
+	ErrTaskArchived        = errors.New("task archived")
+	ErrTaskUnreachable     = errors.New("task unreachable")
+	ErrTaskEmptyText       = errors.New("task message is empty")
+	ErrTaskQueueFull       = errors.New("task queue full")
+	ErrTaskCompacting      = errors.New("task compacting")
+	ErrTaskBusy            = errors.New("task busy")
+	ErrTaskStopUnconfirmed = errors.New("task stop unconfirmed")
 )
 
 const agentSourceMarker = "【AI 转达】"
@@ -86,6 +88,93 @@ type SendResult struct {
 	TaskID    string `json:"task_id"`
 	Queued    int    `json:"queued"`
 	RunStatus string `json:"run_status"`
+}
+
+type StopResult struct {
+	TaskID          string `json:"task_id"`
+	Stopped         bool   `json:"stopped"`
+	Cleared         int    `json:"cleared"`
+	KernelConfirmed bool   `json:"kernel_confirmed"`
+}
+
+type ArchiveResult struct {
+	TaskID   string `json:"task_id"`
+	Archived bool   `json:"archived"`
+}
+
+// StopTask reuses stopSessionResult so an abort the kernel does not confirm
+// is reported as a failure and leaves the run and its queue untouched.
+func (s *Service) StopTask(ctx context.Context, taskID string) (StopResult, error) {
+	id, err := parseTaskID(taskID)
+	if err != nil {
+		return StopResult{}, ErrTaskNotFound
+	}
+	row, err := s.store.GetSessionByID(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return StopResult{}, ErrTaskNotFound
+	}
+	if err != nil {
+		return StopResult{}, err
+	}
+	in := domain.Inbound{
+		Kind:     domain.InboundMessage,
+		Platform: domain.Platform(row.Platform),
+		UserID:   row.UserID,
+		ChatID:   row.ChatID,
+		ThreadID: row.ThreadID,
+	}
+	sess, err := s.sessionFor(ctx, in)
+	if err != nil {
+		return StopResult{}, err
+	}
+	res, err := s.stopSessionResult(ctx, sess)
+	if err != nil {
+		return StopResult{}, fmt.Errorf("%w: %v", ErrTaskStopUnconfirmed, err)
+	}
+	return StopResult{
+		TaskID:          taskIDFor(id),
+		Stopped:         res.stopped,
+		Cleared:         res.cleared,
+		KernelConfirmed: res.stopped,
+	}, nil
+}
+
+// ArchiveTask hides a task without deleting its row. A task with live work is
+// rejected so archive cannot race with an active run or queue.
+func (s *Service) ArchiveTask(ctx context.Context, taskID string) (ArchiveResult, error) {
+	id, err := parseTaskID(taskID)
+	if err != nil {
+		return ArchiveResult{}, ErrTaskNotFound
+	}
+	row, err := s.store.GetSessionByID(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ArchiveResult{}, ErrTaskNotFound
+	}
+	if err != nil {
+		return ArchiveResult{}, err
+	}
+	if row.ArchivedAt != nil {
+		return ArchiveResult{TaskID: taskIDFor(id), Archived: true}, nil
+	}
+	sess := s.sessionByID(id)
+	if sess != nil {
+		sess.mu.Lock()
+		busy := sess.run != nil || sess.starting || sess.preparing > 0 || sess.queue.len() > 0 || sess.isCompacting()
+		sess.mu.Unlock()
+		if busy {
+			return ArchiveResult{}, ErrTaskBusy
+		}
+	}
+	at := time.Now()
+	if err := s.store.ArchiveSession(ctx, id, at); err != nil {
+		return ArchiveResult{}, err
+	}
+	if sess != nil {
+		sess.mu.Lock()
+		sess.row.ArchivedAt = &at
+		sess.mu.Unlock()
+	}
+	return ArchiveResult{TaskID: taskIDFor(id), Archived: true}, nil
 }
 
 // SendToTask submits text to another task through the same startPrompt path
