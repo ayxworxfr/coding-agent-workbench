@@ -39,7 +39,10 @@ type Config struct {
 	Logger       *slog.Logger
 }
 
-var _ agent.Agent = (*Client)(nil)
+var (
+	_ agent.Agent   = (*Client)(nil)
+	_ agent.Steerer = (*Client)(nil)
+)
 
 type Client struct {
 	binary          string
@@ -81,6 +84,18 @@ type runningPrompt struct {
 	stdinMu     sync.Mutex
 	stdin       io.WriteCloser
 	stdinClosed bool
+
+	// steerable is true only for the prompt process; compaction uses the same
+	// session ID but cannot accept injected user frames.
+	steerable bool
+	ready     chan struct{}
+	readyOnce sync.Once
+
+	// steerMu serializes steer writes with result settlement. Lock order is
+	// steerMu then stdinMu.
+	steerMu       sync.Mutex
+	pendingSteers map[string]struct{}
+	finishing     bool
 
 	ctrlMu   sync.Mutex
 	controls map[string]*pendingControl
@@ -192,7 +207,14 @@ func (c *Client) launch(sessionID, dir string, args []string, stdin io.Reader, s
 		cancel()
 		return fmt.Errorf("claudecode: stderr pipe: %w", err)
 	}
-	proc := &runningPrompt{cancel: cancel, done: make(chan struct{}), controls: make(map[string]*pendingControl)}
+	proc := &runningPrompt{
+		cancel:        cancel,
+		done:          make(chan struct{}),
+		controls:      make(map[string]*pendingControl),
+		steerable:     streamInput,
+		ready:         make(chan struct{}),
+		pendingSteers: make(map[string]struct{}),
+	}
 	if streamInput {
 		w, err := cmd.StdinPipe()
 		if err != nil {
@@ -223,6 +245,7 @@ func (c *Client) launch(sessionID, dir string, args []string, stdin io.Reader, s
 	c.streamMu.Unlock()
 
 	if err := cmd.Start(); err != nil {
+		proc.markReady()
 		proc.closeStdin()
 		c.removePrompt(sessionID, proc)
 		cancel()
@@ -234,6 +257,7 @@ func (c *Client) launch(sessionID, dir string, args []string, stdin io.Reader, s
 	go func() {
 		defer c.wg.Done()
 		defer func() {
+			proc.markReady()
 			proc.closeStdin()
 			cancel()
 			c.removePrompt(sessionID, proc)
@@ -271,6 +295,32 @@ func (p *runningPrompt) closeStdin() {
 	p.stdinMu.Unlock()
 }
 
+func (p *runningPrompt) markReady() {
+	p.readyOnce.Do(func() { close(p.ready) })
+}
+
+// settleSteers consumes the UUIDs Claude reported for the finished turn. It
+// keeps stdin open while steered or queued user turns remain, and only marks
+// the process finishing when the stream is ready to close.
+func (p *runningPrompt) settleSteers(rl *resultLine) (delivered []string, more bool) {
+	p.steerMu.Lock()
+	defer p.steerMu.Unlock()
+	if rl != nil {
+		for _, id := range rl.UserMessageUUIDs {
+			if _, ok := p.pendingSteers[id]; ok {
+				delete(p.pendingSteers, id)
+				delivered = append(delivered, id)
+			}
+		}
+	}
+	if len(p.pendingSteers) > 0 || (rl != nil && rl.QueuedTurnCount > 0) {
+		return delivered, true
+	}
+	p.finishing = true
+	p.closeStdin()
+	return delivered, false
+}
+
 func (p *runningPrompt) addControl(pc *pendingControl) {
 	p.ctrlMu.Lock()
 	if p.controls == nil {
@@ -295,6 +345,55 @@ func (p *runningPrompt) takeControl(requestID, kind string) (*pendingControl, bo
 	}
 	delete(p.controls, requestID)
 	return pc, true
+}
+
+// userMessageFrame builds one stream-json user frame. A non-empty messageUUID
+// identifies a steered message so Claude can report it back in
+// result.user_message_uuids.
+func userMessageFrame(text, messageUUID string) map[string]any {
+	frame := map[string]any{
+		"type": "user",
+		"message": map[string]any{
+			"role":    "user",
+			"content": []map[string]string{{"type": "text", "text": text}},
+		},
+		"parent_tool_use_id": nil,
+	}
+	if messageUUID != "" {
+		frame["uuid"] = messageUUID
+	}
+	return frame
+}
+
+// Steer writes a user frame into the active stream-json turn. It requires the
+// prompt process to be live and not yet committed to exiting.
+func (c *Client) Steer(ctx context.Context, session agent.Session, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return errors.New("claudecode: steer text is empty")
+	}
+	proc := c.promptFor(session.ID)
+	if proc == nil || !proc.steerable {
+		return fmt.Errorf("%w: session %s", agent.ErrNoActiveTurn, session.ID)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-proc.ready:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	messageUUID := uuid.NewString()
+	proc.steerMu.Lock()
+	defer proc.steerMu.Unlock()
+	if proc.finishing {
+		return fmt.Errorf("%w: session %s", agent.ErrNoActiveTurn, session.ID)
+	}
+	if err := proc.writeJSON(userMessageFrame(text, messageUUID)); err != nil {
+		return fmt.Errorf("%w: %v", agent.ErrNoActiveTurn, err)
+	}
+	proc.pendingSteers[messageUUID] = struct{}{}
+	return nil
 }
 
 func (c *Client) promptFor(sessionID string) *runningPrompt {
@@ -386,17 +485,10 @@ func (c *Client) runPrompt(session agent.Session, text string, proc *runningProm
 	// that arrives too soon after a prompt with no activity (it may belong to
 	// the previous turn).
 	c.emit(agent.Event{Type: agent.EventPrompted, SessionID: session.ID})
-	userMessage := map[string]any{
-		"type": "user",
-		"message": map[string]any{
-			"role":    "user",
-			"content": []map[string]string{{"type": "text", "text": text}},
-		},
-		"parent_tool_use_id": nil,
-	}
-	if err := proc.writeJSON(userMessage); err != nil {
+	if err := proc.writeJSON(userMessageFrame(text, "")); err != nil {
 		c.log.Debug("write claude prompt failed", "error", err)
 	}
+	proc.markReady()
 	reader := bufio.NewReaderSize(stdout, 64*1024)
 	var terminalEvents []agent.Event
 
@@ -458,6 +550,16 @@ func (c *Client) runPrompt(session agent.Session, text string, proc *runningProm
 					c.recordModel(ev.Model.ID, ev.ContextLimit)
 				}
 			case agent.EventIdle, agent.EventRunError:
+				delivered, more := proc.settleSteers(p.lastResult)
+				for _, id := range delivered {
+					c.emit(agent.Event{Type: agent.EventSteerDelivered, SessionID: session.ID, ID: id})
+				}
+				if more {
+					// A steered or queued user turn will follow in the same
+					// process; its result, not this one, ends the workbench run.
+					proc.markReady()
+					continue
+				}
 				// Hold the terminal event until the subprocess exits and the
 				// session is released; otherwise the next prompt can arrive
 				// while the finished process is still registered and be
@@ -478,12 +580,6 @@ func (c *Client) runPrompt(session agent.Session, text string, proc *runningProm
 				c.handleControlRequest(session.ID, proc, ctrl)
 			} else {
 				handle(p.handleLine(line))
-				if p.lastResult != nil {
-					// The host still needs stdin open for control responses
-					// during the turn; closing it after the result ends this
-					// one-turn process.
-					proc.closeStdin()
-				}
 			}
 		}
 		if err != nil {

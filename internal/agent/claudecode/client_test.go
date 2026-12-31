@@ -74,6 +74,10 @@ func runFakeClaude() {
 		runFakeQuestion(reader)
 	case "models":
 		runFakeModels(input)
+	case "steer_absorbed":
+		runFakeSteerAbsorbed(reader)
+	case "steer_queued":
+		runFakeSteerQueued(reader)
 	case "hang":
 		fmt.Println(fakeInitLine)
 		time.Sleep(60 * time.Second)
@@ -84,6 +88,44 @@ func runFakeClaude() {
 		fmt.Fprintln(os.Stderr, "unknown FAKE_CLAUDE_SCENARIO")
 		os.Exit(2)
 	}
+}
+
+func runFakeSteerAbsorbed(reader *bufio.Reader) {
+	writeLines([]string{
+		fakeInitLine,
+		`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"first"}]},"session_id":"cli_session"}`,
+	})
+	_, id := readFakeSteer(reader)
+	writeLines([]string{
+		`{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"second"}]},"session_id":"cli_session"}`,
+		`{"type":"result","subtype":"success","is_error":false,"queued_turn_count":0,"user_message_uuids":["` + id + `"],"session_id":"cli_session"}`,
+	})
+}
+
+func runFakeSteerQueued(reader *bufio.Reader) {
+	writeLines([]string{
+		fakeInitLine,
+		`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"first"}]},"session_id":"cli_session"}`,
+	})
+	_, id := readFakeSteer(reader)
+	writeLines([]string{
+		`{"type":"result","subtype":"success","is_error":false,"queued_turn_count":1,"user_message_uuids":[],"session_id":"cli_session"}`,
+		`{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"second"}]},"session_id":"cli_session"}`,
+		`{"type":"result","subtype":"success","is_error":false,"queued_turn_count":0,"user_message_uuids":["` + id + `"],"session_id":"cli_session"}`,
+	})
+}
+
+func readFakeSteer(reader *bufio.Reader) (string, string) {
+	line, _ := reader.ReadBytes('\n')
+	trimmed := strings.TrimSpace(string(line))
+	if p := os.Getenv("FAKE_CLAUDE_STEER_FILE"); p != "" {
+		_ = os.WriteFile(p, []byte(trimmed), 0o600)
+	}
+	var frame struct {
+		UUID string `json:"uuid"`
+	}
+	_ = json.Unmarshal([]byte(trimmed), &frame)
+	return trimmed, frame.UUID
 }
 
 func readFakeControl(reader *bufio.Reader) string {
@@ -1028,5 +1070,117 @@ func TestAskUserQuestionCancel(t *testing.T) {
 	collectUntil(t, events, agent.EventIdle)
 	if forms, err := c.PendingForms(ctx, session.ID); err != nil || len(forms) != 0 {
 		t.Fatalf("pending forms = %+v err=%v", forms, err)
+	}
+}
+
+func TestSteerAbsorbedIntoActiveTurn(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	steerFile := filepath.Join(t.TempDir(), "steer")
+	t.Setenv("FAKE_CLAUDE_STEER_FILE", steerFile)
+	c, ctx, _ := newFakeClient(t, "steer_absorbed", Config{})
+	events := c.Stream(ctx)
+	session, err := c.CreateSession(ctx, "steer", t.TempDir())
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := c.Prompt(ctx, session, "first"); err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+	if err := c.Steer(ctx, session, "补充"); err != nil {
+		t.Fatalf("steer: %v", err)
+	}
+	got := collectUntil(t, events, agent.EventIdle)
+	var idles, delivered int
+	for _, ev := range got {
+		switch ev.Type {
+		case agent.EventIdle:
+			idles++
+		case agent.EventSteerDelivered:
+			delivered++
+		}
+	}
+	if idles != 1 {
+		t.Fatalf("idle count = %d, want 1; events=%+v", idles, got)
+	}
+	if delivered < 1 {
+		t.Fatalf("steer delivered event missing; events=%+v", got)
+	}
+	raw, err := os.ReadFile(steerFile)
+	if err != nil {
+		t.Fatalf("read steer frame: %v", err)
+	}
+	var frame struct {
+		Type    string `json:"type"`
+		UUID    string `json:"uuid"`
+		Message struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		t.Fatalf("steer frame json: %v (%q)", err, string(raw))
+	}
+	if frame.Type != "user" || frame.UUID == "" || frame.Message.Role != "user" ||
+		len(frame.Message.Content) != 1 || frame.Message.Content[0].Text != "补充" {
+		t.Fatalf("steer frame = %+v", frame)
+	}
+}
+
+func TestSteerQueuedTurnSharesRun(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	steerFile := filepath.Join(t.TempDir(), "steer")
+	t.Setenv("FAKE_CLAUDE_STEER_FILE", steerFile)
+	c, ctx, _ := newFakeClient(t, "steer_queued", Config{})
+	events := c.Stream(ctx)
+	session, err := c.CreateSession(ctx, "steer", t.TempDir())
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := c.Prompt(ctx, session, "first"); err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+	if err := c.Steer(ctx, session, "补充"); err != nil {
+		t.Fatalf("steer: %v", err)
+	}
+	got := collectUntil(t, events, agent.EventIdle)
+	var idles, delivered int
+	var first, second bool
+	for _, ev := range got {
+		switch ev.Type {
+		case agent.EventIdle:
+			idles++
+		case agent.EventSteerDelivered:
+			delivered++
+		case agent.EventText:
+			if strings.Contains(ev.Text, "first") {
+				first = true
+			}
+			if strings.Contains(ev.Text, "second") {
+				second = true
+			}
+		}
+	}
+	if idles != 1 {
+		t.Fatalf("idle count = %d, want 1; events=%+v", idles, got)
+	}
+	if delivered != 1 {
+		t.Fatalf("steer delivered count = %d, want 1; events=%+v", delivered, got)
+	}
+	if !first || !second {
+		t.Fatalf("texts first=%v second=%v; events=%+v", first, second, got)
+	}
+	if _, err := os.Stat(steerFile); err != nil {
+		t.Fatalf("steer frame was not written: %v", err)
+	}
+}
+
+func TestSteerRequiresActiveTurn(t *testing.T) {
+	c := New(Config{})
+	err := c.Steer(context.Background(), agent.Session{ID: "missing"}, "补充")
+	if !errors.Is(err, agent.ErrNoActiveTurn) {
+		t.Fatalf("steer error = %v, want ErrNoActiveTurn", err)
 	}
 }

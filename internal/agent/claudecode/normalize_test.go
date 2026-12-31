@@ -254,3 +254,18 @@ func TestParserIgnoresMalformedLines(t *testing.T) {
 		t.Fatalf("status line produced events: %+v", events)
 	}
 }
+
+func TestResultQueueMetadata(t *testing.T) {
+	p := newParser("ses_1")
+	line := `{"type":"result","subtype":"success","is_error":false,"queued_turn_count":1,"user_message_uuids":["u1","u2"],"session_id":"cli_session"}`
+	p.handleLine([]byte(line))
+	if p.lastResult == nil {
+		t.Fatal("lastResult is nil")
+	}
+	if p.lastResult.QueuedTurnCount != 1 {
+		t.Fatalf("queued_turn_count = %d, want 1", p.lastResult.QueuedTurnCount)
+	}
+	if len(p.lastResult.UserMessageUUIDs) != 2 || p.lastResult.UserMessageUUIDs[0] != "u1" || p.lastResult.UserMessageUUIDs[1] != "u2" {
+		t.Fatalf("user_message_uuids = %v", p.lastResult.UserMessageUUIDs)
+	}
+}

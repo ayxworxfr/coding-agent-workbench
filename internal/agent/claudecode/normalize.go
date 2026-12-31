@@ -399,6 +399,11 @@ type resultLine struct {
 	Usage             *rawUsage             `json:"usage"`
 	ModelUsage        map[string]modelUsage `json:"modelUsage"`
 	PermissionDenials []json.RawMessage     `json:"permission_denials"`
+	// QueuedTurnCount is >0 when Claude Code will process at least one more
+	// queued user turn after this result. UserMessageUUIDs names the user
+	// frames consumed by this turn, excluding any steer put back into the queue.
+	QueuedTurnCount  int      `json:"queued_turn_count"`
+	UserMessageUUIDs []string `json:"user_message_uuids"`
 }
 
 func (p *parser) handleResult(raw []byte) []agent.Event {
