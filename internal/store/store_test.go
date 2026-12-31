@@ -261,3 +261,114 @@ func TestDedupe(t *testing.T) {
 		t.Fatal("duplicate event was accepted")
 	}
 }
+
+func TestSessionTitleAndArchive(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	sess, err := st.GetOrCreateSession(ctx, "feishu", "ou_1", "chat_1", "", "/work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSessionTitle(ctx, sess.ID, "修 queue 反序"); err != nil {
+		t.Fatalf("set title: %v", err)
+	}
+	got, err := st.GetSessionByID(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("get by id: %v", err)
+	}
+	if got.Title != "修 queue 反序" || got.ArchivedAt != nil {
+		t.Fatalf("after title: %+v", got)
+	}
+	at := time.Now()
+	if err := st.ArchiveSession(ctx, sess.ID, at); err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+	got, err = st.GetSessionByID(ctx, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ArchivedAt == nil || got.ArchivedAt.Unix() != at.Unix() {
+		t.Fatalf("archived_at = %v", got.ArchivedAt)
+	}
+	active, err := st.ListTaskSessions(ctx, time.Now().Add(-24*time.Hour), false, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 0 {
+		t.Fatalf("archived session in active list: %+v", active)
+	}
+	all, err := st.ListTaskSessions(ctx, time.Now().Add(-24*time.Hour), true, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].Title != "修 queue 反序" {
+		t.Fatalf("include archived = %+v", all)
+	}
+	rows, err := st.ListSessions(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Title != "修 queue 反序" || rows[0].ArchivedAt == nil {
+		t.Fatalf("ListSessions = %+v", rows)
+	}
+}
+
+func TestListTaskSessionsSinceFilter(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	old, err := st.GetOrCreateSession(ctx, "feishu", "ou_1", "chat_old", "", "/work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recent, err := st.GetOrCreateSession(ctx, "feishu", "ou_1", "chat_new", "", "/work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldUnix := time.Now().Add(-48 * time.Hour).Unix()
+	if _, err := st.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, oldUnix, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListTaskSessions(ctx, time.Now().Add(-24*time.Hour), false, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].ID != recent.ID {
+		t.Fatalf("since filtered = %+v", rows)
+	}
+	rows, err = st.ListTaskSessions(ctx, time.Time{}, false, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("all sessions = %d", len(rows))
+	}
+}
+
+func TestLatestRun(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	sess, err := st.GetOrCreateSession(ctx, "feishu", "ou_1", "chat_1", "", "/work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.LatestRun(ctx, sess.ID); err != nil || ok {
+		t.Fatalf("empty latest run: ok=%v err=%v", ok, err)
+	}
+	base := time.Now().Add(-2 * time.Minute)
+	if err := st.CreateRun(ctx, Run{ID: "run-1", SessionID: sess.ID, Status: "running", StartedAt: base}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishRun(ctx, "run-1", "done"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{ID: "run-2", SessionID: sess.ID, Status: "running", StartedAt: base.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := st.LatestRun(ctx, sess.ID)
+	if err != nil || !ok {
+		t.Fatalf("latest run: ok=%v err=%v", ok, err)
+	}
+	if got.ID != "run-2" || got.Status != "running" {
+		t.Fatalf("latest run = %+v", got)
+	}
+}

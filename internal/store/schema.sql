@@ -7,10 +7,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     kernel_session_id TEXT    NOT NULL DEFAULT '',
     backend           TEXT    NOT NULL DEFAULT 'claudecode',
     workdir           TEXT    NOT NULL DEFAULT '',
+    title             TEXT    NOT NULL DEFAULT '',
+    archived_at       INTEGER,
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL,
     UNIQUE (platform, user_id, chat_id, thread_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS runs (
     id         TEXT    PRIMARY KEY,

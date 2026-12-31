@@ -17,16 +17,18 @@ import (
 var schema string
 
 type Session struct {
-	ID              int64     `json:"id"`
-	Platform        string    `json:"platform"`
-	UserID          string    `json:"user_id"`
-	ChatID          string    `json:"chat_id"`
-	ThreadID        string    `json:"thread_id"`
-	KernelSessionID string    `json:"kernel_session_id"`
-	Backend         string    `json:"backend"`
-	Workdir         string    `json:"workdir"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID              int64      `json:"id"`
+	Platform        string     `json:"platform"`
+	UserID          string     `json:"user_id"`
+	ChatID          string     `json:"chat_id"`
+	ThreadID        string     `json:"thread_id"`
+	KernelSessionID string     `json:"kernel_session_id"`
+	Backend         string     `json:"backend"`
+	Workdir         string     `json:"workdir"`
+	Title           string     `json:"title"`
+	ArchivedAt      *time.Time `json:"archived_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 type Run struct {
@@ -107,14 +109,21 @@ func (s *Store) GetOrCreateSession(ctx context.Context, platform, userID, chatID
 
 func (s *Store) GetSessionByKernelID(ctx context.Context, kernelID string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, created_at, updated_at
+		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, title, archived_at, created_at, updated_at
 		FROM sessions WHERE kernel_session_id = ? LIMIT 1`, kernelID)
+	return scanSession(row)
+}
+
+func (s *Store) GetSessionByID(ctx context.Context, id int64) (Session, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, title, archived_at, created_at, updated_at
+		FROM sessions WHERE id = ?`, id)
 	return scanSession(row)
 }
 
 func (s *Store) getSession(ctx context.Context, platform, userID, chatID, threadID string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, created_at, updated_at
+		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, title, archived_at, created_at, updated_at
 		FROM sessions
 		WHERE platform = ? AND user_id = ? AND chat_id = ? AND thread_id = ?`,
 		platform, userID, chatID, threadID)
@@ -128,8 +137,9 @@ type scanner interface {
 func scanSession(row scanner) (Session, error) {
 	var out Session
 	var created, updated int64
+	var archived sql.NullInt64
 	err := row.Scan(&out.ID, &out.Platform, &out.UserID, &out.ChatID, &out.ThreadID,
-		&out.KernelSessionID, &out.Backend, &out.Workdir, &created, &updated)
+		&out.KernelSessionID, &out.Backend, &out.Workdir, &out.Title, &archived, &created, &updated)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Session{}, err
@@ -138,7 +148,31 @@ func scanSession(row scanner) (Session, error) {
 	}
 	out.CreatedAt = time.Unix(created, 0)
 	out.UpdatedAt = time.Unix(updated, 0)
+	if archived.Valid {
+		t := time.Unix(archived.Int64, 0)
+		out.ArchivedAt = &t
+	}
 	return out, nil
+}
+
+func (s *Store) SetSessionTitle(ctx context.Context, id int64, title string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`,
+		title, time.Now().Unix(), id)
+	if err != nil {
+		return fmt.Errorf("set session title: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ArchiveSession(ctx context.Context, id int64, at time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET archived_at = ?, updated_at = ? WHERE id = ?`,
+		at.Unix(), time.Now().Unix(), id)
+	if err != nil {
+		return fmt.Errorf("archive session: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) SetKernelSession(ctx context.Context, id int64, kernelID string) error {
@@ -297,7 +331,7 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]Session, error) 
 		limit = 100
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, created_at, updated_at
+		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, title, archived_at, created_at, updated_at
 		FROM sessions ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -312,6 +346,63 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]Session, error) 
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+// ListTaskSessions returns sessions ordered by recent activity. A zero since
+// disables the updated_at cutoff; archived sessions are excluded unless
+// includeArchived is true. The limit is bounded to keep list responses small.
+func (s *Store) ListTaskSessions(ctx context.Context, since time.Time, includeArchived bool, limit int) ([]Session, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	query := `SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, title, archived_at, created_at, updated_at
+		FROM sessions WHERE 1=1`
+	args := []any{}
+	if !since.IsZero() {
+		query += ` AND updated_at >= ?`
+		args = append(args, since.Unix())
+	}
+	if !includeArchived {
+		query += ` AND archived_at IS NULL`
+	}
+	query += ` ORDER BY updated_at DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list task sessions: %w", err)
+	}
+	defer rows.Close()
+	var out []Session
+	for rows.Next() {
+		row, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) LatestRun(ctx context.Context, sessionID int64) (Run, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, session_id, status, started_at, ended_at
+		FROM runs WHERE session_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`, sessionID)
+	var out Run
+	var started int64
+	var ended sql.NullInt64
+	err := row.Scan(&out.ID, &out.SessionID, &out.Status, &started, &ended)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Run{}, false, nil
+	}
+	if err != nil {
+		return Run{}, false, fmt.Errorf("latest run: %w", err)
+	}
+	out.StartedAt = time.Unix(started, 0)
+	if ended.Valid {
+		t := time.Unix(ended.Int64, 0)
+		out.EndedAt = &t
+	}
+	return out, true, nil
 }
 
 func (s *Store) GetScheduledTaskState(ctx context.Context, taskID string) (ScheduledTaskState, bool, error) {
