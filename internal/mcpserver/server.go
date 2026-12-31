@@ -143,7 +143,7 @@ func toolDefinitions() []toolDef {
 		{
 			Name: "list_tasks",
 			Description: "List workbench tasks. Call ONLY when the user explicitly asks about current task status; " +
-				"never poll. Only active or recently active tasks are returned by default.",
+				"never poll. Only active or recently active tasks are returned by default; the calling task is excluded unless include_self=true.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -166,6 +166,10 @@ func toolDefinitions() []toolDef {
 						"type":        "boolean",
 						"description": "include archived tasks (default false)",
 					},
+					"include_self": map[string]any{
+						"type":        "boolean",
+						"description": "include the calling task itself with is_self=true (default false)",
+					},
 				},
 			},
 		},
@@ -181,7 +185,7 @@ func toolDefinitions() []toolDef {
 		{
 			Name: "send_to_task",
 			Description: "Send a message to another task through the normal prompt queue (busy tasks enqueue; " +
-				"queue cap 20; /stop clears queue). Use for follow-up instructions or asking a task to report back.",
+				"queue cap 20; /stop clears queue). The calling task cannot send to itself. Use for follow-up instructions or asking a task to report back.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -249,6 +253,7 @@ func dispatchTool(ctx context.Context, name string, rawArgs json.RawMessage, api
 			Query           string `json:"query"`
 			Limit           int    `json:"limit"`
 			IncludeArchived bool   `json:"include_archived"`
+			IncludeSelf     bool   `json:"include_self"`
 		}
 		if err := decodeArgs(rawArgs, &args); err != nil {
 			return nil, err
@@ -259,7 +264,7 @@ func dispatchTool(ctx context.Context, name string, rawArgs json.RawMessage, api
 		if args.Limit < 0 || args.Limit > 50 {
 			return nil, errors.New("limit must be between 1 and 50")
 		}
-		return api.ListTasks(ctx, ListArgs{State: args.State, Query: args.Query, Limit: args.Limit, IncludeArchived: args.IncludeArchived})
+		return api.ListTasks(ctx, ListArgs{State: args.State, Query: args.Query, Limit: args.Limit, IncludeArchived: args.IncludeArchived, IncludeSelf: args.IncludeSelf})
 	case "task_detail":
 		id, err := requiredTaskID(rawArgs)
 		if err != nil {

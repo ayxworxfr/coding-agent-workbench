@@ -10,6 +10,7 @@ import (
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent/claudecode"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent/opencode"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/config"
+	"github.com/ayxworxfr/coding-agent-workbench/internal/mcpserver"
 )
 
 // New constructs the configured kernel. An empty backend defaults to Claude
@@ -44,6 +45,13 @@ func New(cfg config.Agent, log *slog.Logger) (agent.Agent, error) {
 				}
 			}
 		}
+		var mcpConfig func(taskID string) (string, error)
+		if m := cfg.ClaudeCode.MCP; m != nil && m.Executable != "" {
+			exe, addr, token := m.Executable, m.Addr, m.Token
+			mcpConfig = func(taskID string) (string, error) {
+				return mcpserver.ClaudeMCPConfig(exe, addr, token, taskID)
+			}
+		}
 		return claudecode.New(claudecode.Config{
 			Binary:          cfg.ClaudeCode.Binary,
 			Model:           cfg.ClaudeCode.Model,
@@ -51,7 +59,7 @@ func New(cfg config.Agent, log *slog.Logger) (agent.Agent, error) {
 			AllowedTools:    cfg.ClaudeCode.AllowedTools,
 			DisallowedTools: cfg.ClaudeCode.DisallowedTools,
 			ModelPricing:    pricing,
-			MCPConfig:       cfg.ClaudeCode.MCPConfig,
+			MCPConfig:       mcpConfig,
 			Logger:          log,
 		}), nil
 	default:

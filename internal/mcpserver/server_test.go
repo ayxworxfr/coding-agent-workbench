@@ -189,3 +189,20 @@ func TestRunRejectsOversizedResponse(t *testing.T) {
 		t.Fatalf("error text = %v", first["text"])
 	}
 }
+
+func TestRunListTasksIncludeSelf(t *testing.T) {
+	api := &fakeAPI{raw: json.RawMessage(`{"tasks":[],"has_more":false}`)}
+	responses := runLines(t, api, nil,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tasks","arguments":{"include_self":true}}}`,
+	)
+	if len(responses) != 1 {
+		t.Fatalf("responses = %+v", responses)
+	}
+	result, _ := responses[0]["result"].(map[string]any)
+	if result["isError"] != false {
+		t.Fatalf("isError = %v", result["isError"])
+	}
+	if !api.listArgs.IncludeSelf {
+		t.Fatalf("include_self not forwarded: %+v", api.listArgs)
+	}
+}

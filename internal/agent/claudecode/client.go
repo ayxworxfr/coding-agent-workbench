@@ -36,8 +36,9 @@ type Config struct {
 	// ModelPricing overrides Claude Code's cost estimate for models it does
 	// not recognize; rates are USD per million tokens.
 	ModelPricing map[string]ModelPricing
-	// MCPConfig is passed to --mcp-config when non-empty.
-	MCPConfig string
+	// MCPConfig builds the --mcp-config JSON for a kernel launch from the
+	// session's task ID. Nil disables MCP injection.
+	MCPConfig func(taskID string) (string, error)
 	Logger    *slog.Logger
 }
 
@@ -53,7 +54,7 @@ type Client struct {
 	allowedTools    []string
 	disallowedTools []string
 	pricing         map[string]ModelPricing
-	mcpConfig       string
+	mcpConfig       func(taskID string) (string, error)
 	log             *slog.Logger
 
 	events     chan agent.Event
@@ -120,7 +121,7 @@ func New(cfg Config) *Client {
 		allowedTools:    append([]string(nil), cfg.AllowedTools...),
 		disallowedTools: append([]string(nil), cfg.DisallowedTools...),
 		pricing:         normalizePricing(cfg.ModelPricing),
-		mcpConfig:       strings.TrimSpace(cfg.MCPConfig),
+		mcpConfig:       cfg.MCPConfig,
 		log:             log,
 		events:          make(chan agent.Event, 256),
 		prompts:         make(map[string]*runningPrompt),
@@ -181,7 +182,11 @@ func (c *Client) Prompt(ctx context.Context, session agent.Session, text string)
 		return errors.New("claudecode: client is closed")
 	}
 	c.setSessionDir(session.ID, session.Directory)
-	return c.launch(session.ID, session.Directory, c.promptArgs(session.ID), nil, true, func(proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
+	args, err := c.promptArgs(session.ID, session.TaskID)
+	if err != nil {
+		return err
+	}
+	return c.launch(session.ID, session.Directory, args, nil, true, func(proc *runningPrompt, cmd *exec.Cmd, stdout, stderr io.Reader) {
 		c.runPrompt(session, text, proc, cmd, stdout, stderr)
 	})
 }
@@ -460,21 +465,27 @@ func (c *Client) baseArgs() []string {
 	return args
 }
 
-func (c *Client) promptArgs(sessionID string) []string {
+func (c *Client) promptArgs(sessionID, taskID string) ([]string, error) {
 	args := c.baseArgs()
 	// Interactive stream-json input plus the stdio permission host keeps stdin
 	// open for control_response frames and exposes AskUserQuestion and
 	// can_use_tool permission prompts to this adapter.
 	args = append(args, "--input-format", "stream-json", "--permission-prompt-tool=stdio")
-	if c.mcpConfig != "" {
-		args = append(args, "--mcp-config", c.mcpConfig)
+	if c.mcpConfig != nil {
+		mcpConfig, err := c.mcpConfig(taskID)
+		if err != nil {
+			return nil, fmt.Errorf("claudecode: build MCP config: %w", err)
+		}
+		if strings.TrimSpace(mcpConfig) != "" {
+			args = append(args, "--mcp-config", mcpConfig)
+		}
 	}
 	if sessionFile(sessionID) != "" {
 		args = append(args, "--resume", sessionID)
 	} else {
 		args = append(args, "--session-id", sessionID)
 	}
-	return args
+	return args, nil
 }
 
 func (c *Client) compactArgs(sessionID string) []string {

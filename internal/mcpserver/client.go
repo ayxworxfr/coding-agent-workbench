@@ -15,11 +15,16 @@ import (
 
 const maxResponseBytes = 64 << 10
 
+// TaskIDHeader identifies the calling task to the control plane. mcp-serve
+// sets it from WORKBENCH_TASK_ID injected by the kernel launch.
+const TaskIDHeader = "X-Workbench-Task-ID"
+
 type ListArgs struct {
 	State           string
 	Query           string
 	Limit           int
 	IncludeArchived bool
+	IncludeSelf     bool
 }
 
 // API is the control-plane surface used by the MCP stdio front-end. Every
@@ -56,16 +61,18 @@ func (e *RemoteError) Error() string {
 type HTTPClient struct {
 	baseURL string
 	token   string
+	taskID  string
 	http    *http.Client
 }
 
-func NewHTTPClient(baseURL, token string, httpClient *http.Client) *HTTPClient {
+func NewHTTPClient(baseURL, token, taskID string, httpClient *http.Client) *HTTPClient {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &HTTPClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
+		taskID:  strings.TrimSpace(taskID),
 		http:    httpClient,
 	}
 }
@@ -83,6 +90,9 @@ func (c *HTTPClient) ListTasks(ctx context.Context, args ListArgs) (json.RawMess
 	}
 	if args.IncludeArchived {
 		q.Set("include_archived", "true")
+	}
+	if args.IncludeSelf {
+		q.Set("include_self", "true")
 	}
 	return c.do(ctx, http.MethodGet, "/api/v1/tasks", q, nil)
 }
@@ -126,6 +136,9 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, query url.Valu
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	if c.taskID != "" {
+		req.Header.Set(TaskIDHeader, c.taskID)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

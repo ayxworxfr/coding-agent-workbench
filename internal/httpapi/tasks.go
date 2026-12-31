@@ -9,14 +9,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ayxworxfr/coding-agent-workbench/internal/mcpserver"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/service"
 )
 
 // TaskController is the service surface behind the task control endpoints.
 type TaskController interface {
 	ListTasks(ctx context.Context, filter service.TaskFilter) (service.TaskList, error)
-	GetTaskDetail(ctx context.Context, taskID string) (service.TaskDetail, error)
-	SendToTask(ctx context.Context, taskID, text string) (service.SendResult, error)
+	GetTaskDetail(ctx context.Context, selfTaskID int64, taskID string) (service.TaskDetail, error)
+	SendToTask(ctx context.Context, selfTaskID int64, taskID, text string) (service.SendResult, error)
 	StopTask(ctx context.Context, taskID string) (service.StopResult, error)
 	ArchiveTask(ctx context.Context, taskID string) (service.ArchiveResult, error)
 }
@@ -59,13 +60,30 @@ func writeTaskError(w http.ResponseWriter, err error) {
 		status, code = http.StatusConflict, "stop_unconfirmed"
 	case errors.Is(err, service.ErrTaskCompacting):
 		status, code = http.StatusServiceUnavailable, "compacting"
-	case errors.Is(err, service.ErrTaskEmptyText):
+	case errors.Is(err, service.ErrTaskEmptyText), errors.Is(err, service.ErrTaskSelf):
 		status, code = http.StatusBadRequest, "bad_request"
 	}
 	writeJSON(w, status, apiError{Code: code, Error: err.Error()})
 }
 
+func callerTaskID(r *http.Request) (int64, error) {
+	raw := strings.TrimSpace(r.Header.Get(mcpserver.TaskIDHeader))
+	if raw == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, errors.New("invalid " + mcpserver.TaskIDHeader + " header")
+	}
+	return id, nil
+}
+
 func (s *Server) tasksList(w http.ResponseWriter, r *http.Request) {
+	selfID, err := callerTaskID(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, apiError{Code: "bad_request", Error: err.Error()})
+		return
+	}
 	q := r.URL.Query()
 	state := strings.TrimSpace(q.Get("state"))
 	if state == "" {
@@ -93,7 +111,23 @@ func (s *Server) tasksList(w http.ResponseWriter, r *http.Request) {
 		}
 		includeArchived = b
 	}
-	filter := service.TaskFilter{State: state, Query: q.Get("query"), Limit: limit, IncludeArchived: includeArchived}
+	includeSelf := false
+	if raw := q.Get("include_self"); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, apiError{Code: "bad_request", Error: "include_self must be a boolean"})
+			return
+		}
+		includeSelf = b
+	}
+	filter := service.TaskFilter{
+		State:           state,
+		Query:           q.Get("query"),
+		Limit:           limit,
+		IncludeArchived: includeArchived,
+		IncludeSelf:     includeSelf,
+		SelfTaskID:      selfID,
+	}
 	list, err := s.tasks.ListTasks(r.Context(), filter)
 	if err != nil {
 		writeTaskError(w, err)
@@ -103,7 +137,12 @@ func (s *Server) tasksList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) tasksDetail(w http.ResponseWriter, r *http.Request) {
-	detail, err := s.tasks.GetTaskDetail(r.Context(), r.PathValue("id"))
+	selfID, err := callerTaskID(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, apiError{Code: "bad_request", Error: err.Error()})
+		return
+	}
+	detail, err := s.tasks.GetTaskDetail(r.Context(), selfID, r.PathValue("id"))
 	if err != nil {
 		writeTaskError(w, err)
 		return
@@ -112,6 +151,11 @@ func (s *Server) tasksDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) tasksPrompt(w http.ResponseWriter, r *http.Request) {
+	selfID, err := callerTaskID(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, apiError{Code: "bad_request", Error: err.Error()})
+		return
+	}
 	var body struct {
 		Text string `json:"text"`
 	}
@@ -125,7 +169,7 @@ func (s *Server) tasksPrompt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, apiError{Code: "bad_request", Error: "text is required"})
 		return
 	}
-	res, err := s.tasks.SendToTask(r.Context(), r.PathValue("id"), text)
+	res, err := s.tasks.SendToTask(r.Context(), selfID, r.PathValue("id"), text)
 	if err != nil {
 		writeTaskError(w, err)
 		return

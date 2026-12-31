@@ -137,7 +137,7 @@
 
 ### 5.4 列表过滤与活性判定
 
-**规则**：默认只返回「有 run 在跑、有排队、在等审批 / 表单、`stalled`、最近 24 小时内有活动」的任务，上限 20 条并给 `has_more`；排序按「需要人介入」优先（等审批 > 失败 > `stalled` > 运行中 > 静默），不按时间。`stalled` 判定为 `run_status=running` 且 `last_activity_at` 距今超过 5 分钟。
+**规则**：默认只返回「有 run 在跑、有排队、在等审批 / 表单、`stalled`、最近 24 小时内有活动」的任务，上限 20 条并给 `has_more`；排序按「需要人介入」优先（等审批 > 失败 > `stalled` > 运行中 > 静默），不按时间。`stalled` 判定为 `run_status=running` 且 `last_activity_at` 距今超过 15 分钟。
 
 **为什么这样定**：`sessions` 表只增不减（保留策略只清 runs / approvals / processed_events），默认全量列举迟早变成滚动屏，而人真正需要的是「谁在等我」。
 
@@ -171,9 +171,9 @@
 
 | 方法 | 路径 / 命令 | 用途 | 关键字段 | 失败处理 |
 |---|---|---|---|---|
-| MCP tool | `list_tasks` | 列出活跃任务 | `state`、`query`、`limit`、`include_archived` | 参数非法返回工具错误，不降级 |
+| MCP tool | `list_tasks` | 列出活跃任务 | `state`、`query`、`limit`、`include_archived`、`include_self`；默认排除自身并返回 `is_self` | 参数非法返回工具错误，不降级 |
 | MCP tool | `task_detail` | 单任务运行态快照 | `task_id` | 任务不存在或无活跃 run 时返回空快照 + 原因 |
-| MCP tool | `send_to_task` | 向指定任务投递一句话 | `task_id`、`text` | 队列满 / 不可达 / 会话压缩中均返回明确错误码 |
+| MCP tool | `send_to_task` | 向指定任务投递一句话 | `task_id`、`text`；拒绝目标为自身 | 队列满 / 不可达 / 会话压缩中均返回明确错误码 |
 | MCP tool | `stop_task` | 停止指定任务 | `task_id` | 内核未确认中止时返回失败，**不**标记已停止 |
 | MCP tool | `archive_task` | 归档任务 | `task_id` | 归档运行中任务返回拒绝 |
 | HTTP | `GET /api/v1/tasks` | `list_tasks` 的传输层 | 查询参数同上 | 401 / 400 / 500，响应体含错误码 |
@@ -186,7 +186,7 @@
 ### 6.3 结构化输出契约
 
 ```json
-{"tasks":[{"task_id":"7f3c…","title":"修 queue 反序","chat":{"platform":"telegram","chat_id":"-1001","thread_id":"42"},"run_status":"running","queued":2,"waiting_approval":false,"last_activity_at":"2026-12-31T18:40:12+08:00","stalled":false,"kernel_session_id":"ses_8a1"}],"has_more":true}
+{"tasks":[{"task_id":"7f3c…","title":"修 queue 反序","chat":{"platform":"telegram","chat_id":"-1001","thread_id":"42"},"run_status":"running","queued":2,"waiting_approval":false,"last_activity_at":"2026-12-31T18:40:12+08:00","stalled":false,"is_self":false,"kernel_session_id":"ses_8a1"}],"has_more":true}
 ```
 
 **硬规则**：
@@ -212,7 +212,7 @@
 内核侧注入：
 
 ```json
-{"mcpServers":{"workbench":{"command":"/usr/local/bin/workbench","args":["mcp-serve","--addr","127.0.0.1:8090"],"env":{"WORKBENCH_MCP_TOKEN":"<token>"}}}}
+{"mcpServers":{"workbench":{"command":"/usr/local/bin/workbench","args":["mcp-serve","--addr","127.0.0.1:8090"],"env":{"WORKBENCH_MCP_TOKEN":"<token>","WORKBENCH_TASK_ID":"<task_id>"}}}}
 ```
 
 ```bash
@@ -270,7 +270,7 @@ go build -o /usr/local/bin/workbench ./cmd/workbench && systemctl restart workbe
 5. 进度靠主动回报，禁止内核轮询（§5.2）。
 6. 任务粒度沿用「聊天窗口 = 任务」，不改 `sessionKey` 维度（§3 假设二）。
 7. 新增 `task_metadata` 表保存 `title` 与 `archived_at`（不改 `sessions` 表），这是本次唯一结构改动（§6.1）。
-8. 默认列表收窄并按「需要人介入」排序，`stalled` 阈值 5 分钟（§5.4）。
+8. 默认列表收窄并按「需要人介入」排序，`stalled` 阈值 15 分钟（§5.4）。
 9. 不实现 mailbox、任务列表、编队协议；不做 transcript 读取工具（§2）。
 10. 控制面只绑回环并强制 token，同一条投递路径对人、对 AI 都生效且可区分来源（§7、§9.1）。
 

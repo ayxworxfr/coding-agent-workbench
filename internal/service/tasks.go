@@ -24,6 +24,7 @@ var (
 	ErrTaskCompacting      = errors.New("task compacting")
 	ErrTaskBusy            = errors.New("task busy")
 	ErrTaskStopUnconfirmed = errors.New("task stop unconfirmed")
+	ErrTaskSelf            = errors.New("task cannot send to itself")
 )
 
 const agentSourceMarker = "【AI 转达】"
@@ -33,7 +34,7 @@ const (
 	defaultTaskListLimit = 20
 	maxTaskListLimit     = 50
 	taskActiveWindow     = 24 * time.Hour
-	stalledAfter         = 5 * time.Minute
+	stalledAfter         = 15 * time.Minute
 	taskTitleMaxRunes    = 60
 	taskInputMaxRunes    = 120
 	taskOutputTailRunes  = 300
@@ -56,6 +57,7 @@ type TaskSummary struct {
 	WaitingApproval bool       `json:"waiting_approval"`
 	LastActivityAt  *time.Time `json:"last_activity_at,omitempty"`
 	Stalled         bool       `json:"stalled"`
+	IsSelf          bool       `json:"is_self"`
 	KernelSessionID string     `json:"kernel_session_id"`
 }
 
@@ -82,6 +84,8 @@ type TaskFilter struct {
 	Query           string
 	Limit           int
 	IncludeArchived bool
+	IncludeSelf     bool
+	SelfTaskID      int64
 }
 
 type SendResult struct {
@@ -189,10 +193,13 @@ func (s *Service) ArchiveTask(ctx context.Context, taskID string) (ArchiveResult
 // SendToTask submits text to another task through the same startPrompt path
 // as a human message: busy sessions queue, queue-full/compacting/archived/
 // unreachable return errors, and no steering or priority is introduced.
-func (s *Service) SendToTask(ctx context.Context, taskID, text string) (SendResult, error) {
+func (s *Service) SendToTask(ctx context.Context, selfTaskID int64, taskID, text string) (SendResult, error) {
 	id, err := parseTaskID(taskID)
 	if err != nil {
 		return SendResult{}, ErrTaskNotFound
+	}
+	if selfTaskID != 0 && id == selfTaskID {
+		return SendResult{}, ErrTaskSelf
 	}
 	row, err := s.store.GetSessionByID(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -527,6 +534,10 @@ func (s *Service) ListTasks(ctx context.Context, filter TaskFilter) (TaskList, e
 		if s.isUnreachable(c.row.ID) {
 			continue
 		}
+		isSelf := filter.SelfTaskID != 0 && c.row.ID == filter.SelfTaskID
+		if isSelf && !filter.IncludeSelf {
+			continue
+		}
 		if query != "" && !strings.Contains(strings.ToLower(c.row.Title), query) {
 			continue
 		}
@@ -534,6 +545,7 @@ func (s *Service) ListTasks(ctx context.Context, filter TaskFilter) (TaskList, e
 		if err != nil {
 			return TaskList{}, err
 		}
+		summary.IsSelf = isSelf
 		if state == "active" && !active {
 			activity := c.row.UpdatedAt
 			if summary.LastActivityAt != nil && summary.LastActivityAt.After(activity) {
@@ -607,7 +619,7 @@ func fitTaskListBudget(list *TaskList) {
 	}
 }
 
-func (s *Service) GetTaskDetail(ctx context.Context, taskID string) (TaskDetail, error) {
+func (s *Service) GetTaskDetail(ctx context.Context, selfTaskID int64, taskID string) (TaskDetail, error) {
 	id, err := parseTaskID(taskID)
 	if err != nil {
 		return TaskDetail{}, ErrTaskNotFound
@@ -624,6 +636,7 @@ func (s *Service) GetTaskDetail(ctx context.Context, taskID string) (TaskDetail,
 	if err != nil {
 		return TaskDetail{}, err
 	}
+	summary.IsSelf = selfTaskID != 0 && id == selfTaskID
 	detail := TaskDetail{
 		TaskSummary: summary,
 		RecentTools: []TaskToolCall{},

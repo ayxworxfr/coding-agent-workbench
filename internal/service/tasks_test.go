@@ -111,7 +111,7 @@ func TestListTasksDefaultActiveAndPriority(t *testing.T) {
 	}
 	stalled.mu.Lock()
 	stalled.run = &runState{status: "running", session: stalled}
-	stalled.lastActivityAt = now.Add(-6 * time.Minute)
+	stalled.lastActivityAt = now.Add(-16 * time.Minute)
 	stalled.mu.Unlock()
 	running.mu.Lock()
 	running.run = &runState{status: "running", session: running}
@@ -169,6 +169,108 @@ func TestListTasksDefaultActiveAndPriority(t *testing.T) {
 	}
 }
 
+func TestStalledThresholdIs15Minutes(t *testing.T) {
+	svc, _, _, ctx := newTestService(t)
+	now := time.Now()
+	recent := testTask(t, svc, ctx, "chat_recent_activity")
+	old := testTask(t, svc, ctx, "chat_old_activity")
+	for _, sess := range []*sessionState{recent, old} {
+		sess.mu.Lock()
+		sess.run = &runState{status: "running", session: sess}
+		sess.mu.Unlock()
+	}
+	recent.mu.Lock()
+	recent.lastActivityAt = now.Add(-14 * time.Minute)
+	recent.mu.Unlock()
+	old.mu.Lock()
+	old.lastActivityAt = now.Add(-16 * time.Minute)
+	old.mu.Unlock()
+
+	list, err := svc.ListTasks(ctx, TaskFilter{State: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]TaskSummary{}
+	for _, task := range list.Tasks {
+		byID[task.TaskID] = task
+	}
+	if byID[taskIDFor(recent.row.ID)].Stalled {
+		t.Fatalf("14m idle task marked stalled: %+v", byID[taskIDFor(recent.row.ID)])
+	}
+	if !byID[taskIDFor(old.row.ID)].Stalled {
+		t.Fatalf("16m idle task not marked stalled: %+v", byID[taskIDFor(old.row.ID)])
+	}
+}
+
+func TestListTasksExcludesSelfByDefault(t *testing.T) {
+	svc, _, _, ctx := newTestService(t)
+	self := testTask(t, svc, ctx, "chat_self")
+	other := testTask(t, svc, ctx, "chat_other")
+	for _, sess := range []*sessionState{self, other} {
+		if err := svc.store.SetSessionTitle(ctx, sess.row.ID, "task "+taskIDFor(sess.row.ID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	list, err := svc.ListTasks(ctx, TaskFilter{SelfTaskID: self.row.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Tasks) != 1 || list.Tasks[0].TaskID != taskIDFor(other.row.ID) {
+		t.Fatalf("default list with self filter = %+v", list.Tasks)
+	}
+	if list.Tasks[0].IsSelf {
+		t.Fatalf("other task marked is_self: %+v", list.Tasks[0])
+	}
+
+	withSelf, err := svc.ListTasks(ctx, TaskFilter{IncludeSelf: true, SelfTaskID: self.row.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withSelf.Tasks) != 2 {
+		t.Fatalf("include_self tasks = %+v", withSelf.Tasks)
+	}
+	seenSelf := false
+	for _, task := range withSelf.Tasks {
+		want := task.TaskID == taskIDFor(self.row.ID)
+		if task.IsSelf != want {
+			t.Fatalf("task %s is_self = %v, want %v", task.TaskID, task.IsSelf, want)
+		}
+		if want {
+			seenSelf = true
+		}
+	}
+	if !seenSelf {
+		t.Fatalf("self task missing with include_self: %+v", withSelf.Tasks)
+	}
+	raw, err := json.Marshal(withSelf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"is_self":true`) {
+		t.Fatalf("is_self missing from JSON: %s", raw)
+	}
+}
+
+func TestTaskDetailMarksSelf(t *testing.T) {
+	svc, _, _, ctx := newTestService(t)
+	sess := testTask(t, svc, ctx, "chat_detail_self")
+	detail, err := svc.GetTaskDetail(ctx, sess.row.ID, taskIDFor(sess.row.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !detail.IsSelf {
+		t.Fatalf("detail not marked is_self: %+v", detail)
+	}
+	other, err := svc.GetTaskDetail(ctx, 0, taskIDFor(sess.row.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.IsSelf {
+		t.Fatalf("detail marked is_self without caller: %+v", other)
+	}
+}
+
 func TestListTasksArchivedFilter(t *testing.T) {
 	svc, _, _, ctx := newTestService(t)
 	sess := testTask(t, svc, ctx, "chat_archived")
@@ -212,7 +314,7 @@ func TestTaskDetailToolActivityWithoutAssistantBody(t *testing.T) {
 	sess.lastActivityAt = time.Now()
 	sess.mu.Unlock()
 
-	detail, err := svc.GetTaskDetail(ctx, taskIDFor(sess.row.ID))
+	detail, err := svc.GetTaskDetail(ctx, 0, taskIDFor(sess.row.ID))
 	if err != nil {
 		t.Fatalf("GetTaskDetail: %v", err)
 	}
@@ -234,7 +336,7 @@ func TestTaskDetailToolActivityWithoutAssistantBody(t *testing.T) {
 	}
 
 	idle := testTask(t, svc, ctx, "chat_idle")
-	empty, err := svc.GetTaskDetail(ctx, taskIDFor(idle.row.ID))
+	empty, err := svc.GetTaskDetail(ctx, 0, taskIDFor(idle.row.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +386,7 @@ func TestTaskIDStableAcrossClear(t *testing.T) {
 	if err := svc.store.SetKernelSession(ctx, sess.row.ID, ""); err != nil {
 		t.Fatal(err)
 	}
-	detail, err := svc.GetTaskDetail(ctx, taskIDFor(sess.row.ID))
+	detail, err := svc.GetTaskDetail(ctx, 0, taskIDFor(sess.row.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,5 +409,22 @@ func TestSamePromptTitleTouchesSession(t *testing.T) {
 	}
 	if time.Unix(updated, 0).Before(time.Now().Add(-time.Minute)) {
 		t.Fatalf("updated_at not refreshed: %v", time.Unix(updated, 0))
+	}
+}
+
+func TestPromptCarriesTaskID(t *testing.T) {
+	svc, fa, _, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatal(err)
+	}
+	sess := sessionByKey(svc)
+	if sess == nil {
+		t.Fatal("missing session")
+	}
+	fa.mu.Lock()
+	ids := append([]string(nil), fa.promptTaskIDs...)
+	fa.mu.Unlock()
+	if len(ids) != 1 || ids[0] != taskIDFor(sess.row.ID) {
+		t.Fatalf("prompt task ids = %v, want %s", ids, taskIDFor(sess.row.ID))
 	}
 }

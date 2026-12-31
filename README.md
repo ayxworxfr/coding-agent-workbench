@@ -73,11 +73,11 @@ curl -s http://127.0.0.1:8090/readyz
 workbench 通过 MCP 暴露任务控制面，任意会话里的内核都能调用 `list_tasks`、`task_detail`、`send_to_task`、`stop_task`、`archive_task`：
 
 - 任务粒度沿用现有会话：`platform + user + chat + thread`；Telegram forum topic 会作为独立任务并回复到同一 topic。`task_id` 是稳定的会话 ID，`/clear` 不改变任务身份。
-- `list_tasks` 默认只返回活跃或 24 小时内有活动的任务；支持 `state=active|all`、`query`（标题子串）、`limit`（最大 50）、`include_archived`；运行中且 5 分钟无活动标记 `stalled`。列表按“等审批/表单 > 失败 > stalled > 运行中 > 静默”排序，返回体积上限 4 KB。
+- `list_tasks` 默认只返回活跃或 24 小时内有活动的任务；支持 `state=active|all`、`query`（标题子串）、`limit`（最大 50）、`include_archived`、`include_self`；运行中且 15 分钟无活动标记 `stalled`。每个任务带 `is_self` 字段，默认排除调用方自身任务，`include_self=true` 时才会返回自己。列表按“等审批/表单 > 失败 > stalled > 运行中 > 静默”排序，返回体积上限 4 KB。
 - 任何工具返回都不含助手正文；`task_detail` 只返回最近 3 条工具调用（名称、单行输入、状态）和最新一条工具输出的尾部 300 字。
-- `send_to_task` 复用普通消息的提交路径：忙则入队（上限 20 条），没有 steer/插队；队列满、压缩中、已归档、聊天不可达返回明确错误。目标聊天中的进度、排队回执和最终结果会带 `【AI 转达】` 来源标记。
+- `send_to_task` 复用普通消息的提交路径：忙则入队（上限 20 条），没有 steer/插队；不能发给调用方自身任务（`is_self` 防自环），队列满、压缩中、已归档、聊天不可达返回明确错误。目标聊天中的进度、排队回执和最终结果会带 `【AI 转达】` 来源标记。
 - `stop_task` 复用现有停止路径，内核未确认中止即失败；`archive_task` 拒绝有活动任务或队列的任务，归档任务不出现在默认列表（不删除数据）。
-- 控制面只监听 loopback 的 `/api/v1/tasks*`，需要 `Authorization: Bearer <WORKBENCH_MCP_TOKEN>`。`workbench mcp-serve` 是同一二进制的 stdio MCP 子命令，只做协议转换，日志写 stderr。Claude Code 自动通过 `--mcp-config` 注入；OpenCode 使用 `workspace/opencode.json` 中的 MCP 配置（修改后重启 opencode）。
+- 控制面只监听 loopback 的 `/api/v1/tasks*`，需要 `Authorization: Bearer <WORKBENCH_MCP_TOKEN>`。`workbench mcp-serve` 是同一二进制的 stdio MCP 子命令，只做协议转换，日志写 stderr。Claude Code 每次内核启动都会生成 `--mcp-config`，并把当前任务的 `WORKBENCH_TASK_ID` 注入 MCP 子进程环境；OpenCode 使用 `workspace/opencode.json` 中的 MCP 配置（修改后重启 opencode）。
 
 ### 文件收发
 

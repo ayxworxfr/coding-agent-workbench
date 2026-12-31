@@ -171,6 +171,9 @@ type Session struct {
 	ID        string
 	Title     string
 	Directory string
+	// TaskID is the workbench task (sessions.id) that owns this kernel
+	// session; adapters pass it to MCP tools so a task can identify itself.
+	TaskID string
 }
 
 type Model struct {

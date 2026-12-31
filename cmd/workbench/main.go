@@ -71,11 +71,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	mcpConfig, err := mcpserver.ClaudeMCPConfig(exe, mcpserver.ControlAddr(cfg.Workbench.Listen), cfg.Workbench.MCPToken)
-	if err != nil {
-		return err
+	cfg.Agent.ClaudeCode.MCP = &config.MCPServer{
+		Executable: exe,
+		Addr:       mcpserver.ControlAddr(cfg.Workbench.Listen),
+		Token:      cfg.Workbench.MCPToken,
 	}
-	cfg.Agent.ClaudeCode.MCPConfig = mcpConfig
 
 	ag, err := factory.New(cfg.Agent, log)
 	if err != nil {

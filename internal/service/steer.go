@@ -144,13 +144,14 @@ func (s *Service) attemptSteer(ctx context.Context, sess *sessionState, run *run
 	run.steerInFlight++
 	kernelID := sess.row.KernelSessionID
 	workdir := sess.row.Workdir
+	taskID := taskIDFor(sess.row.ID)
 	sess.mu.Unlock()
 
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	steerCtx, cancel := context.WithTimeout(ctx, steerRequestTimeout)
-	err := steerer.Steer(steerCtx, agent.Session{ID: kernelID, Directory: workdir}, job.promptText)
+	err := steerer.Steer(steerCtx, agent.Session{ID: kernelID, Directory: workdir, TaskID: taskID}, job.promptText)
 	cancel()
 
 	sess.mu.Lock()

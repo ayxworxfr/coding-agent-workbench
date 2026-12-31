@@ -1185,27 +1185,53 @@ func TestSteerRequiresActiveTurn(t *testing.T) {
 	}
 }
 
-func TestPromptInjectsMCPConfig(t *testing.T) {
+func TestPromptInjectsMCPConfigPerTask(t *testing.T) {
 	argsFile := filepath.Join(t.TempDir(), "args")
 	t.Setenv("FAKE_CLAUDE_ARGS_FILE", argsFile)
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
-	mcpConfig := `{"mcpServers":{"workbench":{"command":"/usr/local/bin/workbench","args":["mcp-serve","--addr","127.0.0.1:8090"],"env":{"WORKBENCH_MCP_TOKEN":"tok"}}}}`
-	c, ctx, _ := newFakeClient(t, "text", Config{MCPConfig: mcpConfig})
+	var builtFor []string
+	c, ctx, _ := newFakeClient(t, "text", Config{MCPConfig: func(taskID string) (string, error) {
+		builtFor = append(builtFor, taskID)
+		return `{"mcpServers":{"workbench":{"command":"/usr/local/bin/workbench","args":["mcp-serve","--addr","127.0.0.1:8090"],"env":{"WORKBENCH_MCP_TOKEN":"tok","WORKBENCH_TASK_ID":"` + taskID + `"}}}}`, nil
+	}})
+	events := c.Stream(ctx)
+	for _, taskID := range []string{"7", "8"} {
+		sess, err := c.CreateSession(ctx, "hello", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess.TaskID = taskID
+		if err := c.Prompt(ctx, sess, "hi"); err != nil {
+			t.Fatal(err)
+		}
+		collectUntil(t, events, agent.EventIdle)
+		raw, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := `{"mcpServers":{"workbench":{"command":"/usr/local/bin/workbench","args":["mcp-serve","--addr","127.0.0.1:8090"],"env":{"WORKBENCH_MCP_TOKEN":"tok","WORKBENCH_TASK_ID":"` + taskID + `"}}}}`
+		if !containsPair(strings.Split(string(raw), "\n"), "--mcp-config", want) {
+			t.Fatalf("task %s args missing mcp config: %s", taskID, raw)
+		}
+	}
+	if strings.Join(builtFor, ",") != "7,8" {
+		t.Fatalf("MCP config built for %v, want [7 8]", builtFor)
+	}
+}
+
+func TestPromptFailsWhenMCPConfigBuildFails(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	c, ctx, _ := newFakeClient(t, "text", Config{MCPConfig: func(string) (string, error) {
+		return "", errors.New("encode failed")
+	}})
 	events := c.Stream(ctx)
 	sess, err := c.CreateSession(ctx, "hello", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Prompt(ctx, sess, "hi"); err != nil {
-		t.Fatal(err)
+	sess.TaskID = "7"
+	if err := c.Prompt(ctx, sess, "hi"); err == nil || !strings.Contains(err.Error(), "encode failed") {
+		t.Fatalf("Prompt error = %v", err)
 	}
-	collectUntil(t, events, agent.EventIdle)
-	raw, err := os.ReadFile(argsFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	args := strings.Split(string(raw), "\n")
-	if !containsPair(args, "--mcp-config", mcpConfig) {
-		t.Fatalf("args missing mcp config: %v", args)
-	}
+	_ = events
 }

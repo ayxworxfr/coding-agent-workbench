@@ -18,6 +18,7 @@ func (f *fakeAgent) Steer(ctx context.Context, session agent.Session, text strin
 	fn := f.steerFn
 	err := f.steerErr
 	f.steers = append(f.steers, session.ID+": "+text)
+	f.steerTaskIDs = append(f.steerTaskIDs, session.TaskID)
 	f.mu.Unlock()
 	if fn != nil {
 		return fn(ctx, session, text)

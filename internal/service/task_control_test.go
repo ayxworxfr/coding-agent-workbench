@@ -13,7 +13,7 @@ import (
 func TestSendToTaskStartsIdleTask(t *testing.T) {
 	svc, fa, fc, ctx := newTestService(t)
 	target := testTask(t, svc, ctx, "chat_ai_idle")
-	res, err := svc.SendToTask(ctx, taskIDFor(target.row.ID), "跨会话任务")
+	res, err := svc.SendToTask(ctx, 0, taskIDFor(target.row.ID), "跨会话任务")
 	if err != nil {
 		t.Fatalf("SendToTask: %v", err)
 	}
@@ -38,7 +38,7 @@ func TestSendToTaskQueuesWhenBusy(t *testing.T) {
 	if sess == nil {
 		t.Fatal("missing session")
 	}
-	res, err := svc.SendToTask(ctx, taskIDFor(sess.row.ID), "补充要求")
+	res, err := svc.SendToTask(ctx, 0, taskIDFor(sess.row.ID), "补充要求")
 	if err != nil {
 		t.Fatalf("SendToTask: %v", err)
 	}
@@ -63,11 +63,11 @@ func TestSendToTaskQueueFull(t *testing.T) {
 	}
 	sess := sessionByKey(svc)
 	for i := 0; i < maxQueuedPrompts; i++ {
-		if _, err := svc.SendToTask(ctx, taskIDFor(sess.row.ID), "queued"); err != nil {
+		if _, err := svc.SendToTask(ctx, 0, taskIDFor(sess.row.ID), "queued"); err != nil {
 			t.Fatalf("queue %d: %v", i, err)
 		}
 	}
-	if _, err := svc.SendToTask(ctx, taskIDFor(sess.row.ID), "overflow"); !errors.Is(err, ErrTaskQueueFull) {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(sess.row.ID), "overflow"); !errors.Is(err, ErrTaskQueueFull) {
 		t.Fatalf("overflow err = %v, want ErrTaskQueueFull", err)
 	}
 	if queueLen(sess) != maxQueuedPrompts {
@@ -88,7 +88,7 @@ func TestSendToTaskCompacting(t *testing.T) {
 	target.compacting = true
 	target.compactStartedAt = time.Now()
 	target.mu.Unlock()
-	if _, err := svc.SendToTask(ctx, taskIDFor(target.row.ID), "hi"); !errors.Is(err, ErrTaskCompacting) {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(target.row.ID), "hi"); !errors.Is(err, ErrTaskCompacting) {
 		t.Fatalf("err = %v, want ErrTaskCompacting", err)
 	}
 	if !hasTextContaining(fakeSentTexts(fc), agentSourceMarker) {
@@ -105,18 +105,18 @@ func TestSendToTaskRejectsArchivedAndUnreachable(t *testing.T) {
 	if err := svc.store.ArchiveSession(ctx, archived.row.ID, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.SendToTask(ctx, taskIDFor(archived.row.ID), "hi"); !errors.Is(err, ErrTaskArchived) {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(archived.row.ID), "hi"); !errors.Is(err, ErrTaskArchived) {
 		t.Fatalf("archived err = %v", err)
 	}
 	unreachable := testTask(t, svc, ctx, "chat_ai_unreachable")
 	fc.sendErr = errors.New("bot was kicked")
-	if _, err := svc.SendToTask(ctx, taskIDFor(unreachable.row.ID), "hi"); !errors.Is(err, ErrTaskUnreachable) {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(unreachable.row.ID), "hi"); !errors.Is(err, ErrTaskUnreachable) {
 		t.Fatalf("unreachable err = %v", err)
 	}
 	if prompts := fakePrompts(fa); len(prompts) != 0 {
 		t.Fatalf("unreachable prompt reached kernel: %v", prompts)
 	}
-	if _, err := svc.SendToTask(ctx, taskIDFor(unreachable.row.ID), "again"); !errors.Is(err, ErrTaskUnreachable) {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(unreachable.row.ID), "again"); !errors.Is(err, ErrTaskUnreachable) {
 		t.Fatalf("second unreachable err = %v", err)
 	}
 	list, err := svc.ListTasks(ctx, TaskFilter{State: "all", IncludeArchived: true})
@@ -143,7 +143,7 @@ func TestAgentOriginMessagesTagged(t *testing.T) {
 	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventTextDelta, SessionID: "ses_1", Delta: "answer"})
 	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
 	target := testTask(t, svc, ctx, "chat_ai_tagged")
-	if _, err := svc.SendToTask(ctx, taskIDFor(target.row.ID), "from ai"); err != nil {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(target.row.ID), "from ai"); err != nil {
 		t.Fatal(err)
 	}
 	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventTextDelta, SessionID: "ses_2", Delta: "ai answer"})
@@ -162,7 +162,7 @@ func TestSendToTaskQueuedJobClearedByStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess := sessionByKey(svc)
-	if _, err := svc.SendToTask(ctx, taskIDFor(sess.row.ID), "queued ai"); err != nil {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(sess.row.ID), "queued ai"); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.Handle(ctx, domain.Inbound{
@@ -185,7 +185,7 @@ func TestStopTaskReusesConfirmedStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess := sessionByKey(svc)
-	if _, err := svc.SendToTask(ctx, taskIDFor(sess.row.ID), "queued"); err != nil {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(sess.row.ID), "queued"); err != nil {
 		t.Fatal(err)
 	}
 	res, err := svc.StopTask(ctx, taskIDFor(sess.row.ID))
@@ -212,7 +212,7 @@ func TestStopTaskAbortUnconfirmedFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess := sessionByKey(svc)
-	if _, err := svc.SendToTask(ctx, taskIDFor(sess.row.ID), "queued"); err != nil {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(sess.row.ID), "queued"); err != nil {
 		t.Fatal(err)
 	}
 	fa.mu.Lock()
@@ -292,7 +292,7 @@ func TestArchiveTaskRejectsBusyAndHidesList(t *testing.T) {
 	if !found {
 		t.Fatalf("archived task missing with include_archived: %+v", all.Tasks)
 	}
-	if _, err := svc.SendToTask(ctx, id, "hi"); !errors.Is(err, ErrTaskArchived) {
+	if _, err := svc.SendToTask(ctx, 0, id, "hi"); !errors.Is(err, ErrTaskArchived) {
 		t.Fatalf("send archived err = %v", err)
 	}
 	if again, err := svc.ArchiveTask(ctx, id); err != nil || !again.Archived {
@@ -312,7 +312,7 @@ func TestSendToTaskTransientSendFailureNotUnreachable(t *testing.T) {
 	svc, _, fc, ctx := newTestService(t)
 	target := testTask(t, svc, ctx, "chat_ai_transient")
 	fc.sendErr = errors.New("telegram is not connected yet")
-	if _, err := svc.SendToTask(ctx, taskIDFor(target.row.ID), "hi"); err == nil || errors.Is(err, ErrTaskUnreachable) {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(target.row.ID), "hi"); err == nil || errors.Is(err, ErrTaskUnreachable) {
 		t.Fatalf("transient err = %v", err)
 	}
 	list, err := svc.ListTasks(ctx, TaskFilter{State: "all"})
@@ -331,7 +331,7 @@ func TestSendToTaskTransientSendFailureNotUnreachable(t *testing.T) {
 	fc.mu.Lock()
 	fc.sendErr = nil
 	fc.mu.Unlock()
-	if _, err := svc.SendToTask(ctx, taskIDFor(target.row.ID), "hi again"); err != nil {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(target.row.ID), "hi again"); err != nil {
 		t.Fatalf("retry after transient failure: %v", err)
 	}
 }
@@ -342,7 +342,30 @@ func TestSendToTaskRejectsWhileArchiving(t *testing.T) {
 	target.mu.Lock()
 	target.archiving = true
 	target.mu.Unlock()
-	if _, err := svc.SendToTask(ctx, taskIDFor(target.row.ID), "hi"); !errors.Is(err, ErrTaskArchived) {
+	if _, err := svc.SendToTask(ctx, 0, taskIDFor(target.row.ID), "hi"); !errors.Is(err, ErrTaskArchived) {
 		t.Fatalf("err = %v, want ErrTaskArchived", err)
+	}
+}
+
+func TestSendToTaskRejectsSelf(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	sess := sessionByKey(svc)
+	id := taskIDFor(sess.row.ID)
+	beforePrompts := len(fakePrompts(fa))
+	beforeSent := len(fakeSentTexts(fc))
+	if _, err := svc.SendToTask(ctx, sess.row.ID, id, "self loop"); !errors.Is(err, ErrTaskSelf) {
+		t.Fatalf("err = %v, want ErrTaskSelf", err)
+	}
+	if queueLen(sess) != 0 {
+		t.Fatalf("self send queued: %d", queueLen(sess))
+	}
+	if got := len(fakePrompts(fa)); got != beforePrompts {
+		t.Fatalf("self send started prompt: %v", fakePrompts(fa))
+	}
+	if got := len(fakeSentTexts(fc)); got != beforeSent {
+		t.Fatalf("self send posted message: %v", fakeSentTexts(fc))
 	}
 }

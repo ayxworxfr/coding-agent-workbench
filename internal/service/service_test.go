@@ -24,8 +24,10 @@ type fakeAgent struct {
 	sessions        []string
 	prompts         []string
 	promptDirs      []string
+	promptTaskIDs   []string
 	aborts          []string
 	steers          []string
+	steerTaskIDs    []string
 	steerErr        error
 	steerFn         func(context.Context, agent.Session, string) error
 	compacts        []string
@@ -81,6 +83,7 @@ func (f *fakeAgent) Prompt(_ context.Context, session agent.Session, text string
 	defer f.mu.Unlock()
 	f.prompts = append(f.prompts, session.ID+": "+text)
 	f.promptDirs = append(f.promptDirs, session.Directory)
+	f.promptTaskIDs = append(f.promptTaskIDs, session.TaskID)
 	return f.promptErr
 }
 

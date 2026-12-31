@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ayxworxfr/coding-agent-workbench/internal/mcpserver"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/service"
 )
 
@@ -20,8 +21,10 @@ type fakeTaskController struct {
 	mu         sync.Mutex
 	listFilter service.TaskFilter
 	detailID   string
+	detailSelf int64
 	sendID     string
 	sendText   string
+	sendSelf   int64
 	stopID     string
 	archiveID  string
 	err        error
@@ -41,16 +44,18 @@ func (f *fakeTaskController) ListTasks(_ context.Context, filter service.TaskFil
 	return f.listResult, f.err
 }
 
-func (f *fakeTaskController) GetTaskDetail(_ context.Context, taskID string) (service.TaskDetail, error) {
+func (f *fakeTaskController) GetTaskDetail(_ context.Context, selfTaskID int64, taskID string) (service.TaskDetail, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.detailSelf = selfTaskID
 	f.detailID = taskID
 	return f.detailRes, f.err
 }
 
-func (f *fakeTaskController) SendToTask(_ context.Context, taskID, text string) (service.SendResult, error) {
+func (f *fakeTaskController) SendToTask(_ context.Context, selfTaskID int64, taskID, text string) (service.SendResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.sendSelf = selfTaskID
 	f.sendID = taskID
 	f.sendText = text
 	return f.sendRes, f.err
@@ -77,6 +82,11 @@ func newTaskTestServer(t *testing.T, ctrl *fakeTaskController, token string) *Se
 
 func doTaskRequest(t *testing.T, srv *Server, method, path, body, token string) *httptest.ResponseRecorder {
 	t.Helper()
+	return doTaskRequestHeaders(t, srv, method, path, body, token, nil)
+}
+
+func doTaskRequestHeaders(t *testing.T, srv *Server, method, path, body, token string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
 	var reader io.Reader
 	if body != "" {
 		reader = strings.NewReader(body)
@@ -84,6 +94,9 @@ func doTaskRequest(t *testing.T, srv *Server, method, path, body, token string) 
 	req := httptest.NewRequest(method, path, reader)
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	rec := httptest.NewRecorder()
 	srv.srv.Handler.ServeHTTP(rec, req)
@@ -132,11 +145,11 @@ func TestTasksListParamsAndResponse(t *testing.T) {
 		HasMore: true,
 	}}
 	srv := newTaskTestServer(t, ctrl, "tok")
-	rec := doTaskRequest(t, srv, http.MethodGet, "/api/v1/tasks?state=all&query=queue&limit=5&include_archived=true", "", "tok")
+	rec := doTaskRequestHeaders(t, srv, http.MethodGet, "/api/v1/tasks?state=all&query=queue&limit=5&include_archived=true&include_self=true", "", "tok", map[string]string{mcpserver.TaskIDHeader: "9"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}
-	if ctrl.listFilter != (service.TaskFilter{State: "all", Query: "queue", Limit: 5, IncludeArchived: true}) {
+	if ctrl.listFilter != (service.TaskFilter{State: "all", Query: "queue", Limit: 5, IncludeArchived: true, IncludeSelf: true, SelfTaskID: 9}) {
 		t.Fatalf("filter = %+v", ctrl.listFilter)
 	}
 	var payload service.TaskList
@@ -155,7 +168,7 @@ func TestTasksDetailNotFoundAndPromptValidation(t *testing.T) {
 	if rec.Code != http.StatusNotFound || decodeErrorCode(t, rec) != "not_found" {
 		t.Fatalf("detail missing = %d %s", rec.Code, rec.Body.String())
 	}
-	for _, path := range []string{"/api/v1/tasks?limit=x", "/api/v1/tasks?limit=0", "/api/v1/tasks?state=bad", "/api/v1/tasks?include_archived=maybe"} {
+	for _, path := range []string{"/api/v1/tasks?limit=x", "/api/v1/tasks?limit=0", "/api/v1/tasks?state=bad", "/api/v1/tasks?include_archived=maybe", "/api/v1/tasks?include_self=maybe"} {
 		rec = doTaskRequest(t, srv, http.MethodGet, path, "", "tok")
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s status = %d body=%s", path, rec.Code, rec.Body.String())
@@ -178,6 +191,7 @@ func TestTasksErrorStatusMapping(t *testing.T) {
 		code   string
 	}{
 		{"archived", http.MethodPost, "/api/v1/tasks/7/prompt", `{"text":"hi"}`, service.ErrTaskArchived, http.StatusGone, "archived"},
+		{"self send", http.MethodPost, "/api/v1/tasks/7/prompt", `{"text":"hi"}`, service.ErrTaskSelf, http.StatusBadRequest, "bad_request"},
 		{"unreachable", http.MethodPost, "/api/v1/tasks/7/prompt", `{"text":"hi"}`, service.ErrTaskUnreachable, http.StatusGone, "unreachable"},
 		{"queue full", http.MethodPost, "/api/v1/tasks/7/prompt", `{"text":"hi"}`, service.ErrTaskQueueFull, http.StatusConflict, "queue_full"},
 		{"compacting", http.MethodPost, "/api/v1/tasks/7/prompt", `{"text":"hi"}`, service.ErrTaskCompacting, http.StatusServiceUnavailable, "compacting"},
@@ -222,12 +236,29 @@ func TestTasksSendAndStopPassIDs(t *testing.T) {
 		stopRes: service.StopResult{TaskID: "7", Stopped: true, KernelConfirmed: true, Cleared: 1},
 	}
 	srv := newTaskTestServer(t, ctrl, "tok")
-	rec := doTaskRequest(t, srv, http.MethodPost, "/api/v1/tasks/7/prompt", `{"text":"hello"}`, "tok")
-	if rec.Code != http.StatusOK || ctrl.sendID != "7" || ctrl.sendText != "hello" {
-		t.Fatalf("send = %d id=%q text=%q body=%s", rec.Code, ctrl.sendID, ctrl.sendText, rec.Body.String())
+	rec := doTaskRequestHeaders(t, srv, http.MethodPost, "/api/v1/tasks/7/prompt", `{"text":"hello"}`, "tok", map[string]string{mcpserver.TaskIDHeader: "9"})
+	if rec.Code != http.StatusOK || ctrl.sendSelf != 9 || ctrl.sendID != "7" || ctrl.sendText != "hello" {
+		t.Fatalf("send = %d self=%d id=%q text=%q body=%s", rec.Code, ctrl.sendSelf, ctrl.sendID, ctrl.sendText, rec.Body.String())
 	}
 	rec = doTaskRequest(t, srv, http.MethodPost, "/api/v1/tasks/7/stop", "", "tok")
 	if rec.Code != http.StatusOK || ctrl.stopID != "7" {
 		t.Fatalf("stop = %d id=%q body=%s", rec.Code, ctrl.stopID, rec.Body.String())
+	}
+}
+
+func TestTasksRejectsInvalidTaskIDHeader(t *testing.T) {
+	ctrl := &fakeTaskController{listResult: service.TaskList{Tasks: []service.TaskSummary{}}}
+	srv := newTaskTestServer(t, ctrl, "tok")
+	for _, path := range []string{"/api/v1/tasks", "/api/v1/tasks/7", "/api/v1/tasks/7/prompt"} {
+		method := http.MethodGet
+		body := ""
+		if strings.HasSuffix(path, "/prompt") {
+			method = http.MethodPost
+			body = `{"text":"hi"}`
+		}
+		rec := doTaskRequestHeaders(t, srv, method, path, body, "tok", map[string]string{mcpserver.TaskIDHeader: "bad"})
+		if rec.Code != http.StatusBadRequest || decodeErrorCode(t, rec) != "bad_request" {
+			t.Fatalf("%s invalid header = %d %s", path, rec.Code, rec.Body.String())
+		}
 	}
 }

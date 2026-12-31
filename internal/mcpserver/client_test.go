@@ -12,9 +12,10 @@ import (
 )
 
 func TestHTTPClientMapsStatusAndBearer(t *testing.T) {
-	var gotAuth, gotMethod, gotPath, gotQuery, gotBody string
+	var gotAuth, gotTaskID, gotMethod, gotPath, gotQuery, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
+		gotTaskID = r.Header.Get(TaskIDHeader)
 		gotMethod = r.Method
 		gotPath = r.URL.Path
 		gotQuery = r.URL.RawQuery
@@ -32,16 +33,16 @@ func TestHTTPClientMapsStatusAndBearer(t *testing.T) {
 		_, _ = w.Write([]byte(`{"tasks":[],"has_more":false}`))
 	}))
 	defer srv.Close()
-	c := NewHTTPClient(srv.URL, "tok", srv.Client())
+	c := NewHTTPClient(srv.URL, "tok", "42", srv.Client())
 
-	raw, err := c.ListTasks(context.Background(), ListArgs{State: "all", Query: "q", Limit: 5, IncludeArchived: true})
+	raw, err := c.ListTasks(context.Background(), ListArgs{State: "all", Query: "q", Limit: 5, IncludeArchived: true, IncludeSelf: true})
 	if err != nil || !strings.Contains(string(raw), "tasks") {
 		t.Fatalf("list raw=%s err=%v", raw, err)
 	}
-	if gotAuth != "Bearer tok" || gotMethod != http.MethodGet || gotPath != "/api/v1/tasks" {
-		t.Fatalf("request auth=%q method=%q path=%q", gotAuth, gotMethod, gotPath)
+	if gotAuth != "Bearer tok" || gotTaskID != "42" || gotMethod != http.MethodGet || gotPath != "/api/v1/tasks" {
+		t.Fatalf("request auth=%q task=%q method=%q path=%q", gotAuth, gotTaskID, gotMethod, gotPath)
 	}
-	if gotQuery != "include_archived=true&limit=5&query=q&state=all" {
+	if gotQuery != "include_archived=true&include_self=true&limit=5&query=q&state=all" {
 		t.Fatalf("query = %q", gotQuery)
 	}
 
@@ -68,7 +69,7 @@ func TestHTTPClientArchiveAndStop(t *testing.T) {
 		_, _ = w.Write([]byte(`{"task_id":"7","archived":true}`))
 	}))
 	defer srv.Close()
-	c := NewHTTPClient(srv.URL, "tok", srv.Client())
+	c := NewHTTPClient(srv.URL, "tok", "42", srv.Client())
 	if _, err := c.TaskDetail(context.Background(), "7"); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +100,7 @@ func TestHTTPClientTrimsTrailingNewline(t *testing.T) {
 		_, _ = w.Write([]byte("{\"tasks\":[]}\n"))
 	}))
 	defer srv.Close()
-	c := NewHTTPClient(srv.URL, "tok", srv.Client())
+	c := NewHTTPClient(srv.URL, "tok", "42", srv.Client())
 	raw, err := c.ListTasks(context.Background(), ListArgs{})
 	if err != nil {
 		t.Fatal(err)

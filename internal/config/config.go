@@ -104,7 +104,16 @@ type ClaudeCode struct {
 	AllowedTools    []string
 	DisallowedTools []string
 	ModelPricing    map[string]ModelPricing
-	MCPConfig       string
+	// MCP holds runtime parameters used to build the per-launch MCP config.
+	MCP *MCPServer
+}
+
+// MCPServer describes how a kernel launch reaches the workbench MCP server.
+// The JSON config is built per launch so it can carry the calling task ID.
+type MCPServer struct {
+	Executable string
+	Addr       string
+	Token      string
 }
 
 // Load reads and validates the configuration. Only fields required by an

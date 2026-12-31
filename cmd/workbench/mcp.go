@@ -30,6 +30,7 @@ func runMCPServe(args []string) error {
 		return err
 	}
 	tokenValue := strings.TrimSpace(*token)
+	taskID := strings.TrimSpace(os.Getenv("WORKBENCH_TASK_ID"))
 	if tokenValue == "" {
 		return errors.New("mcp-serve: token is required (--token or WORKBENCH_MCP_TOKEN)")
 	}
@@ -44,7 +45,7 @@ func runMCPServe(args []string) error {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	api := mcpserver.NewHTTPClient(baseURL, tokenValue, nil)
+	api := mcpserver.NewHTTPClient(baseURL, tokenValue, taskID, nil)
 	if err := mcpserver.Run(ctx, os.Stdin, os.Stdout, api, log); err != nil {
 		return fmt.Errorf("mcp-serve: %w", err)
 	}

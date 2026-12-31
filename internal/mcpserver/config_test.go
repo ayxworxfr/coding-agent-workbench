@@ -7,7 +7,7 @@ import (
 )
 
 func TestClaudeMCPConfig(t *testing.T) {
-	raw, err := ClaudeMCPConfig("/usr/local/bin/workbench", "127.0.0.1:8090", "tok")
+	raw, err := ClaudeMCPConfig("/usr/local/bin/workbench", "127.0.0.1:8090", "tok", "42")
 	if err != nil {
 		t.Fatalf("ClaudeMCPConfig: %v", err)
 	}
@@ -31,7 +31,7 @@ func TestClaudeMCPConfig(t *testing.T) {
 	if len(srv.Args) != 3 || srv.Args[0] != "mcp-serve" || srv.Args[1] != "--addr" || srv.Args[2] != "127.0.0.1:8090" {
 		t.Fatalf("args = %v", srv.Args)
 	}
-	if srv.Env["WORKBENCH_MCP_TOKEN"] != "tok" {
+	if srv.Env["WORKBENCH_MCP_TOKEN"] != "tok" || srv.Env["WORKBENCH_TASK_ID"] != "42" {
 		t.Fatalf("env = %v", srv.Env)
 	}
 	if strings.Contains(strings.ReplaceAll(raw, `"WORKBENCH_MCP_TOKEN":"tok"`, ""), "tok") {

@@ -111,7 +111,8 @@ flowchart LR
   `message.part.*`, `session.next.*`, `permission.asked`,
   `permission.v2.asked` into `agent.Event`.
 - `internal/agent/claudecode` — CLI adapter; `normalize.go` parses stream-json;
-  `transcript.go` reads `cost-state` baseline after restart.
+  `transcript.go` reads `cost-state` baseline after restart. MCP config is
+  built per prompt launch using `agent.Session.TaskID`.
 - `internal/store` — pure-Go SQLite (`modernc.org/sqlite`), embedded schema;
   `sessions.backend` records which adapter owns `kernel_session_id`.
 - `internal/httpapi` — `/healthz`, `/readyz` (includes `backend`),
@@ -413,9 +414,12 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   existing databases open without alteration. `task_id` is the decimal `sessions.id` and survives `/clear`
   (kernel reset). `list_tasks` returns only active tasks or tasks active within
   24h by default; filters `state=active|all`, `query` (title substring),
-  `limit` (default 20, max 50), `include_archived`; order is waiting approval/
-  form > error/timeout > stalled > running > silent; `stalled` is a running task
-  with no activity for 5 minutes. `last_activity_at` is in-memory only (nil
+  `limit` (default 20, max 50), `include_archived`, `include_self`; order is
+  waiting approval/form > error/timeout > stalled > running > silent;
+  `stalled` is a running task with no activity for 15 minutes. Every summary
+  carries `is_self`; the calling task is excluded unless `include_self=true`
+  (identified by `WORKBENCH_TASK_ID` injected into the MCP subprocess and sent
+  as `X-Workbench-Task-ID`). `last_activity_at` is in-memory only (nil
   after restart); `waiting_approval` includes pending approvals and forms.
   `unreachable` is an in-memory set populated by failed `send_to_task` chat
   sends; unreachable/archived tasks are hidden from default lists and rejected
@@ -423,7 +427,8 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   exposes at most the last 3 tool calls (name + one-line input + status) and the
   latest tool output tail (300 runes); all task tool JSON is capped at 4 KB.
 - `send_to_task` reuses `startPrompt` with `promptFromAgent`: busy tasks enqueue
-  through the existing FIFO (cap 20), never steer; queue-full (`409 queue_full`),
+  through the existing FIFO (cap 20), never steer; sending to the calling task
+  itself is rejected (`ErrTaskSelf`); queue-full (`409 queue_full`),
   compacting (`503 compacting`), archived, and unreachable tasks return errors.
   AI-originated progress/queue/final messages carry `【AI 转达】`. `stop_task`
   reuses `stopSessionResult`; an unconfirmed kernel abort is
@@ -433,8 +438,10 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   `archive_task` over `workbench mcp-serve` (stdio JSON-RPC only; no database or
   config load; logs on stderr). Control endpoints require
   `Authorization: Bearer <WORKBENCH_MCP_TOKEN>`; token values never appear in
-  logs/config files. Claude Code receives `--mcp-config` generated from
-  `ClaudeMCPConfig`; OpenCode uses the `mcp.servers.workbench` entry in
+  logs/config files. Claude Code receives `--mcp-config` generated per kernel
+  launch from `ClaudeMCPConfig` with `WORKBENCH_TASK_ID` in its env, so
+  `mcp-serve` forwards the caller task ID as `X-Workbench-Task-ID`; `agent.Session`
+  carries `TaskID`. OpenCode uses the `mcp.servers.workbench` entry in
   `workspace/opencode.json` with `{env:WORKBENCH_MCP_TOKEN}`. Normal tests never
   require network, real kernels, or bot tokens.
 - `store.Prune` deletes runs/approvals/processed_events older than

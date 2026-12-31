@@ -218,7 +218,7 @@ func (s *Service) launchPrompt(ctx context.Context, sess *sessionState, job prom
 	go s.flushLoop(ctx, run)
 	go s.runTimeout(ctx, run)
 
-	if err := s.agent.Prompt(ctx, agent.Session{ID: kernelID, Directory: workdir}, job.promptText); err != nil {
+	if err := s.agent.Prompt(ctx, agent.Session{ID: kernelID, Directory: workdir, TaskID: taskIDFor(sessionID)}, job.promptText); err != nil {
 		msg := "提交任务失败: " + err.Error()
 		s.finishRun(ctx, sess, run, "error", msg)
 		if job.origin == promptFromScheduler {
