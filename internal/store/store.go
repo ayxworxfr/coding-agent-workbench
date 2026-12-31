@@ -109,23 +109,23 @@ func (s *Store) GetOrCreateSession(ctx context.Context, platform, userID, chatID
 
 func (s *Store) GetSessionByKernelID(ctx context.Context, kernelID string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, title, archived_at, created_at, updated_at
-		FROM sessions WHERE kernel_session_id = ? LIMIT 1`, kernelID)
+		SELECT s.id, s.platform, s.user_id, s.chat_id, s.thread_id, s.kernel_session_id, s.backend, s.workdir, COALESCE(m.title, ''), m.archived_at, s.created_at, s.updated_at
+		FROM sessions s LEFT JOIN task_metadata m ON m.session_id = s.id WHERE s.kernel_session_id = ? LIMIT 1`, kernelID)
 	return scanSession(row)
 }
 
 func (s *Store) GetSessionByID(ctx context.Context, id int64) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, title, archived_at, created_at, updated_at
-		FROM sessions WHERE id = ?`, id)
+		SELECT s.id, s.platform, s.user_id, s.chat_id, s.thread_id, s.kernel_session_id, s.backend, s.workdir, COALESCE(m.title, ''), m.archived_at, s.created_at, s.updated_at
+		FROM sessions s LEFT JOIN task_metadata m ON m.session_id = s.id WHERE s.id = ?`, id)
 	return scanSession(row)
 }
 
 func (s *Store) getSession(ctx context.Context, platform, userID, chatID, threadID string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, title, archived_at, created_at, updated_at
-		FROM sessions
-		WHERE platform = ? AND user_id = ? AND chat_id = ? AND thread_id = ?`,
+		SELECT s.id, s.platform, s.user_id, s.chat_id, s.thread_id, s.kernel_session_id, s.backend, s.workdir, COALESCE(m.title, ''), m.archived_at, s.created_at, s.updated_at
+		FROM sessions s LEFT JOIN task_metadata m ON m.session_id = s.id
+		WHERE s.platform = ? AND s.user_id = ? AND s.chat_id = ? AND s.thread_id = ?`,
 		platform, userID, chatID, threadID)
 	return scanSession(row)
 }
@@ -156,21 +156,45 @@ func scanSession(row scanner) (Session, error) {
 }
 
 func (s *Store) SetSessionTitle(ctx context.Context, id int64, title string) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`,
-		title, time.Now().Unix(), id)
+	now := time.Now().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("begin set session title: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO task_metadata (session_id, title) VALUES (?, ?)
+		ON CONFLICT (session_id) DO UPDATE SET title = excluded.title`,
+		id, title); err != nil {
 		return fmt.Errorf("set session title: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, now, id); err != nil {
+		return fmt.Errorf("touch session title: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit set session title: %w", err)
 	}
 	return nil
 }
 
 func (s *Store) ArchiveSession(ctx context.Context, id int64, at time.Time) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE sessions SET archived_at = ?, updated_at = ? WHERE id = ?`,
-		at.Unix(), time.Now().Unix(), id)
+	now := time.Now().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("begin archive session: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO task_metadata (session_id, archived_at) VALUES (?, ?)
+		ON CONFLICT (session_id) DO UPDATE SET archived_at = excluded.archived_at`,
+		id, at.Unix()); err != nil {
 		return fmt.Errorf("archive session: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, now, id); err != nil {
+		return fmt.Errorf("touch archived session: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit archive session: %w", err)
 	}
 	return nil
 }
@@ -331,8 +355,8 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]Session, error) 
 		limit = 100
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, title, archived_at, created_at, updated_at
-		FROM sessions ORDER BY updated_at DESC LIMIT ?`, limit)
+		SELECT s.id, s.platform, s.user_id, s.chat_id, s.thread_id, s.kernel_session_id, s.backend, s.workdir, COALESCE(m.title, ''), m.archived_at, s.created_at, s.updated_at
+		FROM sessions s LEFT JOIN task_metadata m ON m.session_id = s.id ORDER BY s.updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -355,17 +379,17 @@ func (s *Store) ListTaskSessions(ctx context.Context, since time.Time, includeAr
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	query := `SELECT id, platform, user_id, chat_id, thread_id, kernel_session_id, backend, workdir, title, archived_at, created_at, updated_at
-		FROM sessions WHERE 1=1`
+	query := `SELECT s.id, s.platform, s.user_id, s.chat_id, s.thread_id, s.kernel_session_id, s.backend, s.workdir, COALESCE(m.title, ''), m.archived_at, s.created_at, s.updated_at
+		FROM sessions s LEFT JOIN task_metadata m ON m.session_id = s.id WHERE 1=1`
 	args := []any{}
 	if !since.IsZero() {
-		query += ` AND updated_at >= ?`
+		query += ` AND s.updated_at >= ?`
 		args = append(args, since.Unix())
 	}
 	if !includeArchived {
-		query += ` AND archived_at IS NULL`
+		query += ` AND m.archived_at IS NULL`
 	}
-	query += ` ORDER BY updated_at DESC LIMIT ?`
+	query += ` ORDER BY s.updated_at DESC LIMIT ?`
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {

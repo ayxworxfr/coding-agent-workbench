@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -370,5 +371,46 @@ func TestLatestRun(t *testing.T) {
 	}
 	if got.ID != "run-2" || got.Status != "running" {
 		t.Fatalf("latest run = %+v", got)
+	}
+}
+
+func TestOpenLegacySessionsSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE sessions (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		platform TEXT NOT NULL, user_id TEXT NOT NULL, chat_id TEXT NOT NULL,
+		thread_id TEXT NOT NULL DEFAULT '', kernel_session_id TEXT NOT NULL DEFAULT '',
+		backend TEXT NOT NULL DEFAULT 'claudecode', workdir TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+		UNIQUE (platform, user_id, chat_id, thread_id)
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO sessions (platform,user_id,chat_id,thread_id,workdir,created_at,updated_at)
+		VALUES ('feishu','ou_1','chat_1','','/work',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	rows, err := st.ListTaskSessions(ctx, time.Time{}, false, 10)
+	if err != nil || len(rows) != 1 || rows[0].Title != "" {
+		t.Fatalf("legacy list = %+v err=%v", rows, err)
+	}
+	if err := st.SetSessionTitle(ctx, rows[0].ID, "legacy title"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetSessionByID(ctx, rows[0].ID)
+	if err != nil || got.Title != "legacy title" {
+		t.Fatalf("legacy title = %+v err=%v", got, err)
 	}
 }

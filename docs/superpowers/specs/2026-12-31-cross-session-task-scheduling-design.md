@@ -39,7 +39,7 @@
 
 **结论**：用 MCP 门面暴露控制面动词，把「跨会话」收敛为四个工具加两列元数据；编队、任务列表、mailbox 一律交给内核。
 
-**代价**：`sessions` 表加两列（`title`、`archived_at`），HTTP 层新增服务依赖与写端点鉴权，约 2–3 人日；不引入新依赖。
+**代价**：新增 `task_metadata` 表（保存 `title`、`archived_at`，不改 `sessions` 表），HTTP 层新增服务依赖与写端点鉴权，约 2–3 人日；不引入新依赖。
 
 **主要风险**：headless 模式下内核是否加载 `.mcp.json` 与 `--mcp-config`（§9.2 R1），这决定整条链路能不能自动生效。
 
@@ -159,7 +159,8 @@
 
 | 表 | 作用 | 关键不变量 |
 |---|---|---|
-| `sessions` | 聊天窗口 ↔ 内核会话映射，新增 `title`、`archived_at` 两列 | `(platform,user_id,chat_id,thread_id)` 唯一；`kernel_session_id` 必须指向当前有效内核会话；`archived_at` 为 NULL 表示活跃 |
+| `sessions` | 聊天窗口 ↔ 内核会话映射（结构不变） | `(platform,user_id,chat_id,thread_id)` 唯一；`kernel_session_id` 必须指向当前有效内核会话 |
+| `task_metadata` | 每个 session 一行的任务元数据：`title`、`archived_at` | `session_id` 主键并级联删除；`archived_at` 为 NULL 表示活跃 |
 | `runs` | 每次执行的记录，本次不改结构 | 同一 `session_id` 同时最多一条 `status='running'`；`ended_at` 只在终态写入 |
 | `approvals` | 审批记录，本次不改 | 忠于 run，run 结束时置终态 |
 | `processed_events` | 事件去重，本次不改 | `(platform, event_id)` 唯一 |
@@ -268,7 +269,7 @@ go build -o /usr/local/bin/workbench ./cmd/workbench && systemctl restart workbe
 4. 任何工具返回不含会话正文，体积上限 4 KB（§5.1、§6.3）。
 5. 进度靠主动回报，禁止内核轮询（§5.2）。
 6. 任务粒度沿用「聊天窗口 = 任务」，不改 `sessionKey` 维度（§3 假设二）。
-7. `sessions` 增加 `title` 与 `archived_at` 两列，这是本次唯一结构改动（§6.1）。
+7. 新增 `task_metadata` 表保存 `title` 与 `archived_at`（不改 `sessions` 表），这是本次唯一结构改动（§6.1）。
 8. 默认列表收窄并按「需要人介入」排序，`stalled` 阈值 5 分钟（§5.4）。
 9. 不实现 mailbox、任务列表、编队协议；不做 transcript 读取工具（§2）。
 10. 控制面只绑回环并强制 token，同一条投递路径对人、对 AI 都生效且可区分来源（§7、§9.1）。

@@ -402,9 +402,10 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
 - Sessions are unique on `(platform,user_id,chat_id,thread_id)`; `thread_id` is
   `''` not NULL. Telegram forum topics set `ThreadID` from `message_thread_id`
   and reply in the same topic; a chat/topic is one task.
-- Cross-task scheduling: `sessions.title` is the latest accepted prompt's
-  one-line summary (60 runes); `sessions.archived_at` hides a task without
-  deleting it. `task_id` is the decimal `sessions.id` and survives `/clear`
+- Cross-task scheduling: `task_metadata` (one row per session) stores `title`
+  (the latest accepted prompt's one-line summary, 60 runes) and `archived_at`
+  (hides a task without deleting it); `sessions` keeps its original schema so
+  existing databases open without alteration. `task_id` is the decimal `sessions.id` and survives `/clear`
   (kernel reset). `list_tasks` returns only active tasks or tasks active within
   24h by default; filters `state=active|all`, `query` (title substring),
   `limit` (default 20, max 50), `include_archived`; order is waiting approval/
