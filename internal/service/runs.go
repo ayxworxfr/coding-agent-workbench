@@ -13,9 +13,13 @@ import (
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
 )
 
-// ErrSessionBusy means the target session already has an active turn (or is
-// compacting); scheduled prompts use it to retry instead of reporting success.
+// ErrSessionBusy means the target session already has an active turn, queued
+// prompts, or compaction; scheduled prompts retry instead of reporting success.
 var ErrSessionBusy = errors.New("session busy")
+
+// errStopStarting reports that /stop arrived while a launch owned the session
+// and no run exists yet. The queue must be left intact.
+var errStopStarting = errors.New("任务正在启动，稍后再发送 /stop。")
 
 type promptOrigin int
 
@@ -356,23 +360,47 @@ func (s *Service) handleQuestion(ctx context.Context, sess *sessionState, run *r
 	}
 }
 
-func (s *Service) stopRun(ctx context.Context, sess *sessionState, run *runState) error {
-	kernelID := ""
+// stopSession implements /stop. It aborts the active run first and only
+// clears queued prompts after the kernel confirms the abort; an unconfirmed
+// abort preserves both the run and the queue.
+func (s *Service) stopSession(ctx context.Context, sess *sessionState) (int, error) {
 	sess.mu.Lock()
-	kernelID = sess.row.KernelSessionID
+	run := sess.run
+	starting := sess.starting
+	if run == nil {
+		if starting {
+			sess.mu.Unlock()
+			return 0, errStopStarting
+		}
+		cleared := sess.queue.clear()
+		sess.mu.Unlock()
+		return cleared, nil
+	}
+	sess.stopPending = true
+	kernelID := sess.row.KernelSessionID
 	sess.mu.Unlock()
+
 	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	err := s.agent.Abort(abortCtx, kernelID)
 	cancel()
 	if err != nil {
-		// Do not claim the run stopped or release the session: the kernel may
-		// still be executing and billing. Keep the run active so its eventual
-		// idle/timeout event can close it, and let the user retry /stop.
+		sess.mu.Lock()
+		sess.stopPending = false
+		sess.mu.Unlock()
+		s.pumpQueue(s.serviceContext(), sess)
 		s.log.Warn("abort kernel session failed", "run", run.id, "kernel_session", kernelID, "error", err)
-		return err
+		return 0, err
 	}
-	s.finishRun(ctx, sess, run, "aborted", "已被用户停止")
-	return nil
+
+	sess.mu.Lock()
+	cleared := sess.queue.clear()
+	sess.stopPending = false
+	active := sess.run == run && !run.final
+	sess.mu.Unlock()
+	if active {
+		s.finishRun(ctx, sess, run, "aborted", "已被用户停止")
+	}
+	return cleared, nil
 }
 
 func buildOutbound(run *runState) domain.Outbound {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -264,5 +265,210 @@ func TestRunErrorStillDrainsQueue(t *testing.T) {
 	})
 	if !hasTextContaining(fakeUpdatedTexts(fc), "boom") {
 		t.Fatalf("error card missing: %v", fakeUpdatedTexts(fc))
+	}
+}
+
+func TestStopAbortFailurePreservesQueueAndRun(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("third")); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	fa.abortErr = errors.New("abort timeout")
+	fa.mu.Unlock()
+
+	if err := svc.Handle(ctx, inbound("/stop")); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.lastSent().Text; !strings.Contains(got, "未能确认") {
+		t.Fatalf("stop failure notice = %q", got)
+	}
+	sess := sessionByKey(svc)
+	sess.mu.Lock()
+	active := sess.run
+	queued := sess.queue.len()
+	sess.mu.Unlock()
+	if active == nil {
+		t.Fatal("run cleared although abort was not confirmed")
+	}
+	if queued != 2 {
+		t.Fatalf("queue len = %d, want 2", queued)
+	}
+	if prompts := fakePrompts(fa); len(prompts) != 1 {
+		t.Fatalf("queued prompt started after failed stop: %v", prompts)
+	}
+}
+
+func TestStopClearsQueueAfterConfirmedAbort(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("third")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("/stop")); err != nil {
+		t.Fatal(err)
+	}
+	got := fc.lastSent().Text
+	if !strings.Contains(got, "已停止") || !strings.Contains(got, "清空 2 条") {
+		t.Fatalf("stop reply = %q", got)
+	}
+	sess := sessionByKey(svc)
+	sess.mu.Lock()
+	active := sess.run
+	queued := sess.queue.len()
+	sess.mu.Unlock()
+	if active != nil {
+		t.Fatal("run still active after confirmed stop")
+	}
+	if queued != 0 {
+		t.Fatalf("queue len = %d, want 0", queued)
+	}
+	if prompts := fakePrompts(fa); len(prompts) != 1 {
+		t.Fatalf("queued prompt started after stop: %v", prompts)
+	}
+}
+
+func TestStopWithoutRunClearsQueue(t *testing.T) {
+	svc, _, fc, ctx := newTestService(t)
+	sess, err := svc.sessionFor(ctx, inbound("/status"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.mu.Lock()
+	sess.queue.push(promptJob{in: inbound("q1"), promptText: "q1", titleText: "q1"})
+	sess.queue.push(promptJob{in: inbound("q2"), promptText: "q2", titleText: "q2"})
+	sess.mu.Unlock()
+
+	if err := svc.Handle(ctx, inbound("/stop")); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.lastSent().Text; !strings.Contains(got, "清空 2 条") {
+		t.Fatalf("stop reply = %q", got)
+	}
+	if got := queueLen(sess); got != 0 {
+		t.Fatalf("queue len = %d, want 0", got)
+	}
+}
+
+func TestQueueCommandListsAndClears(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("alpha")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("beta")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("/status")); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.lastSent().Text; !strings.Contains(got, "队列: 2") {
+		t.Fatalf("status reply = %q", got)
+	}
+	if err := svc.Handle(ctx, inbound("/queue")); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.lastSent().Text; !strings.Contains(got, "alpha") || !strings.Contains(got, "beta") {
+		t.Fatalf("queue listing = %q", got)
+	}
+	if err := svc.Handle(ctx, inbound("/queue clear")); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.lastSent().Text; !strings.Contains(got, "清空 2 条") {
+		t.Fatalf("queue clear reply = %q", got)
+	}
+	sess := sessionByKey(svc)
+	sess.mu.Lock()
+	active := sess.run
+	queued := sess.queue.len()
+	sess.mu.Unlock()
+	if active == nil {
+		t.Fatal("queue clear stopped the active run")
+	}
+	if queued != 0 {
+		t.Fatalf("queue len = %d, want 0", queued)
+	}
+	if prompts := fakePrompts(fa); len(prompts) != 1 {
+		t.Fatalf("prompts = %v", prompts)
+	}
+}
+
+func TestCommandsRejectedWhileQueueNonEmpty(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("queued")); err != nil {
+		t.Fatal(err)
+	}
+	sess := sessionByKey(svc)
+	sess.mu.Lock()
+	workdir := sess.row.Workdir
+	kernelID := sess.row.KernelSessionID
+	sess.mu.Unlock()
+
+	for _, cmd := range []string{"/new", "/compact", "/cwd " + t.TempDir()} {
+		if err := svc.Handle(ctx, inbound(cmd)); err != nil {
+			t.Fatal(err)
+		}
+		if got := fc.lastSent().Text; !strings.Contains(got, "还在执行") {
+			t.Fatalf("%s reply = %q", cmd, got)
+		}
+		if got := queueLen(sess); got != 1 {
+			t.Fatalf("%s changed queue len to %d", cmd, got)
+		}
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.row.Workdir != workdir || sess.row.KernelSessionID != kernelID {
+		t.Fatalf("rejected command mutated session: workdir=%q kernel=%q", sess.row.Workdir, sess.row.KernelSessionID)
+	}
+	if prompts := fakePrompts(fa); len(prompts) != 1 {
+		t.Fatalf("prompts = %v", prompts)
+	}
+}
+
+func TestScheduledPromptBusyDoesNotEnqueue(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Handle(ctx, inbound("queued")); err != nil {
+		t.Fatal(err)
+	}
+	fc.mu.Lock()
+	sentBefore := len(fc.sent)
+	fc.mu.Unlock()
+	sess := sessionByKey(svc)
+	before := queueLen(sess)
+
+	err := svc.RunScheduledPrompt(ctx, "feishu", "ou_1", "chat_1", "", "scheduled")
+	if !errors.Is(err, ErrSessionBusy) {
+		t.Fatalf("RunScheduledPrompt err = %v, want ErrSessionBusy", err)
+	}
+	if got := queueLen(sess); got != before {
+		t.Fatalf("scheduled prompt changed queue len from %d to %d", before, got)
+	}
+	fc.mu.Lock()
+	after := len(fc.sent)
+	fc.mu.Unlock()
+	if after != sentBefore {
+		t.Fatalf("scheduled busy prompt sent chat messages: %v", fakeSentTexts(fc)[sentBefore:])
+	}
+	if prompts := fakePrompts(fa); len(prompts) != 1 {
+		t.Fatalf("prompts = %v", prompts)
 	}
 }

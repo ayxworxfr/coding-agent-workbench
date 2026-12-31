@@ -17,7 +17,8 @@ const helpText = `可用命令：
 /new          新建内核会话（下一条消息重新开始）
 /clear        同 /new，清空当前上下文
 /compact      压缩当前会话上下文（保留摘要）
-/stop         停止当前任务
+/stop         停止当前任务并清空排队消息
+/queue        查看排队消息（/queue clear 清空队列）
 /status       查看会话、工作目录和任务状态
 /cwd <绝对路径> 切换工作目录并新建会话
 /help         显示帮助
@@ -35,7 +36,7 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			return nil
 		}
 		sess.mu.Lock()
-		if sess.run != nil || sess.starting {
+		if sess.run != nil || sess.starting || sess.queue.len() > 0 {
 			sess.mu.Unlock()
 			s.send(ctx, in, "当前任务还在执行，先 /stop。")
 			return nil
@@ -58,7 +59,7 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			return nil
 		}
 		sess.mu.Lock()
-		if sess.run != nil || sess.starting {
+		if sess.run != nil || sess.starting || sess.queue.len() > 0 {
 			sess.mu.Unlock()
 			s.send(ctx, in, "当前任务还在执行，等它完成再 /compact；急停可以用 /stop。")
 			return nil
@@ -102,22 +103,63 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			return nil
 		}
 		sess.mu.Lock()
-		run := sess.run
-		starting := sess.starting
+		hadRun := sess.run != nil
 		sess.mu.Unlock()
-		if run == nil {
-			if starting {
-				s.send(ctx, in, "任务正在启动，稍后再发送 /stop。")
+		cleared, err := s.stopSession(ctx, sess)
+		switch {
+		case errors.Is(err, errStopStarting):
+			s.send(ctx, in, errStopStarting.Error())
+		case err != nil:
+			s.send(ctx, in, "停止请求未能确认: "+err.Error()+"\n任务可能仍在执行，请稍后重试 /stop。")
+		case hadRun:
+			if cleared > 0 {
+				s.send(ctx, in, fmt.Sprintf("已停止。已清空 %d 条排队消息。", cleared))
 			} else {
-				s.send(ctx, in, "当前没有执行中的任务。")
+				s.send(ctx, in, "已停止。")
+			}
+		case cleared > 0:
+			s.send(ctx, in, fmt.Sprintf("当前没有执行中的任务，已清空 %d 条排队消息。", cleared))
+		default:
+			s.send(ctx, in, "当前没有执行中的任务。")
+		}
+	case "/queue":
+		sess, err := s.sessionFor(ctx, in)
+		if err != nil {
+			s.send(ctx, in, "初始化会话失败: "+err.Error())
+			return nil
+		}
+		if len(fields) >= 2 {
+			if !strings.EqualFold(fields[1], "clear") {
+				s.send(ctx, in, "用法: /queue 或 /queue clear")
+				return nil
+			}
+			sess.mu.Lock()
+			cleared := sess.queue.clear()
+			sess.mu.Unlock()
+			if cleared == 0 {
+				s.send(ctx, in, "没有排队消息。")
+			} else {
+				s.send(ctx, in, fmt.Sprintf("已清空 %d 条排队消息。", cleared))
 			}
 			return nil
 		}
-		if err := s.stopRun(ctx, sess, run); err != nil {
-			s.send(ctx, in, "停止请求未能确认: "+err.Error()+"\n任务可能仍在执行，请稍后重试 /stop。")
-		} else {
-			s.send(ctx, in, "已停止。")
+		sess.mu.Lock()
+		jobs := sess.queue.snapshot()
+		sess.mu.Unlock()
+		if len(jobs) == 0 {
+			s.send(ctx, in, "没有排队消息。")
+			return nil
 		}
+		lines := make([]string, 0, len(jobs)+1)
+		lines = append(lines, fmt.Sprintf("排队消息（%d 条）:", len(jobs)))
+		for i, job := range jobs {
+			summary := oneLine(job.titleText, 100)
+			if summary == "" {
+				summary = "（无文本）"
+			}
+			lines = append(lines, fmt.Sprintf("%d. %s", i+1, summary))
+		}
+		s.send(ctx, in, strings.Join(lines, "\n"))
 	case "/status":
 		sess, err := s.sessionFor(ctx, in)
 		if err != nil {
@@ -135,9 +177,10 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 		} else if sess.starting {
 			status = "启动中"
 		}
+		queued := sess.queue.len()
 		sess.mu.Unlock()
-		s.send(ctx, in, fmt.Sprintf("平台: %s\n会话 ID: %d\n后端: %s\n内核会话: %s\n工作目录: %s\n任务: %s",
-			row.Platform, row.ID, fallback(row.Backend, s.agent.Name()), fallback(row.KernelSessionID, "未创建"), row.Workdir, status))
+		s.send(ctx, in, fmt.Sprintf("平台: %s\n会话 ID: %d\n后端: %s\n内核会话: %s\n工作目录: %s\n任务: %s\n队列: %d",
+			row.Platform, row.ID, fallback(row.Backend, s.agent.Name()), fallback(row.KernelSessionID, "未创建"), row.Workdir, status, queued))
 	case "/cwd":
 		if len(fields) < 2 {
 			s.send(ctx, in, "用法: /cwd /absolute/path")
@@ -160,7 +203,7 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			return nil
 		}
 		sess.mu.Lock()
-		if sess.run != nil || sess.starting {
+		if sess.run != nil || sess.starting || sess.queue.len() > 0 {
 			sess.mu.Unlock()
 			s.send(ctx, in, "当前任务还在执行，先 /stop。")
 			return nil
