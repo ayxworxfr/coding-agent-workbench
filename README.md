@@ -57,12 +57,14 @@ curl -s http://127.0.0.1:8090/readyz
 | --- | --- |
 | `/new`、`/clear` | 清空内核会话，下一条消息新建会话 |
 | `/compact` | 压缩当前会话上下文，完成后单独通知 |
-| `/stop` | 中断当前轮 |
-| `/status` | 查看会话 ID、当前后端、内核会话、工作目录和任务状态 |
+| `/stop` | 停止当前任务并清空排队消息（内核未确认中止时保留任务和队列） |
+| `/steer <内容>` | 把补充要求插入当前执行中的任务，不新建任务卡片 |
+| `/queue` | 查看排队消息；`/queue clear` 只清空队列，不停止当前任务 |
+| `/status` | 查看会话 ID、当前后端、内核会话、工作目录、任务状态和队列条数 |
 | `/cwd /absolute/path` | 切换工作目录并新建内核会话 |
 | `/help` | 查看帮助 |
 
-直接发送文字就是任务。同一会话同一时间只允许一轮，运行中发送新任务会被拒绝，需要先 `/stop`。压缩期间不接受新任务，`/new` 和 `/cwd` 也会被拒绝。
+直接发送文字或文件就是任务。同一会话同一时间只允许一轮；运行中继续发送的普通消息会进入内存 FIFO 队列（最多 20 条），当前任务结束后按顺序执行，上传文件在入队时就保存到工作目录。执行中可以用 `/steer <内容>` 把补充要求插入当前轮，不新建任务卡片；后端不支持或任务刚结束时自动放到队首。`/stop` 在内核确认中止后停止当前任务并清空队列；`/queue clear` 只清队列。压缩期间不接受新任务，队列非空时 `/new`、`/clear`、`/compact`、`/cwd` 也会被拒绝。队列只在内存中，进程重启后清空。
 
 回复标题显示模型、上下文占用和会话累计花费；页脚显示上下文 token、缓存命中率、本轮花费和用时。未知指标自动省略，免费模型显示“免费”。例如标题 `✅ DeepSeek Flash · 2% · 会话 $0.024`，页脚 `上下文 19K/1M · 缓存 88% · 本轮 $0.001 · 用时 1m23s`。上下文占用取最近一次模型 API 调用的 token 数；Claude Code 接入不认识的模型时，成本默认按 Claude Code 的估算单价显示，可配置 `CLAUDE_MODEL_PRICING` 按真实单价重算。
 
@@ -165,7 +167,7 @@ workbench 自带 cron 调度器，读取 `WORKBENCH_SCHEDULES` 指向的 JSON �
 - `action.type = "shell"`：直接执行 shell 命令，不经过模型；命令的工作目录是 `WORKBENCH_WORKDIR`，超时 10 分钟。
 - `action.type = "prompt"`：通过当前配置的 Agent 后端（`claudecode` 或 `opencode`）在指定会话执行 prompt，并需要 `platform`、`user_id`、`chat_id`（可选 `thread_id`）。执行结果照常发到对应聊天。
 - 每个任务的最近运行时间与状态保存在 workbench SQLite 的 `scheduled_task_state` 表；重启后最多补跑 30 分钟内错过的任务。修改任务文件后重启 workbench 生效。
-- 会话正在执行或压缩时，定时 prompt 任务最多等待 15 分钟（每 2 分钟重试），仍未空出则记为 `skipped`；不会往聊天里发“上一轮还在执行”的提示。
+- 会话正在执行、启动、压缩或队列非空时，定时 prompt 任务最多等待 15 分钟（每 2 分钟重试），仍未空出则记为 `skipped`；不会往聊天里发“上一轮还在执行”的提示，也不会进入用户队列。
 
 ## 执行内核
 
@@ -176,11 +178,11 @@ workbench 自带 cron 调度器，读取 `WORKBENCH_SCHEDULES` 指向的 JSON �
 每一轮的行为：
 
 - 首次对会话发消息使用 `--session-id <uuid>` 新建 Claude Code 会话；检测到 transcript 后改用 `--resume <uuid>` 续接上下文。
-- 以会话工作目录作为 `cmd.Dir`，运行 `claude --print --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool=stdio`。用户任务以 stream-json 用户消息写入 stdin；stdin 在本轮结束前保持打开，用于回复权限和交互表单的控制请求，收到 `result` 后关闭。
+- 以会话工作目录作为 `cmd.Dir`，运行 `claude --print --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool=stdio`。用户任务以 stream-json 用户消息写入 stdin；stdin 在本轮结束前保持打开，用于回复权限、交互表单控制请求和 `/steer` 续写的 user frame（带 `uuid`）。只有 `result` 显示没有待处理的 steer 且 `queued_turn_count == 0` 时才关闭 stdin；中间 `result` 会把后续 turn 合并在同一个任务里。
 - 解析 stream-json：文本增量/完整块用于回答，`tool_use` / `tool_result` 用于工具区。上下文占用取每次 API 调用的 `message_start`/`message_delta` 用量（最近一次调用为准）；`result` 的 `modelUsage`、`total_cost_usd` 用于累计 token、上下文窗口和会话花费。`result.usage` 是一轮内多次模型调用的合计，不能当作上下文占用。Claude Code 不认识的模型（如经兼容网关接入的 `deepseek-flash`）默认按 Claude Code 的估算单价计费，配置 `CLAUDE_MODEL_PRICING` 后会用 `modelUsage` 的 token 数和真实单价重算花费。
 - **交互表单**：Claude Code 调用 `AskUserQuestion` 时，工作台将其渲染为与 OpenCode 一致的交互表单（支持单选和多选，飞书卡片 / Telegram 逐题键盘），用户选择后把答案写回 `AskUserQuestion` 的工具结果并继续本轮任务。
 - **交互审批**：当 `CLAUDE_PERMISSION_MODE` 为 `manual`（`default` 同义）、`acceptEdits` 或 `auto` 等会询问的模式时，需要审批的工具调用通过 `can_use_tool` 控制请求发成审批卡片；`允许一次` 放行本次调用，`总是允许` 应用 Claude Code 建议的权限规则（无建议时添加当前会话的允许规则），`拒绝` 会把拒绝原因返回给模型。`ExitPlanMode` 等需要用户确认的工具也走同一审批流程。
-- `/stop`、超时和进程退出会终止整个进程组；重启后从 transcript 最后一条 `cost-state` 恢复累计花费基线（配置 `CLAUDE_MODEL_PRICING` 时按相同单价重算）。
+- 运行中的 `/steer` 会作为额外 user frame 写入同一个 stream-json 进程，Claude Code 可以把补充要求吸收进当前 turn 或排队为同一进程的下一 turn；对应 UUID 会通过 `result.user_message_uuids` 确认。`/stop`、超时和进程退出会终止整个进程组；重启后从 transcript 最后一条 `cost-state` 恢复累计花费基线（配置 `CLAUDE_MODEL_PRICING` 时按相同单价重算）。
 - 模型目录：`GET /api/v1/providers` 通过无头 CLI 的 `initialize` 控制响应读取可用模型并缓存，同时合并 `CLAUDE_MODEL` 和已观测到的会话模型。
 - `/readyz` 的 `kernel_version` 来自 `claude --version`，`backend` 为 `claudecode`。
 
@@ -214,7 +216,7 @@ OPENCODE_PROVIDER=deepseek
 OPENCODE_MODEL=deepseek/deepseek-flash
 ```
 
-模型留空时使用内核默认模型；`make run` 后可通过 `GET /api/v1/providers` 查看可用模型。工具审批是否弹出由 OpenCode 的权限规则决定；默认 `build` agent 允许大多数工具，需要更严格时在 OpenCode 侧配置 `permissions`。
+模型留空时使用内核默认模型；`make run` 后可通过 `GET /api/v1/providers` 查看可用模型。OpenCode 2.x 的 `/steer` 使用内核原生 `delivery:"steer"` inbox 语义；1.x 不支持 steer，会自动回退到队首。工具审批是否弹出由 OpenCode 的权限规则决定；默认 `build` agent 允许大多数工具，需要更严格时在 OpenCode 侧配置 `permissions`。
 
 ### 切换后端
 

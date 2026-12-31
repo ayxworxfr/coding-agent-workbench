@@ -75,13 +75,15 @@ flowchart LR
   approval/form keyboards, `editMessageText`. SDK logs/errors are redacted.
   `files.go` extracts attachments (including `ReplyToMessage`) with lazy
   `getFile` downloads and sends photos/documents.
-- `internal/service` — sessions, one active run per session, event
-  normalization, throttled updates, approvals/forms, commands, files. Imports
-  only `internal/agent`, never a concrete adapter.
+- `internal/service` — sessions, one active run per session, in-memory prompt
+  queue and steer state, event normalization, throttled updates,
+  approvals/forms, commands, files. Imports only `internal/agent`, never a
+  concrete adapter.
 - `internal/scheduler` — built-in cron scheduler configured by
   `WORKBENCH_SCHEDULES`; independent of the agent backend. Supports shell
   actions and prompt actions routed through `Service.RunScheduledPrompt` (the
-  configured `claudecode`/`opencode` backend). A busy session returns
+  configured `claudecode`/`opencode` backend). A busy session (active run,
+  starting, compacting, or non-empty prompt queue) returns
   `service.ErrSessionBusy` (mapped to `scheduler.ErrSessionBusy`), which the
   scheduler retries for up to 15 minutes every 2 minutes and then records as
   `skipped`; excluded from retries, a non-busy final failure posts one chat
@@ -91,7 +93,10 @@ flowchart LR
   `deploy/schedules.example.json`.
 - `internal/agent` — `Agent` port, event constants (`events.go`), sentinels
   (`ErrNotFound`, `ErrFormUnsupported`, `ErrUsageUnsupported`,
-  `ErrCompactUnsupported`) and optional `Bootstrapper`.
+  `ErrCompactUnsupported`, `ErrSteerUnsupported`, `ErrNoActiveTurn`), optional
+  `Bootstrapper`, and optional `Steerer` (`Steer(ctx, Session, text) error`).
+  `EventSteerDelivered` reports that a steered message entered the active
+  execution.
 - `internal/agent/factory` — adapter selection from `config.Agent.Backend`.
 - `internal/agent/opencode` — HTTP/SSE adapter; `normalize.go` folds
   `message.part.*`, `session.next.*`, `permission.asked`,
@@ -120,8 +125,10 @@ adapter package or switch on adapter-specific event strings in the service.
   `Event.ContextLimit` is an optional step-usage hint when the model catalog has
   no context window.
 - Unsupported capabilities return sentinels: `ErrFormUnsupported`,
-  `ErrUsageUnsupported`, `ErrCompactUnsupported`. `ErrNotFound` marks missing
-  kernel resources (OpenCode 404), checked with `agent.IsNotFound`.
+  `ErrUsageUnsupported`, `ErrCompactUnsupported`, `ErrSteerUnsupported`.
+  `ErrNoActiveTurn` means a steer found no active turn; the service falls back
+  to queueing it at the front. `ErrNotFound` marks missing kernel resources
+  (OpenCode 404), checked with `agent.IsNotFound`.
 - A one-time startup step implements `Bootstrapper`; service calls `Bootstrap`
   once after `Health`. OpenCode uses it for provider credentials; service never
   reads `OPENCODE_*` credentials directly.
@@ -151,7 +158,9 @@ Pinned kernel: `v2.4.4`. Startup probes generation (`GET /api/info`, then
 - Session: `POST /api/session` body
   `{title, location:{directory}, model:{id,providerID}}` → `{data:{id,...}}`.
 - Prompt: `POST /api/session/{id}/prompt` body `{text}` → 200 (starts
-  execution). Abort: `POST /api/session/{id}/interrupt`.
+  execution). Steer: same endpoint with `{text, delivery:"steer"}` injects the
+  message into the active execution; 1.x returns `ErrSteerUnsupported`.
+  Abort: `POST /api/session/{id}/interrupt`.
 - Permission: `POST /api/session/{id}/permission/{requestID}/reply` body
   `{decision: once|always|reject}` → 204.
 - Forms: `POST /api/session/{id}/form/{formID}/reply` body
@@ -175,6 +184,7 @@ Pinned kernel: `v2.4.4`. Startup probes generation (`GET /api/info`, then
   `session.tool.success`, `session.tool.failed`, `permission.asked`,
   `form.created` (`form` with `id`, `title`, `fields`, `options`),
   `session.execution.started|succeeded|failed|interrupted`,
+  `session.inbox.delivered` → `EventSteerDelivered`,
   `session.usage.updated` (cumulative `cost`, `tokens`),
   `session.step.ended|failed` (step `cost`, `tokens`; reliable per-step usage in
   2.4.4), `message.updated` (completed messages may carry `info.cost`,
@@ -225,8 +235,10 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   [--allowedTools a,b] [--disallowedTools c,d]`. The task is one stream-json
   user line on stdin (`{"type":"user","message":{"role":"user","content":
   [{"type":"text","text":...}]},"parent_tool_use_id":null}`); stdin stays open
-  for `control_response` frames and closes after the turn's `result`, which
-  makes this one-turn process exit. `cmd.Dir = Session.Directory`. First turn
+  for `control_response` frames and additional steered user frames (each with
+  a `uuid`). It closes only when a `result` reports no pending steers and
+  `queued_turn_count == 0`; otherwise the same process reads the next turn's
+  events. `cmd.Dir = Session.Directory`. First turn
   `--session-id <uuid>`; when transcript exists
   (`<CLAUDE_CONFIG_DIR or ~/.claude>/projects/*/<uuid>.jsonl`) use
   `--resume <uuid>`. Never pass both. `/compact` still uses text stdin without
@@ -248,10 +260,14 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   - `user` (`msg.content[]` `tool_result`: `tool_use_id`, `content`, `is_error`)
     → `EventToolSuccess` / `EventToolFailed`; `content` is string or text blocks.
   - `result` (`subtype`, `is_error`, `result`, `total_cost_usd`, `usage`,
-    `modelUsage`) emits `EventUsage` (cumulative `modelUsage` tokens and
-    `total_cost_usd`), `EventStepUsage` (latest per-call usage plus
-    `modelUsage` key as model ID and `contextWindow` as `ContextLimit`), then
-    `EventIdle` or `EventRunError`. Never use `result.usage` for context: it
+    `modelUsage`, `queued_turn_count`, `user_message_uuids`) emits
+    `EventUsage` (cumulative `modelUsage` tokens and `total_cost_usd`),
+    `EventStepUsage` (latest per-call usage plus `modelUsage` key as model ID
+    and `contextWindow` as `ContextLimit`), then `EventIdle` or
+    `EventRunError` only when no steered/queued turn remains. Matching
+    `user_message_uuids` emit `EventSteerDelivered`; an intermediate result
+    with pending steers or `queued_turn_count > 0` keeps stdin open and does
+    not emit a terminal event. Never use `result.usage` for context: it
     sums every main-loop call in the turn (a 15-call turn reported 1.46M while
     the real context was ~109K). `result.usage` is only a fallback when no
     per-call usage was seen. `usage.output_tokens` includes thinking tokens, so
@@ -329,8 +345,26 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
 
 ### Runs, streaming and persistence
 
-- One active turn per `(platform,user,chat,thread)`; `handlePrompt` rejects a
-  second prompt while `sess.run != nil`.
+- One active turn per `(platform,user,chat,thread)`. Busy user messages enter
+  an in-memory FIFO `promptQueue` (cap 20) as prepared `promptJob`s: inbound
+  files are downloaded and the prompt text is built before enqueueing, and the
+  job clears `InboundFile` callbacks. Each queued job starts its own run and
+  card when the previous run finishes. The queue is not persisted and clears
+  on restart. Commands never queue.
+- `/steer <内容>` injects into the active run through `agent.Steerer` without
+  creating a new run. Unsupported, no-active-turn, or failed steers fall back
+  to the front of the queue with a reply; an idle session treats `/steer` as a
+  normal prompt. Terminal events during `steerInFlight`/`steerAwaiting` are
+  held in `deferredTerminal`; `EventSteerDelivered` or other activity clears
+  the deferred state, while a `steerGrace` timer (10s) finishes it if the
+  kernel never confirms. `/stop` abort confirmation overrides pending steers;
+  late steer results after abort are discarded and reported as not inserted.
+- `/queue` lists queued summaries and `/queue clear` clears the queue without
+  stopping the active run. `/stop` clears the queue only after the kernel
+  confirms the abort; an unconfirmed abort preserves the run and queue. With no
+  active run, `/stop` clears the queue. `/new` `/clear` `/compact` `/cwd` are
+  rejected while a run, startup, compaction, or queue is active. `/status`
+  includes the queue length.
 - `run.text` is rebuilt from `textSegment`s keyed by assistant message and block
   (`Event.TextID`: OpenCode 2.x `ordinal`, 1.x `textID`/`partID`).
   `session.text.ended` replaces only that block; `run.text = ev.Text` loses
@@ -487,17 +521,25 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   declared/streamed limits, unauthorized download prevention, `[[send_file]]`,
   escape rejection, directive parsing, send_file failure retry. Also final-edit
   fallback delivery, scheduled failure chat notice, `/stop` unconfirmed abort.
-  `integration_test.go`: opt-in `OPENCODE_E2E=1` / `CLAUDE_E2E=1` real-model tests
-  (two turns, resume, usage, Write tool).
+  `queue_test.go`/`steer_test.go`: FIFO drain, single pump, queue cap, files
+  saved at enqueue, error still drains, `/queue`, `/queue clear`, stop clears
+  only after confirmed abort, commands rejected with queue, scheduler busy,
+  steer injection, unsupported/no-active fallback, idle steer, idle-vs-steer
+  race deferral, grace timeout, compacting rejection, and stop overriding an
+  in-flight steer. `integration_test.go`: opt-in `OPENCODE_E2E=1` /
+  `CLAUDE_E2E=1` real-model tests (two turns, resume, usage, Write tool).
 - `internal/agent/opencode` (`httptest`): positive/legacy permission events,
   text/tool/idle, per-block text identity, usage/step/message.updated,
-  compaction lifecycle, compact path and required `{}` body.
+  compaction lifecycle, compact path and required `{}` body, steer
+  `delivery:"steer"`, 1.x unsupported, and `session.inbox.delivered`
+  normalization.
 - `internal/agent/claudecode`: runs test binary as fake `claude`
   (`GO_FAKE_CLAUDE`/`TestMain`) for args, cwd/stream-json stdin, streaming,
   tools/results, errors, abort, crash stderr, already-running guard,
   permission control reasons (once/always/reject), AskUserQuestion form
   reply/cancel, model-list initialize discovery, multi-call context usage,
-  configured model pricing, and compaction success/failure/crash; stream-json,
+  configured model pricing, compaction success/failure/crash, steer frames
+  absorbed or queued into the same run, and result queue metadata; stream-json,
   compact status and transcript/cost-state tests. No network/real Claude
   needed. Service tests cover tool-row reuse for approvals and CallID forms.
 - `internal/config`: `WORKBENCH_AGENT`, Claude settings, permission
