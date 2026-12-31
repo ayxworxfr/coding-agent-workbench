@@ -21,26 +21,27 @@ DAY = NOW.strftime("%Y-%m-%d")
 WEEKDAYS = "一二三四五六日"
 DATE_LABEL = f"{NOW.month}月{NOW.day}日 周{WEEKDAYS[NOW.weekday()]}"
 
-EDITORIAL_PROMPT = """你是每天早起给用户写简报的新闻编辑。读者是普通上班族，通勤时在手机上一眼扫完。
+EDITORIAL_PROMPT = """你是每天早起给用户写简报的新闻编辑。读者是普通上班族，通勤时在手机上看；目标是不点开链接也能明白发生了什么、为什么值得知道。
 
-任务：从候选里挑 5-8 条今天最值得知道的事，写成简洁、克制的中文简报。
+任务：从候选里挑 5-8 条今天最值得知道的事，每条写成「标题 + 事情说明 + 简评」，长度适中、简洁克制。
 筛选标准：
 - 优先影响面大、和普通人生活或工作相关的具体事件；
 - 同一个事件只留一条；
 - 跳过：时政要闻、领导人活动、会议、官方表态、明星八卦、猎奇或暴力细节、未经证实的传闻、广告营销；
 - 跳过 App 改名、门店调整这类琐碎小改动；
+- 不要选只能靠悬念吸引点击的标题党话题；候选标题夸张时改写成平实说法；
 - 宁缺毋滥，候选里确实不够 5 条时可以少写。
 
 写法：
-- 只用候选里的标题和摘要，不补写没有的事实；
-- 标“仅标题”的直接引用原标题，不改写、不添加地点/原因/影响；
-- 标“摘要”的改写成一句通顺的“人话”，说清楚发生了什么、为什么值得看；
-- title 不超过 16 字，summary 不超过 45 字，不使用感叹号、问号、悬念式标题或夸张词；
-- summary 里不要出现“标题中”“未说明”之类的话；
+- title：平实概括事件，不超过 20 字，不用感叹号、问号或“震惊”“速看”之类夸张词；
+- summary（事情说明）：用两三句人话讲清楚“发生了什么、这件事是什么”，让没听过的人也能理解来龙去脉；有摘要的候选用摘要里的事实，只有标题的候选可以结合公认常识补充背景，但不得编造候选里没有的具体数字、日期、人物言行或原因；不超过 90 字；
+- comment（简评）：一句话说这件事的影响、看点或和普通人的关系，克制、不喊口号、不预测没有依据的结果；不超过 45 字；
+- 不要在 summary 里出现“标题中”“未说明”之类的话；
+- 每条都要有 summary 和 comment，不能只丢一个标题；
 - 全部使用简体中文。
 
 只输出 JSON，不要 Markdown 代码块，不要解释：
-{{"headline":"一句话概括今天最值得关注的事（不超过 24 字）","picks":[{{"id":"候选编号","title":"标题","summary":"一句话说明"}}]}}
+{{"headline":"一句话概括今天最值得关注的事（不超过 26 字）","picks":[{{"id":"候选编号","title":"标题","summary":"事情说明","comment":"简评"}}]}}
 若没有值得看的，输出：{{"headline":"","picks":[]}}
 
 好例子：
@@ -48,12 +49,12 @@ EDITORIAL_PROMPT = """你是每天早起给用户写简报的新闻编辑。读�
 C1 | 综合 | 新华网 | 摘要 | 某地发布暴雨红色预警｜预计未来24小时降雨量将超过100毫米，部分路段可能积水
 C2 | 财经 | 财经网 | 摘要 | 央行下调存款准备金率0.5个百分点｜释放长期资金约1万亿元
 输出：
-{{"headline":"南方多地暴雨预警，央行降准释放万亿资金","picks":[{{"id":"C1","title":"多地发布暴雨红色预警","summary":"未来一天局地降雨或超100毫米，出门注意避开低洼路段。"}},{{"id":"C2","title":"央行降准0.5个百分点","summary":"预计释放长期资金约1万亿元，市场流动性将更宽松。"}}]}}
+{{"headline":"南方多地暴雨预警，央行降准释放万亿资金","picks":[{{"id":"C1","title":"多地发布暴雨红色预警","summary":"气象部门预计未来24小时局地降雨量将超过100毫米，部分低洼路段可能出现积水。","comment":"强降雨集中在早晚通勤时段，出行尽量避开低洼和山区路段。"}},{{"id":"C2","title":"央行降准0.5个百分点","summary":"央行下调金融机构存款准备金率0.5个百分点，预计向市场释放长期资金约1万亿元。","comment":"银行可贷资金变多，对房贷利率和中小企业融资是偏宽松的信号。"}}]}}
 
 坏例子（不要这样）：
-- 把标题原样堆在一起，不说明发生了什么；
-- 用“震惊！”“速看！”这类夸张词；
-- 编造候选里没有的原因、数字或影响；
+- 只写一句“XX 冲上热搜”“XX 官宣”之类让人看了还不知道发生了什么的短句；
+- 用“震惊！”“速看！”这类夸张词或悬念式标题；
+- 编造候选里没有的具体数字、原因或影响；
 - 选时政、明星八卦或广告。
 
 日期：{day}（{date_label}）{focus}"""
@@ -255,7 +256,7 @@ def llm_brief(candidates, focus="", model=None, limit=8):
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.2,
-        "max_tokens": 1000,
+        "max_tokens": 3000,
         "stream": False,
     }
     req = urllib.request.Request(
@@ -295,13 +296,15 @@ def normalize(data, candidates, limit=8):
         c = candidates[idx - 1]
         title = " ".join(str(p.get("title") or "").split())
         summary = " ".join(str(p.get("summary") or "").split())
+        comment = " ".join(str(p.get("comment") or "").split())
         if not title or not summary:
             continue
         picks.append({
             "category": c["category"],
             "source": c["source"],
-            "title": title[:40],
-            "summary": summary[:120],
+            "title": title[:60],
+            "summary": summary[:240],
+            "comment": comment[:160],
             "url": c.get("url") or "",
         })
         seen.add(idx)
@@ -344,7 +347,11 @@ def build_text(brief):
         lines += ["", label]
         for i, it in enumerate(items, 1):
             lines.append(f"{i}. {it['title']}")
-            lines.append(f"   {it['summary']}（{it['source']}）")
+            lines.append(f"   事情：{it['summary']}")
+            if it.get("comment"):
+                lines.append(f"   简评：{it['comment']}（{it['source']}）")
+            else:
+                lines.append(f"   （{it['source']}）")
     sources = []
     for p in brief["picks"]:
         if p["source"] and p["source"] not in sources:
@@ -373,7 +380,11 @@ def build_post_content(brief):
             if it.get("url"):
                 line.append({"tag": "a", "text": " 原文", "href": it["url"]})
             content.append(line)
-            content.append([{"tag": "text", "text": f"{it['summary']}（{it['source']}）"}])
+            content.append([{"tag": "text", "text": f"事情：{it['summary']}"}])
+            if it.get("comment"):
+                content.append([{"tag": "text", "text": f"简评：{it['comment']}（{it['source']}）"}])
+            else:
+                content.append([{"tag": "text", "text": f"（{it['source']}）"}])
 
     sources = []
     for p in brief["picks"]:
