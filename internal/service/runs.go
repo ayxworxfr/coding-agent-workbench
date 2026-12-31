@@ -82,39 +82,54 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 	}
 
 	sess.mu.Lock()
-	compacting := sess.isCompacting()
-	sessionID := sess.row.ID
-	sess.mu.Unlock()
-	if compacting {
-		return s.compactingPrompt(ctx, in, origin, sessionID)
-	}
-
-	job, err := s.preparePrompt(ctx, sess, in, text, origin)
-	if err != nil {
-		return s.promptFailed(ctx, in, origin, "接收文件失败: "+err.Error(), err)
-	}
-
-	sess.mu.Lock()
 	if sess.isCompacting() {
+		sessionID := sess.row.ID
 		sess.mu.Unlock()
 		return s.compactingPrompt(ctx, in, origin, sessionID)
 	}
-	if sess.run == nil && !sess.starting && !sess.stopPending && sess.queue.len() == 0 {
+	// Reserve an idle session before downloading files or building the job.
+	// This keeps /cwd, /compact and scheduled prompts from changing the
+	// workdir or jumping ahead while the job is being prepared.
+	if sess.run == nil && !sess.starting && !sess.stopPending && sess.queue.len() == 0 && sess.preparing == 0 {
 		sess.starting = true
 		sess.mu.Unlock()
-		return s.launchPrompt(ctx, sess, job)
+		return s.prepareAndLaunch(ctx, sess, in, text, origin)
 	}
 	if origin == promptFromScheduler {
 		sess.mu.Unlock()
 		return ErrSessionBusy
 	}
 	if origin == promptFromSendFileRetry {
+		sessionID := sess.row.ID
 		sess.mu.Unlock()
 		s.log.Info("send-file retry skipped: session busy", "session", sessionID)
 		return nil
 	}
+	sess.preparing++
+	sessionID := sess.row.ID
+	sess.mu.Unlock()
+
+	job, err := s.preparePrompt(ctx, sess, in, text, origin)
+	sess.mu.Lock()
+	sess.preparing--
+	if err != nil {
+		sess.mu.Unlock()
+		s.pumpQueue(s.serviceContext(), sess)
+		return s.promptFailed(ctx, in, origin, "接收文件失败: "+err.Error(), err)
+	}
+	if sess.isCompacting() {
+		sess.mu.Unlock()
+		s.pumpQueue(s.serviceContext(), sess)
+		return s.compactingPrompt(ctx, in, origin, sessionID)
+	}
+	if sess.run == nil && !sess.starting && !sess.stopPending && sess.queue.len() == 0 && sess.preparing == 0 {
+		sess.starting = true
+		sess.mu.Unlock()
+		return s.launchPrompt(ctx, sess, job)
+	}
 	if sess.queue.len() >= maxQueuedPrompts {
 		sess.mu.Unlock()
+		s.pumpQueue(s.serviceContext(), sess)
 		s.send(ctx, in, queueFullNotice())
 		return nil
 	}
@@ -126,6 +141,18 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 	s.send(ctx, in, queueAck(position))
 	s.pumpQueue(s.serviceContext(), sess)
 	return nil
+}
+
+func (s *Service) prepareAndLaunch(ctx context.Context, sess *sessionState, in domain.Inbound, text string, origin promptOrigin) error {
+	job, err := s.preparePrompt(ctx, sess, in, text, origin)
+	if err != nil {
+		sess.mu.Lock()
+		sess.starting = false
+		sess.mu.Unlock()
+		s.pumpQueue(s.serviceContext(), sess)
+		return s.promptFailed(ctx, in, origin, "接收文件失败: "+err.Error(), err)
+	}
+	return s.launchPrompt(ctx, sess, job)
 }
 
 func titleFor(in domain.Inbound, text string) string {
@@ -219,6 +246,8 @@ func (s *Service) finishRun(ctx context.Context, sess *sessionState, run *runSta
 	}
 	stopSteerTimerLocked(run)
 	run.deferredTerminal = nil
+	run.steerAwaiting = 0
+	run.steerEarlyDelivered = 0
 	run.final = true
 	run.status = status
 	if errText != "" {
@@ -365,18 +394,35 @@ func (s *Service) handleQuestion(ctx context.Context, sess *sessionState, run *r
 // stopSession implements /stop. It aborts the active run first and only
 // clears queued prompts after the kernel confirms the abort; an unconfirmed
 // abort preserves both the run and the queue.
+type stopResult struct {
+	stopped bool
+	cleared int
+}
+
+// stopSession keeps the plan's (cleared, error) contract for callers that only
+// need the queue count; commands use stopSessionResult to distinguish an idle
+// session from one that actually aborted a run.
 func (s *Service) stopSession(ctx context.Context, sess *sessionState) (int, error) {
+	res, err := s.stopSessionResult(ctx, sess)
+	return res.cleared, err
+}
+
+// stopSessionResult implements /stop. It aborts the active run first and only
+// clears queued prompts after the kernel confirms the abort; an unconfirmed
+// abort preserves both the run and the queue.
+func (s *Service) stopSessionResult(ctx context.Context, sess *sessionState) (stopResult, error) {
 	sess.mu.Lock()
 	run := sess.run
 	starting := sess.starting
+	preparing := sess.preparing
 	if run == nil {
-		if starting {
+		if starting || preparing > 0 {
 			sess.mu.Unlock()
-			return 0, errStopStarting
+			return stopResult{}, errStopStarting
 		}
 		cleared := sess.queue.clear()
 		sess.mu.Unlock()
-		return cleared, nil
+		return stopResult{cleared: cleared}, nil
 	}
 	sess.stopPending = true
 	kernelID := sess.row.KernelSessionID
@@ -388,10 +434,13 @@ func (s *Service) stopSession(ctx context.Context, sess *sessionState) (int, err
 	if err != nil {
 		sess.mu.Lock()
 		sess.stopPending = false
+		if sess.run == run && !run.final {
+			s.scheduleSteerGraceLocked(sess, run)
+		}
 		sess.mu.Unlock()
 		s.pumpQueue(s.serviceContext(), sess)
 		s.log.Warn("abort kernel session failed", "run", run.id, "kernel_session", kernelID, "error", err)
-		return 0, err
+		return stopResult{}, err
 	}
 
 	sess.mu.Lock()
@@ -404,7 +453,7 @@ func (s *Service) stopSession(ctx context.Context, sess *sessionState) (int, err
 	if active {
 		s.finishRun(ctx, sess, run, "aborted", "已被用户停止")
 	}
-	return cleared, nil
+	return stopResult{stopped: true, cleared: cleared}, nil
 }
 
 func buildOutbound(run *runState) domain.Outbound {

@@ -51,20 +51,6 @@ func (s *Service) steerPrompt(ctx context.Context, in domain.Inbound, text strin
 	}
 
 	sess.mu.Lock()
-	compacting := sess.isCompacting()
-	sess.mu.Unlock()
-	if compacting {
-		s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
-		return nil
-	}
-
-	job, err := s.preparePrompt(ctx, sess, in, text, promptFromUser)
-	if err != nil {
-		s.send(ctx, in, "接收文件失败: "+err.Error())
-		return nil
-	}
-
-	sess.mu.Lock()
 	if sess.isCompacting() {
 		sess.mu.Unlock()
 		s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
@@ -78,15 +64,36 @@ func (s *Service) steerPrompt(ctx context.Context, in domain.Inbound, text strin
 	run := sess.run
 	if run != nil && !run.final {
 		sess.mu.Unlock()
+		job, err := s.preparePrompt(ctx, sess, in, text, promptFromUser)
+		if err != nil {
+			s.send(ctx, in, "接收文件失败: "+err.Error())
+			return nil
+		}
 		return s.steerActiveRun(ctx, in, sess, run, job)
 	}
-	if run == nil && !sess.starting && sess.queue.len() == 0 {
+	if run == nil && !sess.starting && sess.queue.len() == 0 && sess.preparing == 0 {
+		// Reserve the session before building the job so commands such as
+		// /cwd and /compact cannot change the workdir underneath it.
 		sess.starting = true
 		sess.mu.Unlock()
+		job, err := s.preparePrompt(ctx, sess, in, text, promptFromUser)
+		if err != nil {
+			sess.mu.Lock()
+			sess.starting = false
+			sess.mu.Unlock()
+			s.pumpQueue(s.serviceContext(), sess)
+			s.send(ctx, in, "接收文件失败: "+err.Error())
+			return nil
+		}
 		return s.launchPrompt(ctx, sess, job)
 	}
 	sess.mu.Unlock()
 
+	job, err := s.preparePrompt(ctx, sess, in, text, promptFromUser)
+	if err != nil {
+		s.send(ctx, in, "接收文件失败: "+err.Error())
+		return nil
+	}
 	s.fallbackSteerToFront(ctx, in, sess, job, "当前任务正在启动")
 	return nil
 }
@@ -149,7 +156,19 @@ func (s *Service) attemptSteer(ctx context.Context, sess *sessionState, run *run
 	sess.mu.Lock()
 	run.steerInFlight--
 	active := sess.run == run && !run.final
+	if sess.stopPending {
+		// A stop owns the session until Abort is confirmed or fails. Do not
+		// report an inserted message or finalize a deferred terminal here.
+		if run.steerInFlight == 0 {
+			run.steerEarlyDelivered = 0
+		}
+		sess.mu.Unlock()
+		return errSteerStopped
+	}
 	if err != nil {
+		if run.steerInFlight == 0 {
+			run.steerEarlyDelivered = 0
+		}
 		if !active {
 			stopped := run.status == "aborted"
 			sess.mu.Unlock()
@@ -176,7 +195,11 @@ func (s *Service) attemptSteer(ctx context.Context, sess *sessionState, run *run
 		}
 		return fmt.Errorf("%w: run finished before steer was delivered", agent.ErrNoActiveTurn)
 	}
-	run.steerAwaiting++
+	if run.steerEarlyDelivered > 0 {
+		run.steerEarlyDelivered--
+	} else {
+		run.steerAwaiting++
+	}
 	s.scheduleSteerGraceLocked(sess, run)
 	sess.mu.Unlock()
 	return nil
@@ -222,7 +245,7 @@ func (s *Service) finishDeferredTerminal(sess *sessionState, run *runState) {
 		return
 	}
 	sess.mu.Lock()
-	if sess.run != run || run.final || run.deferredTerminal == nil || run.steerInFlight > 0 || run.steerAwaiting > 0 {
+	if sess.run != run || run.final || sess.stopPending || run.deferredTerminal == nil || run.steerInFlight > 0 || run.steerAwaiting > 0 {
 		sess.mu.Unlock()
 		return
 	}
@@ -251,13 +274,14 @@ func (s *Service) scheduleSteerGraceLocked(sess *sessionState, run *runState) {
 			return
 		}
 		run.steerTimer = nil
-		if run.final || sess.run != run || run.deferredTerminal == nil || run.steerInFlight > 0 {
+		if run.final || sess.run != run || sess.stopPending || run.deferredTerminal == nil || run.steerInFlight > 0 {
 			sess.mu.Unlock()
 			return
 		}
 		term := *run.deferredTerminal
 		run.deferredTerminal = nil
 		run.steerAwaiting = 0
+		run.steerEarlyDelivered = 0
 		sess.mu.Unlock()
 
 		s.log.Warn("steer delivery grace expired", "run", run.id)

@@ -44,6 +44,7 @@ type fakeAgent struct {
 	sessionUsage    agent.SessionUsage
 	usageErr        error
 	abortErr        error
+	abortFn         func(context.Context, string) error
 	promptErr       error
 }
 
@@ -83,11 +84,16 @@ func (f *fakeAgent) Prompt(_ context.Context, session agent.Session, text string
 	return f.promptErr
 }
 
-func (f *fakeAgent) Abort(_ context.Context, sessionID string) error {
+func (f *fakeAgent) Abort(ctx context.Context, sessionID string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	fn := f.abortFn
+	err := f.abortErr
 	f.aborts = append(f.aborts, sessionID)
-	return f.abortErr
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, sessionID)
+	}
+	return err
 }
 
 func (f *fakeAgent) Compact(_ context.Context, sessionID string) error {

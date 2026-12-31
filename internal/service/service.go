@@ -76,7 +76,11 @@ type sessionState struct {
 	run         *runState
 	starting    bool
 	stopPending bool
-	queue       promptQueue
+	// preparing counts prompts downloading files/building jobs before they
+	// either start or enter the queue. Exclusive commands and scheduled
+	// prompts treat it as busy so the workdir cannot change under a job.
+	preparing int
+	queue     promptQueue
 
 	// Manual compaction state, guarded by mu. The kernel runs compaction as
 	// its own execution; prompts are held until that execution's idle event.
@@ -153,10 +157,11 @@ type runState struct {
 	// delivery confirmation. A terminal arriving while either is non-zero is
 	// held in deferredTerminal until the kernel acknowledges or the grace
 	// timer expires.
-	steerInFlight    int
-	steerAwaiting    int
-	deferredTerminal *terminalState
-	steerTimer       *time.Timer
+	steerInFlight       int
+	steerAwaiting       int
+	steerEarlyDelivered int
+	deferredTerminal    *terminalState
+	steerTimer          *time.Timer
 
 	// Cost baseline captured when the run starts; the run cost is the session
 	// total minus this baseline.
@@ -397,8 +402,16 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		run.sawActivity = true
 		run.clearDeferredTerminalLocked()
 	}
-	if ev.Type == agent.EventSteerDelivered && run.steerAwaiting > 0 {
-		run.steerAwaiting--
+	if ev.Type == agent.EventSteerDelivered {
+		switch {
+		case run.steerAwaiting > 0:
+			run.steerAwaiting--
+		case run.steerInFlight > 0 && run.steerEarlyDelivered < run.steerInFlight:
+			// The kernel can acknowledge a steer before the backend call
+			// returns. Remember it so attemptSteer does not arm a phantom
+			// wait after the call succeeds.
+			run.steerEarlyDelivered++
+		}
 	}
 	switch ev.Type {
 	case agent.EventTextDelta:

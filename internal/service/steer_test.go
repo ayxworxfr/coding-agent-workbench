@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -341,5 +343,174 @@ func TestStopOverridesInFlightSteer(t *testing.T) {
 	}
 	if steers := fakeSteers(fa); len(steers) != 1 {
 		t.Fatalf("steers = %v", steers)
+	}
+}
+
+func TestSteerDeliveredBeforeReturnDoesNotDefer(t *testing.T) {
+	svc, fa, _, ctx := newTestService(t)
+	svc.steerGrace = 300 * time.Millisecond
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	fa.mu.Lock()
+	fa.steerFn = func(context.Context, agent.Session, string) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	fa.mu.Unlock()
+
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	steerDone := make(chan error, 1)
+	go func() { steerDone <- svc.Handle(ctx, inbound("/steer x")) }()
+	waitEvent(t, entered, "steer call to block")
+
+	// The kernel acknowledges delivery before the backend call returns.
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventSteerDelivered, SessionID: "ses_1"})
+	unblock()
+	if err := waitErr(t, steerDone); err != nil {
+		t.Fatalf("steer command: %v", err)
+	}
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventTextDelta, SessionID: "ses_1", Delta: "done"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
+
+	sess := sessionByKey(svc)
+	waitFor(t, 100*time.Millisecond, func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		return sess.run == nil
+	})
+}
+
+func TestStopOverridesDeferredSteerDuringAbort(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	steerEntered := make(chan struct{})
+	steerRelease := make(chan struct{})
+	var steerOnce sync.Once
+	unblockSteer := func() { steerOnce.Do(func() { close(steerRelease) }) }
+	t.Cleanup(unblockSteer)
+	fa.mu.Lock()
+	fa.steerFn = func(context.Context, agent.Session, string) error {
+		close(steerEntered)
+		<-steerRelease
+		return errors.New("steer failed")
+	}
+	fa.mu.Unlock()
+
+	abortEntered := make(chan struct{})
+	abortRelease := make(chan struct{})
+	var abortOnce sync.Once
+	unblockAbort := func() { abortOnce.Do(func() { close(abortRelease) }) }
+	t.Cleanup(unblockAbort)
+	fa.mu.Lock()
+	fa.abortFn = func(context.Context, string) error {
+		close(abortEntered)
+		<-abortRelease
+		return nil
+	}
+	fa.mu.Unlock()
+
+	if err := svc.Handle(ctx, inbound("first")); err != nil {
+		t.Fatal(err)
+	}
+	steerDone := make(chan error, 1)
+	go func() { steerDone <- svc.Handle(ctx, inbound("/steer x")) }()
+	waitEvent(t, steerEntered, "steer call to block")
+
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventTextDelta, SessionID: "ses_1", Delta: "work"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
+
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- svc.Handle(ctx, inbound("/stop")) }()
+	waitEvent(t, abortEntered, "abort call to block")
+
+	unblockSteer()
+	if err := waitErr(t, steerDone); err != nil {
+		t.Fatalf("steer command: %v", err)
+	}
+	sess := sessionByKey(svc)
+	sess.mu.Lock()
+	run := sess.run
+	final := run != nil && run.final
+	status := ""
+	if run != nil {
+		status = run.status
+	}
+	sess.mu.Unlock()
+	if run == nil || final {
+		t.Fatalf("run finalized during abort: run=%+v final=%v status=%q", run, final, status)
+	}
+	if !hasTextContaining(fakeSentTexts(fc), "未插入") {
+		t.Fatalf("steer notice missing: %v", fakeSentTexts(fc))
+	}
+
+	unblockAbort()
+	if err := waitErr(t, stopDone); err != nil {
+		t.Fatalf("stop command: %v", err)
+	}
+	if got := fc.lastUpdated(); !strings.Contains(got, "停止") {
+		t.Fatalf("final card = %q", got)
+	}
+}
+
+func TestCwdAndSchedulerBlockedWhilePreparingPrompt(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	sess, err := svc.sessionFor(ctx, inbound("/status"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.mu.Lock()
+	oldWorkdir := sess.row.Workdir
+	sess.mu.Unlock()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	in := inbound("upload")
+	in.Files = []domain.InboundFile{{
+		Name: "note.txt",
+		MIME: "text/plain",
+		Size: 4,
+		Open: func(context.Context) (io.ReadCloser, error) {
+			close(entered)
+			<-release
+			return io.NopCloser(strings.NewReader("data")), nil
+		},
+	}}
+	handleDone := make(chan error, 1)
+	go func() { handleDone <- svc.Handle(ctx, in) }()
+	waitEvent(t, entered, "file download to block")
+
+	newDir := t.TempDir()
+	if err := svc.Handle(ctx, inbound("/cwd "+newDir)); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.lastSent().Text; !strings.Contains(got, "还在执行") {
+		t.Fatalf("/cwd during prompt preparation = %q", got)
+	}
+	if err := svc.RunScheduledPrompt(ctx, "feishu", "ou_1", "chat_1", "", "scheduled"); !errors.Is(err, ErrSessionBusy) {
+		t.Fatalf("scheduled prompt during preparation = %v, want ErrSessionBusy", err)
+	}
+
+	unblock()
+	if err := waitErr(t, handleDone); err != nil {
+		t.Fatalf("prompt handle: %v", err)
+	}
+	waitFor(t, 2*time.Second, func() bool { return len(fakePrompts(fa)) == 1 })
+	prompts := fakePrompts(fa)
+	if !strings.Contains(prompts[0], oldWorkdir) {
+		t.Fatalf("prompt used wrong workdir: %q (want %q)", prompts[0], oldWorkdir)
+	}
+	sess.mu.Lock()
+	workdir := sess.row.Workdir
+	sess.mu.Unlock()
+	if workdir != oldWorkdir {
+		t.Fatalf("workdir changed during preparation: %q -> %q", oldWorkdir, workdir)
 	}
 }

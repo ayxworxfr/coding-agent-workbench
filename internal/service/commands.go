@@ -37,7 +37,7 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			return nil
 		}
 		sess.mu.Lock()
-		if sess.run != nil || sess.starting || sess.queue.len() > 0 {
+		if sess.run != nil || sess.starting || sess.preparing > 0 || sess.queue.len() > 0 {
 			sess.mu.Unlock()
 			s.send(ctx, in, "当前任务还在执行，先 /stop。")
 			return nil
@@ -60,7 +60,7 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			return nil
 		}
 		sess.mu.Lock()
-		if sess.run != nil || sess.starting || sess.queue.len() > 0 {
+		if sess.run != nil || sess.starting || sess.preparing > 0 || sess.queue.len() > 0 {
 			sess.mu.Unlock()
 			s.send(ctx, in, "当前任务还在执行，等它完成再 /compact；急停可以用 /stop。")
 			return nil
@@ -103,23 +103,20 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			s.send(ctx, in, "初始化会话失败: "+err.Error())
 			return nil
 		}
-		sess.mu.Lock()
-		hadRun := sess.run != nil
-		sess.mu.Unlock()
-		cleared, err := s.stopSession(ctx, sess)
+		res, err := s.stopSessionResult(ctx, sess)
 		switch {
 		case errors.Is(err, errStopStarting):
 			s.send(ctx, in, errStopStarting.Error())
 		case err != nil:
 			s.send(ctx, in, "停止请求未能确认: "+err.Error()+"\n任务可能仍在执行，请稍后重试 /stop。")
-		case hadRun:
-			if cleared > 0 {
-				s.send(ctx, in, fmt.Sprintf("已停止。已清空 %d 条排队消息。", cleared))
+		case res.stopped:
+			if res.cleared > 0 {
+				s.send(ctx, in, fmt.Sprintf("已停止。已清空 %d 条排队消息。", res.cleared))
 			} else {
 				s.send(ctx, in, "已停止。")
 			}
-		case cleared > 0:
-			s.send(ctx, in, fmt.Sprintf("当前没有执行中的任务，已清空 %d 条排队消息。", cleared))
+		case res.cleared > 0:
+			s.send(ctx, in, fmt.Sprintf("当前没有执行中的任务，已清空 %d 条排队消息。", res.cleared))
 		default:
 			s.send(ctx, in, "当前没有执行中的任务。")
 		}
@@ -211,7 +208,7 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			return nil
 		}
 		sess.mu.Lock()
-		if sess.run != nil || sess.starting || sess.queue.len() > 0 {
+		if sess.run != nil || sess.starting || sess.preparing > 0 || sess.queue.len() > 0 {
 			sess.mu.Unlock()
 			s.send(ctx, in, "当前任务还在执行，先 /stop。")
 			return nil
