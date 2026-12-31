@@ -27,6 +27,7 @@ const (
 	promptFromUser promptOrigin = iota
 	promptFromSendFileRetry
 	promptFromScheduler
+	promptFromAgent
 )
 
 // RunScheduledPrompt starts a scheduled prompt in the target chat through the
@@ -72,6 +73,12 @@ func (s *Service) promptFailed(ctx context.Context, in domain.Inbound, origin pr
 		return errors.New(msg)
 	}
 	s.send(ctx, in, msg)
+	if origin == promptFromAgent {
+		if cause != nil {
+			return fmt.Errorf("%s: %w", msg, cause)
+		}
+		return errors.New(msg)
+	}
 	return nil
 }
 
@@ -132,6 +139,9 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 		sess.mu.Unlock()
 		s.pumpQueue(s.serviceContext(), sess)
 		s.send(ctx, in, queueFullNotice())
+		if origin == promptFromAgent {
+			return ErrTaskQueueFull
+		}
 		return nil
 	}
 	job.queuedAt = time.Now()
@@ -140,7 +150,11 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 	sess.mu.Unlock()
 
 	s.notePromptAccepted(ctx, sess, job.titleText)
-	s.send(ctx, in, queueAck(position))
+	ack := queueAck(position)
+	if origin == promptFromAgent {
+		ack = agentSourceMarker + " " + ack
+	}
+	s.send(ctx, in, ack)
 	s.pumpQueue(s.serviceContext(), sess)
 	return nil
 }
@@ -475,6 +489,9 @@ func buildOutbound(run *runState) domain.Outbound {
 	}
 	if body == "" && run.status == "running" {
 		body = "正在处理…"
+	}
+	if run.agentOrigin {
+		body = agentSourceMarker + "\n\n" + body
 	}
 	tools, total := toolViews(run.tools)
 	return domain.Outbound{

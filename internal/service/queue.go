@@ -135,14 +135,15 @@ func (s *Service) launchPrompt(ctx context.Context, sess *sessionState, job prom
 	s.loadModels(ctx)
 
 	run := &runState{
-		id:        uuid.NewString(),
-		sessionID: sessionID,
-		session:   sess,
-		status:    "running",
-		started:   time.Now(),
-		dirty:     true,
-		done:      make(chan struct{}),
-		autoRetry: job.origin == promptFromSendFileRetry,
+		id:          uuid.NewString(),
+		sessionID:   sessionID,
+		session:     sess,
+		agentOrigin: job.origin == promptFromAgent,
+		status:      "running",
+		started:     time.Now(),
+		dirty:       true,
+		done:        make(chan struct{}),
+		autoRetry:   job.origin == promptFromSendFileRetry,
 	}
 	if err := s.store.CreateRun(ctx, store.Run{
 		ID:        run.id,
@@ -162,16 +163,25 @@ func (s *Service) launchPrompt(ctx context.Context, sess *sessionState, job prom
 	ch, err := s.channel(job.in.Platform)
 	if err != nil {
 		s.finishRun(ctx, sess, run, "error", err.Error())
+		if job.origin == promptFromAgent {
+			return fmt.Errorf("%w: %v", ErrTaskUnreachable, err)
+		}
 		return err
 	}
 	progressText := "已收到，正在处理…"
 	if job.origin == promptFromSendFileRetry {
 		progressText = "文件路径有误，正在自动修正…"
 	}
+	if job.origin == promptFromAgent {
+		progressText = agentSourceMarker + " " + progressText
+	}
 	ref, err := ch.Send(ctx, domain.ChatRef{Platform: job.in.Platform, ChatID: job.in.ChatID, ThreadID: job.in.ThreadID},
 		domain.Outbound{Title: initialTitle, Tone: initialTone, Text: progressText, Markdown: true})
 	if err != nil {
 		s.finishRun(ctx, sess, run, "error", "发送消息失败: "+err.Error())
+		if job.origin == promptFromAgent {
+			return fmt.Errorf("%w: %v", ErrTaskUnreachable, err)
+		}
 		return err
 	}
 	sess.mu.Lock()
@@ -257,6 +267,9 @@ func (s *Service) compactingPrompt(ctx context.Context, in domain.Inbound, origi
 	case promptFromSendFileRetry:
 		s.log.Info("send-file retry skipped: session compacting", "session", sessionID)
 		return nil
+	case promptFromAgent:
+		s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
+		return ErrTaskCompacting
 	default:
 		s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
 		return nil

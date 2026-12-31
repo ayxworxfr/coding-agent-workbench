@@ -133,6 +133,9 @@ type runState struct {
 	id        string
 	sessionID int64
 	session   *sessionState
+	// agentOrigin marks a prompt submitted through send_to_task so every
+	// user-visible message is tagged as AI-originated.
+	agentOrigin bool
 
 	// Guarded by session.mu.
 	status  string

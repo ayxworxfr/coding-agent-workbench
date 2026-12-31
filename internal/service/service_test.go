@@ -167,6 +167,7 @@ type fakeChannel struct {
 	updated   []domain.Outbound
 	markers   []bool
 	updateErr error
+	sendErr   error
 	nextID    int
 }
 
@@ -183,6 +184,9 @@ func (f *fakeChannel) Run(ctx context.Context, _ domain.Handler) error {
 func (f *fakeChannel) Send(_ context.Context, chat domain.ChatRef, msg domain.Outbound) (domain.MessageRef, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.sendErr != nil {
+		return domain.MessageRef{}, f.sendErr
+	}
 	f.nextID++
 	f.sent = append(f.sent, msg)
 	return domain.MessageRef{ChatRef: chat, MessageID: fmt.Sprintf("m%d", f.nextID)}, nil

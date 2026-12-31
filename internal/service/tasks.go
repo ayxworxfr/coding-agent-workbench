@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
 )
 
@@ -19,7 +20,11 @@ var (
 	ErrTaskArchived    = errors.New("task archived")
 	ErrTaskUnreachable = errors.New("task unreachable")
 	ErrTaskEmptyText   = errors.New("task message is empty")
+	ErrTaskQueueFull   = errors.New("task queue full")
+	ErrTaskCompacting  = errors.New("task compacting")
 )
+
+const agentSourceMarker = "【AI 转达】"
 
 const (
 	maxTaskListBytes     = 4096
@@ -75,6 +80,65 @@ type TaskFilter struct {
 	Query           string
 	Limit           int
 	IncludeArchived bool
+}
+
+type SendResult struct {
+	TaskID    string `json:"task_id"`
+	Queued    int    `json:"queued"`
+	RunStatus string `json:"run_status"`
+}
+
+// SendToTask submits text to another task through the same startPrompt path
+// as a human message: busy sessions queue, queue-full/compacting/archived/
+// unreachable return errors, and no steering or priority is introduced.
+func (s *Service) SendToTask(ctx context.Context, taskID, text string) (SendResult, error) {
+	id, err := parseTaskID(taskID)
+	if err != nil {
+		return SendResult{}, ErrTaskNotFound
+	}
+	row, err := s.store.GetSessionByID(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SendResult{}, ErrTaskNotFound
+	}
+	if err != nil {
+		return SendResult{}, err
+	}
+	if row.ArchivedAt != nil {
+		return SendResult{}, ErrTaskArchived
+	}
+	if s.isUnreachable(id) {
+		return SendResult{}, ErrTaskUnreachable
+	}
+	if strings.TrimSpace(text) == "" {
+		return SendResult{}, ErrTaskEmptyText
+	}
+	in := domain.Inbound{
+		Kind:     domain.InboundMessage,
+		Platform: domain.Platform(row.Platform),
+		UserID:   row.UserID,
+		ChatID:   row.ChatID,
+		ThreadID: row.ThreadID,
+	}
+	if _, err := s.channel(in.Platform); err != nil {
+		s.markUnreachable(id)
+		return SendResult{}, fmt.Errorf("%w: %v", ErrTaskUnreachable, err)
+	}
+	if err := s.startPrompt(ctx, in, text, promptFromAgent); err != nil {
+		if errors.Is(err, ErrTaskUnreachable) {
+			s.markUnreachable(id)
+		}
+		return SendResult{}, err
+	}
+	result := SendResult{TaskID: taskIDFor(id)}
+	if sess := s.sessionByID(id); sess != nil {
+		sess.mu.Lock()
+		result.Queued = sess.queue.len()
+		if sess.run != nil {
+			result.RunStatus = sess.run.status
+		}
+		sess.mu.Unlock()
+	}
+	return result, nil
 }
 
 func taskIDFor(id int64) string {
