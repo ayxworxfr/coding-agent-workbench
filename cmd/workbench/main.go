@@ -41,6 +41,14 @@ func run() error {
 		return err
 	}
 	log := logging.Setup(cfg.Workbench.LogLevel, cfg.Workbench.LogFormat)
+	if cfg.Workbench.MCPToken == "" {
+		token, err := config.GenerateToken()
+		if err != nil {
+			return err
+		}
+		cfg.Workbench.MCPToken = token
+		log.Warn("WORKBENCH_MCP_TOKEN is unset; generated an ephemeral token for this process")
+	}
 	log.Info("workbench starting", "version", version, "commit", commit, "built", date, "agent", cfg.Agent.Backend)
 	if cfg.Agent.Backend == config.BackendClaudeCode && cfg.Agent.ClaudeCode.PermissionMode == "bypassPermissions" {
 		log.Warn("Claude Code runs with bypassPermissions; every tool call is auto-approved")
@@ -105,7 +113,7 @@ func run() error {
 	if sched != nil {
 		sched.Start(ctx)
 	}
-	api := httpapi.New(cfg.Workbench.Listen, log, st, ag)
+	api := httpapi.New(cfg.Workbench.Listen, log, st, ag, svc, cfg.Workbench.MCPToken)
 	apiErr := make(chan error, 1)
 	go func() { apiErr <- api.Run(ctx) }()
 

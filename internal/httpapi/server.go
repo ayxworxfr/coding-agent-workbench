@@ -18,16 +18,23 @@ type Server struct {
 	log   *slog.Logger
 	store *store.Store
 	agent agent.Agent
+	tasks TaskController
+	token string
 	srv   *http.Server
 }
 
-func New(addr string, log *slog.Logger, st *store.Store, ag agent.Agent) *Server {
-	s := &Server{addr: addr, log: log, store: st, agent: ag}
+func New(addr string, log *slog.Logger, st *store.Store, ag agent.Agent, tasks TaskController, token string) *Server {
+	s := &Server{addr: addr, log: log, store: st, agent: ag, tasks: tasks, token: token}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("GET /api/v1/sessions", s.sessions)
 	mux.HandleFunc("GET /api/v1/providers", s.providers)
+	mux.HandleFunc("GET /api/v1/tasks", s.requireToken(s.tasksList))
+	mux.HandleFunc("GET /api/v1/tasks/{id}", s.requireToken(s.tasksDetail))
+	mux.HandleFunc("POST /api/v1/tasks/{id}/prompt", s.requireToken(s.tasksPrompt))
+	mux.HandleFunc("POST /api/v1/tasks/{id}/stop", s.requireToken(s.tasksStop))
+	mux.HandleFunc("POST /api/v1/tasks/{id}/archive", s.requireToken(s.tasksArchive))
 	s.srv = &http.Server{
 		Addr:              addr,
 		Handler:           mux,

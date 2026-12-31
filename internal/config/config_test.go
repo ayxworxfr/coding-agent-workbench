@@ -16,6 +16,7 @@ func TestMain(m *testing.M) {
 		"WORKBENCH_STREAM_INTERVAL", "WORKBENCH_APPROVAL_TIMEOUT",
 		"WORKBENCH_RUN_TIMEOUT", "WORKBENCH_MAX_FILE_BYTES",
 		"WORKBENCH_RETENTION_DAYS", "WORKBENCH_SCHEDULES",
+		"WORKBENCH_MCP_TOKEN",
 		"WORKBENCH_ENV_FILE", "WORKBENCH_AGENT",
 		"FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_ALLOWED_OPEN_IDS",
 		"FEISHU_REQUIRE_MENTION",
@@ -253,5 +254,32 @@ func TestLoadDotEnvDoesNotOverrideProcessEnv(t *testing.T) {
 	}
 	if cfg.Feishu.AppID != "from-file" {
 		t.Fatalf("dotenv was not loaded: %q", cfg.Feishu.AppID)
+	}
+}
+
+func TestLoadMCPToken(t *testing.T) {
+	t.Setenv("WORKBENCH_WORKDIR", t.TempDir())
+	t.Setenv("WORKBENCH_ENV_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("WORKBENCH_MCP_TOKEN", "abc")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Workbench.MCPToken != "abc" {
+		t.Fatalf("mcp token = %q", cfg.Workbench.MCPToken)
+	}
+}
+
+func TestGenerateToken(t *testing.T) {
+	a, err := GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a) != 64 || len(b) != 64 || a == b {
+		t.Fatalf("tokens = %q %q", a, b)
 	}
 }

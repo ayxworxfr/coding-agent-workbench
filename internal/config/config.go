@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -31,6 +33,17 @@ type Workbench struct {
 	MaxFileBytes    int64
 	RetentionDays   int
 	Schedules       string
+	MCPToken        string
+}
+
+// GenerateToken returns a random 32-byte hex bearer token for the loopback
+// task control plane. The value is never persisted or logged.
+func GenerateToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate MCP token: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }
 
 type Feishu struct {
@@ -115,6 +128,7 @@ func Load() (Config, error) {
 			MaxFileBytes:    envInt64("WORKBENCH_MAX_FILE_BYTES", 20<<20),
 			RetentionDays:   retentionDays,
 			Schedules:       env("WORKBENCH_SCHEDULES", ""),
+			MCPToken:        env("WORKBENCH_MCP_TOKEN", ""),
 		},
 		Feishu: Feishu{
 			AppID:          env("FEISHU_APP_ID", ""),
