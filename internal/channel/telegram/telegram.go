@@ -280,7 +280,7 @@ func (b *Bot) Send(ctx context.Context, chat domain.ChatRef, msg domain.Outbound
 		if msg.Form != nil {
 			out.ReplyMarkup = formKeyboard(*msg.Form)
 		}
-		sent, err := api.Send(out)
+		sent, err := b.sendWithRetry(ctx, api, out)
 		if err != nil {
 			return domain.MessageRef{}, b.wrapError(err)
 		}
@@ -294,7 +294,7 @@ func (b *Bot) Send(ctx context.Context, chat domain.ChatRef, msg domain.Outbound
 			extra := tgbotapi.NewMessage(chatID, chunk)
 			extra.ParseMode = tgbotapi.ModeHTML
 			extra.DisableWebPagePreview = true
-			if _, err := api.Send(extra); err != nil {
+			if _, err := b.sendWithRetry(ctx, api, extra); err != nil {
 				b.log.Warn("telegram overflow chunk failed", "error", b.wrapError(err))
 			}
 		}
@@ -336,12 +336,12 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
 	edit.ParseMode = tgbotapi.ModeHTML
 	edit.DisableWebPagePreview = true
-	if _, err := api.Send(edit); err != nil && !isNotModified(err) {
+	if _, err := b.sendWithRetry(ctx, api, edit); err != nil && !isNotModified(err) {
 		return b.wrapError(err)
 	}
 	if msg.Form != nil {
 		markup := tgbotapi.NewEditMessageReplyMarkup(chatID, messageID, formKeyboard(*msg.Form))
-		if _, err := api.Send(markup); err != nil && !isNotModified(err) {
+		if _, err := b.sendWithRetry(ctx, api, markup); err != nil && !isNotModified(err) {
 			return b.wrapError(err)
 		}
 	} else if msg.ClearKeyboard {
@@ -349,7 +349,7 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 		clear := tgbotapi.NewEditMessageReplyMarkup(chatID, messageID, tgbotapi.InlineKeyboardMarkup{
 			InlineKeyboard: [][]tgbotapi.InlineKeyboardButton{},
 		})
-		if _, err := api.Send(clear); err != nil && !isNotModified(err) {
+		if _, err := b.sendWithRetry(ctx, api, clear); err != nil && !isNotModified(err) {
 			b.log.Debug("clear telegram keyboard failed", "error", b.wrapError(err))
 		}
 	}
@@ -358,12 +358,55 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 			extra := tgbotapi.NewMessage(chatID, chunk)
 			extra.ParseMode = tgbotapi.ModeHTML
 			extra.DisableWebPagePreview = true
-			if _, err := api.Send(extra); err != nil {
+			if _, err := b.sendWithRetry(ctx, api, extra); err != nil {
 				b.log.Warn("telegram overflow chunk failed", "error", b.wrapError(err))
 			}
 		}
 	}
 	return nil
+}
+
+// sendWithRetry retries Telegram API calls that hit flood control (429),
+// honoring retry_after. Without this, a rate-limited final edit would drop the
+// terminal state on the floor.
+func (b *Bot) sendWithRetry(ctx context.Context, api *tgbotapi.BotAPI, c tgbotapi.Chattable) (tgbotapi.Message, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		msg tgbotapi.Message
+		err error
+	)
+	for attempt := 0; attempt < 3; attempt++ {
+		msg, err = api.Send(c)
+		if err == nil {
+			return msg, nil
+		}
+		wait, ok := telegramRetryAfter(err)
+		if !ok || attempt == 2 {
+			return msg, err
+		}
+		b.log.Warn("telegram rate limited; retrying", "wait", wait)
+		if !sleepContext(ctx, wait) {
+			return msg, ctx.Err()
+		}
+	}
+	return msg, err
+}
+
+func telegramRetryAfter(err error) (time.Duration, bool) {
+	var apiErr *tgbotapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusTooManyRequests {
+		return 0, false
+	}
+	wait := time.Duration(apiErr.RetryAfter) * time.Second
+	if wait <= 0 {
+		wait = time.Second
+	}
+	if wait > 10*time.Second {
+		wait = 10 * time.Second
+	}
+	return wait, true
 }
 
 func isNotModified(err error) bool {

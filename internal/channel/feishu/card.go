@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/render"
@@ -58,7 +59,54 @@ type cardColumn struct {
 	Elements []cardElement `json:"elements"`
 }
 
+// maxCardBytes keeps the rendered card below Feishu's message-card payload
+// limit. A long answer with many quotes/newlines expands under JSON escaping,
+// so the byte cap is enforced on the marshaled card, not only on input runes.
+const maxCardBytes = 28 * 1024
+
 func cardJSON(msg domain.Outbound) (string, error) {
+	text := strings.TrimSpace(msg.Text)
+	if text != "" && msg.Form == nil {
+		text = truncateUTF8(text, 12000)
+	}
+	raw, err := cardJSONWithText(&msg, text)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) <= maxCardBytes || text == "" || msg.Form != nil {
+		return raw, nil
+	}
+	// Shrink the markdown body until the card fits while preserving title,
+	// tools, footer and interactive sections.
+	lo, hi := 0, len(text)
+	best := ""
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		candidate := prefixUTF8(text, mid)
+		trial := msg
+		trial.Text = candidate
+		trialRaw, err := cardJSONWithText(&trial, candidate)
+		if err == nil && len(trialRaw) <= maxCardBytes {
+			lo = mid
+			best = trialRaw
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best != "" {
+		return best, nil
+	}
+	// Even an empty body can exceed the limit only if other sections are huge;
+	// keep the status header and footer rather than failing the edit/send.
+	trial := msg
+	trial.Text = "（内容过长，已省略）"
+	trial.Tools = nil
+	trial.Form = nil
+	trial.Approval = nil
+	return cardJSONWithText(&trial, trial.Text)
+}
+
+func cardJSONWithText(msg *domain.Outbound, text string) (string, error) {
 	c := card{
 		Schema: "2.0",
 		Config: cardConfig{UpdateMulti: true},
@@ -71,9 +119,8 @@ func cardJSON(msg domain.Outbound) (string, error) {
 	}
 
 	var elements []cardElement
-	text := strings.TrimSpace(msg.Text)
 	if text != "" && msg.Form == nil {
-		elements = append(elements, markdownElement(adaptMarkdown(truncateUTF8(text, 12000))))
+		elements = append(elements, markdownElement(adaptMarkdown(text)))
 	} else if msg.Approval == nil && msg.Form == nil && len(msg.Tools) == 0 {
 		switch {
 		case msg.Title != "" && msg.Final:
@@ -279,6 +326,20 @@ func escapeText(s string) string {
 		"`", "'",
 	).Replace(s)
 	return strings.Join(strings.Fields(s), " ")
+}
+
+func prefixUTF8(s string, max int) string {
+	if max >= len(s) {
+		return s
+	}
+	if max <= 0 {
+		return ""
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func truncateUTF8(s string, max int) string {

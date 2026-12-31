@@ -40,6 +40,8 @@ type fakeAgent struct {
 	providerCalls   int
 	sessionUsage    agent.SessionUsage
 	usageErr        error
+	abortErr        error
+	promptErr       error
 }
 
 type formReply struct {
@@ -75,14 +77,14 @@ func (f *fakeAgent) Prompt(_ context.Context, session agent.Session, text string
 	defer f.mu.Unlock()
 	f.prompts = append(f.prompts, session.ID+": "+text)
 	f.promptDirs = append(f.promptDirs, session.Directory)
-	return nil
+	return f.promptErr
 }
 
 func (f *fakeAgent) Abort(_ context.Context, sessionID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.aborts = append(f.aborts, sessionID)
-	return nil
+	return f.abortErr
 }
 
 func (f *fakeAgent) Compact(_ context.Context, sessionID string) error {
@@ -150,12 +152,13 @@ func (f *fakeAgent) Stream(context.Context) <-chan agent.Event { return f.stream
 type callbackMarkerKey struct{}
 
 type fakeChannel struct {
-	platform domain.Platform
-	mu       sync.Mutex
-	sent     []domain.Outbound
-	updated  []domain.Outbound
-	markers  []bool
-	nextID   int
+	platform  domain.Platform
+	mu        sync.Mutex
+	sent      []domain.Outbound
+	updated   []domain.Outbound
+	markers   []bool
+	updateErr error
+	nextID    int
 }
 
 func (f *fakeChannel) Name() domain.Platform {
@@ -181,7 +184,7 @@ func (f *fakeChannel) Update(ctx context.Context, _ domain.MessageRef, msg domai
 	_, marked := ctx.Value(callbackMarkerKey{}).(bool)
 	f.updated = append(f.updated, msg)
 	f.markers = append(f.markers, marked)
-	return nil
+	return f.updateErr
 }
 
 // markerFor reports whether the update with the given title retained a value
@@ -325,6 +328,73 @@ func TestRunScheduledPromptBusyReturnsErrorWithoutChatNotice(t *testing.T) {
 		}
 	}
 	t.Fatalf("scheduled prompt did not reach agent: %v", fa.prompts)
+}
+
+func TestFinalUpdateFailureStillDeliversFinalState(t *testing.T) {
+	svc, _, fc, ctx := newTestService(t)
+	fc.mu.Lock()
+	fc.updateErr = errors.New("message to edit was deleted")
+	fc.mu.Unlock()
+
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatal(err)
+	}
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventTextDelta, SessionID: "ses_1", Delta: "最终结果"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
+
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if len(fc.sent) < 2 {
+		t.Fatalf("final state was not sent as a new message: sent=%+v", fc.sent)
+	}
+	last := fc.sent[len(fc.sent)-1]
+	if !last.Final || !strings.Contains(last.Text, "最终结果") {
+		t.Fatalf("fallback final message = %+v", last)
+	}
+}
+
+func TestScheduledPromptFailureSendsChatNotice(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	fa.mu.Lock()
+	fa.promptErr = errors.New("kernel refused")
+	fa.mu.Unlock()
+
+	err := svc.RunScheduledPrompt(ctx, "feishu", "ou_1", "chat_1", "", "定时任务")
+	if err == nil || !strings.Contains(err.Error(), "kernel refused") {
+		t.Fatalf("RunScheduledPrompt err = %v", err)
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if len(fc.sent) == 0 {
+		t.Fatal("scheduled failure sent no chat notice")
+	}
+	last := fc.sent[len(fc.sent)-1]
+	if !strings.Contains(last.Text, "定时任务失败") || !strings.Contains(last.Text, "kernel refused") {
+		t.Fatalf("failure notice = %+v", last)
+	}
+}
+
+func TestStopAbortFailureIsReportedAndRunStaysActive(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("hello")); err != nil {
+		t.Fatal(err)
+	}
+	fa.mu.Lock()
+	fa.abortErr = errors.New("kernel abort timeout")
+	fa.mu.Unlock()
+
+	if err := svc.Handle(ctx, inbound("/stop")); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.lastSent().Text; !strings.Contains(got, "未能确认") || !strings.Contains(got, "kernel abort timeout") {
+		t.Fatalf("stop failure notice = %q", got)
+	}
+	sess := svc.sessions["feishu|ou_1|chat_1|"]
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.run == nil {
+		t.Fatal("run was cleared although kernel abort was not confirmed")
+	}
 }
 
 func TestStartAbortsStaleKernelSessions(t *testing.T) {

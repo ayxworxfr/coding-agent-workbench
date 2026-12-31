@@ -113,8 +113,11 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 			}
 			return nil
 		}
-		s.stopRun(ctx, sess, run)
-		s.send(ctx, in, "已停止。")
+		if err := s.stopRun(ctx, sess, run); err != nil {
+			s.send(ctx, in, "停止请求未能确认: "+err.Error()+"\n任务可能仍在执行，请稍后重试 /stop。")
+		} else {
+			s.send(ctx, in, "已停止。")
+		}
 	case "/status":
 		sess, err := s.sessionFor(ctx, in)
 		if err != nil {

@@ -84,9 +84,11 @@ flowchart LR
   configured `claudecode`/`opencode` backend). A busy session returns
   `service.ErrSessionBusy` (mapped to `scheduler.ErrSessionBusy`), which the
   scheduler retries for up to 15 minutes every 2 minutes and then records as
-  `skipped`; scheduled prompts never post the interactive "still running"
-  notice. Per-task state is stored in `scheduled_task_state`; scheduler
-  examples live in `deploy/schedules.example.json`.
+  `skipped`; excluded from retries, a non-busy final failure posts one chat
+  message with the reason, while busy/skipped prompts post nothing. Scheduled
+  prompts never post the interactive "still running" notice. Per-task state is
+  stored in `scheduled_task_state`; scheduler examples live in
+  `deploy/schedules.example.json`.
 - `internal/agent` — `Agent` port, event constants (`events.go`), sentinels
   (`ErrNotFound`, `ErrFormUnsupported`, `ErrUsageUnsupported`,
   `ErrCompactUnsupported`) and optional `Bootstrapper`.
@@ -337,7 +339,11 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
 - `run.final` is the single finish guard: `finishRun` clears `sess.run`, closes
   `run.done`, writes `runs.status`, and sends exactly one final update.
   `flushRun` and `finishRun` share `run.flushMu`, serializing final updates after
-  in-flight stream updates.
+  in-flight stream updates. If the final edit/update fails (rate limit, deleted
+  message, oversized card), the service falls back to a new message (and a
+  compact status notice if needed) so the terminal state still reaches the
+  chat. `/stop` keeps the run active and reports the error when the kernel does
+  not confirm the abort; only a confirmed abort finishes as stopped.
 - `/compact` only while idle; `/new` and `/cwd` rejected while compaction is
   pending. Compaction's `session.execution.succeeded` is consumed for the
   compaction execution, not a later user turn; `handlePrompt` waits for the
@@ -349,6 +355,8 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
 - `store.Prune` deletes runs/approvals/processed_events older than
   `WORKBENCH_RETENTION_DAYS` (default 30, `0` disables), then runs
   `PRAGMA wal_checkpoint(TRUNCATE)`. `main` prunes at startup and hourly.
+  Startup `ResetRunningRuns` also marks any `pending` approval rows `expired`
+  with `resolved_at`, because pending approvals only exist in the dead process.
 - A CLI adapter must release its running-session entry before emitting terminal
   `EventIdle`/`EventRunError`; terminal events wait for stdout EOF, `cmd.Wait`,
   map removal, and usage/model metadata flush.
@@ -431,6 +439,9 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   tags at boundaries. Final update edits primary message with first chunk and
   sends rest as follow-ups; non-final streaming shows title plus tail. Do not
   truncate only Markdown body: limit covers title, tools, approval, footer.
+  API sends/edits retry HTTP 429 honoring `retry_after`; Feishu card JSON is
+  capped at 28 KiB after marshaling by shrinking the markdown body while
+  preserving title/tools/footer.
 
 ### Files
 
@@ -474,7 +485,8 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   `usage_test.go`: formatting, percentages, fallback titles, failure wording,
   free models. `files_test.go`: upload saving/sanitization, file-only defaults,
   declared/streamed limits, unauthorized download prevention, `[[send_file]]`,
-  escape rejection, directive parsing, send_file failure retry.
+  escape rejection, directive parsing, send_file failure retry. Also final-edit
+  fallback delivery, scheduled failure chat notice, `/stop` unconfirmed abort.
   `integration_test.go`: opt-in `OPENCODE_E2E=1` / `CLAUDE_E2E=1` real-model tests
   (two turns, resume, usage, Write tool).
 - `internal/agent/opencode` (`httptest`): positive/legacy permission events,

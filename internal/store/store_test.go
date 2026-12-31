@@ -110,6 +110,43 @@ func TestRunsAndApprovals(t *testing.T) {
 	}
 }
 
+func TestResetRunningRunsExpiresPendingApprovals(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	sess, err := st.GetOrCreateSession(ctx, "feishu", "ou_1", "chat_1", "", "/work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{ID: "run-1", SessionID: sess.ID, Status: "running", StartedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	for _, approval := range []Approval{
+		{ID: "pending-ap", RunID: "run-1", PermissionID: "p1", Tool: "bash", Status: "pending", CreatedAt: time.Now()},
+		{ID: "approved-ap", RunID: "run-1", PermissionID: "p2", Tool: "bash", Status: "approved", CreatedAt: time.Now()},
+	} {
+		if err := st.CreateApproval(ctx, approval); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := st.ResetRunningRuns(ctx, "claudecode"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetApproval(ctx, "pending-ap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "expired" || got.ResolvedAt == nil {
+		t.Fatalf("pending approval survived restart: %+v", got)
+	}
+	got, err = st.GetApproval(ctx, "approved-ap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "approved" {
+		t.Fatalf("resolved approval changed: %+v", got)
+	}
+}
+
 func TestResetRunningRunsOnlyMatchesBackend(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()

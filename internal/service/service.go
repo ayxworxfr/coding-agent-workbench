@@ -828,14 +828,18 @@ func (s *Service) send(ctx context.Context, in domain.Inbound, text string) {
 	}
 }
 
-func (s *Service) update(ctx context.Context, ref domain.MessageRef, msg domain.Outbound) {
+func (s *Service) update(ctx context.Context, ref domain.MessageRef, msg domain.Outbound) error {
 	ch := s.channels[ref.Platform]
 	if ch == nil {
-		return
+		err := fmt.Errorf("channel %s is not configured", ref.Platform)
+		s.log.Warn("update failed", "platform", ref.Platform, "message", ref.MessageID, "error", err)
+		return err
 	}
 	if err := ch.Update(ctx, ref, msg); err != nil {
 		s.log.Warn("update failed", "platform", ref.Platform, "message", ref.MessageID, "error", err)
+		return err
 	}
+	return nil
 }
 
 func (s *Service) logRun(run *runState, msg string, args ...any) {

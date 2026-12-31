@@ -213,12 +213,26 @@ func (s *Store) ResetRunningRuns(ctx context.Context, backend string) (int64, []
 	}
 
 	now := time.Now().Unix()
-	res, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, fmt.Errorf("begin reset running runs: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
 		`UPDATE runs SET status = 'aborted', ended_at = ? WHERE status IN ('pending', 'running')`, now)
 	if err != nil {
 		return 0, nil, fmt.Errorf("reset running runs: %w", err)
 	}
 	n, _ := res.RowsAffected()
+	// Approvals live only in the dead process's memory; a pending row left
+	// from before restart can never be resolved by the user or kernel.
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE approvals SET status = 'expired', resolved_at = ? WHERE status = 'pending'`, now); err != nil {
+		return 0, nil, fmt.Errorf("expire pending approvals: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, nil, fmt.Errorf("commit reset running runs: %w", err)
+	}
 	return n, kernelIDs, nil
 }
 

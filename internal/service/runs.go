@@ -46,7 +46,13 @@ func (s *Service) RunScheduledPrompt(ctx context.Context, platform, userID, chat
 		ChatID:   chatID,
 		ThreadID: threadID,
 	}
-	return s.startPrompt(ctx, in, text, promptFromScheduler)
+	err := s.startPrompt(ctx, in, text, promptFromScheduler)
+	if err != nil && !errors.Is(err, ErrSessionBusy) {
+		sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		s.send(sendCtx, in, "⏰ 定时任务失败: "+err.Error())
+		cancel()
+	}
+	return err
 }
 
 func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text string) error {
@@ -329,8 +335,14 @@ func (s *Service) finishRun(ctx context.Context, sess *sessionState, run *runSta
 
 	if hasMsg {
 		updateCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		s.update(updateCtx, ref, out)
+		updateErr := s.update(updateCtx, ref, out)
 		cancel()
+		if updateErr != nil {
+			// The progress message may have been deleted or become uneditable
+			// (rate limit, deleted message, oversized card). Deliver the final
+			// state as a new message so the chat never stays on "processing".
+			s.sendFinalFallback(ctx, row, out)
+		}
 	}
 	run.flushMu.Unlock()
 
@@ -344,6 +356,42 @@ func (s *Service) finishRun(ctx context.Context, sess *sessionState, run *runSta
 	s.logRun(run, "run.finished", "status", status)
 	if len(paths) > 0 && status == "done" {
 		go s.sendRunFiles(context.WithoutCancel(ctx), row, paths, !run.autoRetry)
+	}
+}
+
+// sendFinalFallback delivers a final outbound after the original message could
+// not be edited. It first retries the full content as a new message; if that
+// still fails (for example a channel-specific size limit), it sends a compact
+// status notice so the terminal state reaches the user regardless.
+func (s *Service) sendFinalFallback(ctx context.Context, row store.Session, out domain.Outbound) {
+	platform := domain.Platform(row.Platform)
+	ch := s.channels[platform]
+	if ch == nil {
+		return
+	}
+	chat := domain.ChatRef{Platform: platform, ChatID: row.ChatID, ThreadID: row.ThreadID}
+	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if _, err := ch.Send(sendCtx, chat, out); err == nil {
+		s.log.Info("final update failed; sent as new message", "platform", platform)
+		return
+	} else {
+		s.log.Warn("final fallback send failed", "platform", platform, "error", err)
+	}
+	compact := domain.Outbound{
+		Title:    out.Title,
+		Tone:     out.Tone,
+		Text:     truncate(strings.TrimSpace(out.Text), 2000),
+		Final:    true,
+		Markdown: true,
+	}
+	if compact.Text == "" {
+		compact.Text = "任务已结束。"
+	}
+	compactCtx, compactCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer compactCancel()
+	if _, err := ch.Send(compactCtx, chat, compact); err != nil {
+		s.log.Warn("compact final fallback send failed", "platform", platform, "error", err)
 	}
 }
 
@@ -413,15 +461,23 @@ func (s *Service) handleQuestion(ctx context.Context, sess *sessionState, run *r
 	}
 }
 
-func (s *Service) stopRun(ctx context.Context, sess *sessionState, run *runState) {
+func (s *Service) stopRun(ctx context.Context, sess *sessionState, run *runState) error {
 	kernelID := ""
 	sess.mu.Lock()
 	kernelID = sess.row.KernelSessionID
 	sess.mu.Unlock()
 	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	_ = s.agent.Abort(abortCtx, kernelID)
+	err := s.agent.Abort(abortCtx, kernelID)
 	cancel()
+	if err != nil {
+		// Do not claim the run stopped or release the session: the kernel may
+		// still be executing and billing. Keep the run active so its eventual
+		// idle/timeout event can close it, and let the user retry /stop.
+		s.log.Warn("abort kernel session failed", "run", run.id, "kernel_session", kernelID, "error", err)
+		return err
+	}
 	s.finishRun(ctx, sess, run, "aborted", "已被用户停止")
+	return nil
 }
 
 func buildOutbound(run *runState) domain.Outbound {

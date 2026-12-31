@@ -177,6 +177,25 @@ func TestCardSections(t *testing.T) {
 	}
 }
 
+func TestCardTruncatesToByteBudget(t *testing.T) {
+	huge := strings.Repeat("\n\"", 8000)
+	raw, err := cardJSON(domain.Outbound{
+		Title: "✅ 已完成", Tone: domain.ToneSuccess, Text: huge, Final: true, Markdown: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > maxCardBytes {
+		t.Fatalf("card size = %d, want <= %d", len(raw), maxCardBytes)
+	}
+	if !strings.Contains(raw, "已完成") {
+		t.Fatal("truncated card lost the status title")
+	}
+	if !json.Valid([]byte(raw)) {
+		t.Fatal("truncated card is not valid JSON")
+	}
+}
+
 func TestTruncateUTF8(t *testing.T) {
 	got := truncateUTF8("你好世界", 7)
 	if got != "你好…" {
