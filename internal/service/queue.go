@@ -155,6 +155,7 @@ func (s *Service) launchPrompt(ctx context.Context, sess *sessionState, job prom
 
 	sess.mu.Lock()
 	sess.run = run
+	sess.lastActivityAt = time.Now()
 	initialTitle, initialTone := buildTitle("running", usageStatsFor(sess, nil))
 	sess.mu.Unlock()
 

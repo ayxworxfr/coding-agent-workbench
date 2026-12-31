@@ -125,6 +125,7 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 	if sess.run == nil && !sess.starting && !sess.stopPending && sess.queue.len() == 0 && sess.preparing == 0 {
 		sess.starting = true
 		sess.mu.Unlock()
+		s.notePromptAccepted(ctx, sess, job.titleText)
 		return s.launchPrompt(ctx, sess, job)
 	}
 	if sess.queue.len() >= maxQueuedPrompts {
@@ -138,6 +139,7 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 	position := sess.queue.len()
 	sess.mu.Unlock()
 
+	s.notePromptAccepted(ctx, sess, job.titleText)
 	s.send(ctx, in, queueAck(position))
 	s.pumpQueue(s.serviceContext(), sess)
 	return nil
@@ -152,6 +154,7 @@ func (s *Service) prepareAndLaunch(ctx context.Context, sess *sessionState, in d
 		s.pumpQueue(s.serviceContext(), sess)
 		return s.promptFailed(ctx, in, origin, "接收文件失败: "+err.Error(), err)
 	}
+	s.notePromptAccepted(ctx, sess, job.titleText)
 	return s.launchPrompt(ctx, sess, job)
 }
 
@@ -254,6 +257,7 @@ func (s *Service) finishRun(ctx context.Context, sess *sessionState, run *runSta
 		run.errText = errText
 	}
 	run.dirty = true
+	sess.lastActivityAt = time.Now()
 	out := buildOutbound(run)
 	ref, hasMsg := run.message, run.hasMsg
 	row := sess.row

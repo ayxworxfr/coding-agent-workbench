@@ -36,6 +36,8 @@ type Service struct {
 	formsMu sync.Mutex
 	forms   map[string]*pendingForm
 
+	unreachable map[int64]struct{}
+
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
 
@@ -100,6 +102,7 @@ type sessionState struct {
 	modelName       string
 	contextMax      int64
 	free            bool
+	lastActivityAt  time.Time
 }
 
 // isCompacting reports whether a manual compaction still owns the session.
@@ -220,17 +223,18 @@ type pendingForm struct {
 
 func New(cfg config.Config, log *slog.Logger, st *store.Store, ag agent.Agent, channels ...domain.Channel) *Service {
 	s := &Service{
-		cfg:        cfg,
-		log:        log,
-		store:      st,
-		agent:      ag,
-		channels:   make(map[domain.Platform]domain.Channel, len(channels)),
-		sessions:   make(map[string]*sessionState),
-		byKernel:   make(map[string]*sessionState),
-		approvals:  make(map[string]*pendingApproval),
-		forms:      make(map[string]*pendingForm),
-		runCtx:     context.Background(),
-		steerGrace: defaultSteerGrace,
+		cfg:         cfg,
+		log:         log,
+		store:       st,
+		agent:       ag,
+		channels:    make(map[domain.Platform]domain.Channel, len(channels)),
+		sessions:    make(map[string]*sessionState),
+		byKernel:    make(map[string]*sessionState),
+		approvals:   make(map[string]*pendingApproval),
+		forms:       make(map[string]*pendingForm),
+		unreachable: make(map[int64]struct{}),
+		runCtx:      context.Background(),
+		steerGrace:  defaultSteerGrace,
 	}
 	for _, ch := range channels {
 		s.channels[ch.Name()] = ch
@@ -351,6 +355,9 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		s.log.Debug("event for unknown kernel session", "session", ev.SessionID, "type", ev.Type)
 		return
 	}
+	sess.mu.Lock()
+	sess.lastActivityAt = time.Now()
+	sess.mu.Unlock()
 
 	// Compaction is an independent kernel execution, so its lifecycle must be
 	// handled before the run checks. While a manual compaction is pending
