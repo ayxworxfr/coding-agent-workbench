@@ -217,6 +217,8 @@ func (s *Service) finishRun(ctx context.Context, sess *sessionState, run *runSta
 		run.flushMu.Unlock()
 		return
 	}
+	stopSteerTimerLocked(run)
+	run.deferredTerminal = nil
 	run.final = true
 	run.status = status
 	if errText != "" {
@@ -395,6 +397,8 @@ func (s *Service) stopSession(ctx context.Context, sess *sessionState) (int, err
 	sess.mu.Lock()
 	cleared := sess.queue.clear()
 	sess.stopPending = false
+	stopSteerTimerLocked(run)
+	run.deferredTerminal = nil
 	active := sess.run == run && !run.final
 	sess.mu.Unlock()
 	if active {

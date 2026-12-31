@@ -18,6 +18,7 @@ const helpText = `可用命令：
 /clear        同 /new，清空当前上下文
 /compact      压缩当前会话上下文（保留摘要）
 /stop         停止当前任务并清空排队消息
+/steer <内容> 把补充要求插入当前执行中的任务
 /queue        查看排队消息（/queue clear 清空队列）
 /status       查看会话、工作目录和任务状态
 /cwd <绝对路径> 切换工作目录并新建会话
@@ -122,6 +123,13 @@ func (s *Service) handleCommand(ctx context.Context, in domain.Inbound, text str
 		default:
 			s.send(ctx, in, "当前没有执行中的任务。")
 		}
+	case "/steer":
+		arg := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+		if arg == "" {
+			s.send(ctx, in, "用法: /steer <内容>")
+			return nil
+		}
+		return s.steerPrompt(ctx, in, arg)
 	case "/queue":
 		sess, err := s.sessionFor(ctx, in)
 		if err != nil {

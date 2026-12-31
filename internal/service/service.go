@@ -39,8 +39,9 @@ type Service struct {
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
 
-	ctxMu  sync.RWMutex
-	runCtx context.Context
+	ctxMu      sync.RWMutex
+	runCtx     context.Context
+	steerGrace time.Duration
 }
 
 func (s *Service) setRunContext(ctx context.Context) {
@@ -147,6 +148,16 @@ type runState struct {
 	// failure; it must not trigger another retry if it fails again.
 	autoRetry bool
 
+	// Steer state is guarded by session.mu. steerInFlight counts backend calls
+	// that have not returned; steerAwaiting counts accepted steers waiting for
+	// delivery confirmation. A terminal arriving while either is non-zero is
+	// held in deferredTerminal until the kernel acknowledges or the grace
+	// timer expires.
+	steerInFlight    int
+	steerAwaiting    int
+	deferredTerminal *terminalState
+	steerTimer       *time.Timer
+
 	// Cost baseline captured when the run starts; the run cost is the session
 	// total minus this baseline.
 	costBase      float64
@@ -204,16 +215,17 @@ type pendingForm struct {
 
 func New(cfg config.Config, log *slog.Logger, st *store.Store, ag agent.Agent, channels ...domain.Channel) *Service {
 	s := &Service{
-		cfg:       cfg,
-		log:       log,
-		store:     st,
-		agent:     ag,
-		channels:  make(map[domain.Platform]domain.Channel, len(channels)),
-		sessions:  make(map[string]*sessionState),
-		byKernel:  make(map[string]*sessionState),
-		approvals: make(map[string]*pendingApproval),
-		forms:     make(map[string]*pendingForm),
-		runCtx:    context.Background(),
+		cfg:        cfg,
+		log:        log,
+		store:      st,
+		agent:      ag,
+		channels:   make(map[domain.Platform]domain.Channel, len(channels)),
+		sessions:   make(map[string]*sessionState),
+		byKernel:   make(map[string]*sessionState),
+		approvals:  make(map[string]*pendingApproval),
+		forms:      make(map[string]*pendingForm),
+		runCtx:     context.Background(),
+		steerGrace: defaultSteerGrace,
 	}
 	for _, ch := range channels {
 		s.channels[ch.Name()] = ch
@@ -381,8 +393,12 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 	switch ev.Type {
 	case agent.EventTextDelta, agent.EventText, agent.EventToolCalled,
 		agent.EventToolSuccess, agent.EventToolFailed, agent.EventPrompted,
-		agent.EventMessageDone, agent.EventStepUsage:
+		agent.EventMessageDone, agent.EventStepUsage, agent.EventSteerDelivered:
 		run.sawActivity = true
+		run.clearDeferredTerminalLocked()
+	}
+	if ev.Type == agent.EventSteerDelivered && run.steerAwaiting > 0 {
+		run.steerAwaiting--
 	}
 	switch ev.Type {
 	case agent.EventTextDelta:
@@ -435,7 +451,7 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 			break
 		}
 		sess.mu.Unlock()
-		s.finishRun(ctx, sess, run, "done", "")
+		s.deferOrFinish(ctx, sess, run, "done", "")
 		return
 	case agent.EventStatus:
 		if ev.Status == "busy" {
@@ -447,7 +463,7 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 				break
 			}
 			sess.mu.Unlock()
-			s.finishRun(ctx, sess, run, "done", "")
+			s.deferOrFinish(ctx, sess, run, "done", "")
 			return
 		}
 	case agent.EventMessageDone:
@@ -456,11 +472,11 @@ func (s *Service) handleAgentEvent(ctx context.Context, ev agent.Event) {
 		// after the first assistant message would be cut off.
 	case agent.EventRunError, agent.EventStepFailed:
 		sess.mu.Unlock()
-		s.finishRun(ctx, sess, run, "error", truncate(ev.Error, 1200))
+		s.deferOrFinish(ctx, sess, run, "error", truncate(ev.Error, 1200))
 		return
 	case agent.EventInterrupted:
 		sess.mu.Unlock()
-		s.finishRun(ctx, sess, run, "aborted", "执行已中断")
+		s.deferOrFinish(ctx, sess, run, "aborted", "执行已中断")
 		return
 	case agent.EventQuestion:
 		sess.mu.Unlock()

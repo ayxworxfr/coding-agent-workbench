@@ -25,6 +25,9 @@ type fakeAgent struct {
 	prompts         []string
 	promptDirs      []string
 	aborts          []string
+	steers          []string
+	steerErr        error
+	steerFn         func(context.Context, agent.Session, string) error
 	compacts        []string
 	compactErr      error
 	resolves        []resolveCall
