@@ -2,5 +2,17 @@
   "$schema": "https://opencode.ai/config.json",
   "instructions": [
     ".claude/skills/inhabiting-persona/assets/persona-card.md"
-  ]
+  ],
+  "mcp": {
+    "servers": {
+      "workbench": {
+        "type": "local",
+        "command": ["/usr/local/bin/workbench", "mcp-serve"],
+        "environment": {
+          "WORKBENCH_MCP_TOKEN": "{env:WORKBENCH_MCP_TOKEN}",
+          "WORKBENCH_LISTEN": "{env:WORKBENCH_LISTEN}"
+        }
+      }
+    }
+  }
 }

@@ -104,6 +104,7 @@ type ClaudeCode struct {
 	AllowedTools    []string
 	DisallowedTools []string
 	ModelPricing    map[string]ModelPricing
+	MCPConfig       string
 }
 
 // Load reads and validates the configuration. Only fields required by an

@@ -51,6 +51,7 @@ func New(cfg config.Agent, log *slog.Logger) (agent.Agent, error) {
 			AllowedTools:    cfg.ClaudeCode.AllowedTools,
 			DisallowedTools: cfg.ClaudeCode.DisallowedTools,
 			ModelPricing:    pricing,
+			MCPConfig:       cfg.ClaudeCode.MCPConfig,
 			Logger:          log,
 		}), nil
 	default:

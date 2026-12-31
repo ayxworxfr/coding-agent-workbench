@@ -17,6 +17,7 @@ import (
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/httpapi"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/logging"
+	"github.com/ayxworxfr/coding-agent-workbench/internal/mcpserver"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/scheduler"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/service"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
@@ -65,6 +66,16 @@ func run() error {
 		return err
 	}
 	defer st.Close()
+
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	mcpConfig, err := mcpserver.ClaudeMCPConfig(exe, cfg.Workbench.Listen, cfg.Workbench.MCPToken)
+	if err != nil {
+		return err
+	}
+	cfg.Agent.ClaudeCode.MCPConfig = mcpConfig
 
 	ag, err := factory.New(cfg.Agent, log)
 	if err != nil {

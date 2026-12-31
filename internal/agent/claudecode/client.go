@@ -36,7 +36,9 @@ type Config struct {
 	// ModelPricing overrides Claude Code's cost estimate for models it does
 	// not recognize; rates are USD per million tokens.
 	ModelPricing map[string]ModelPricing
-	Logger       *slog.Logger
+	// MCPConfig is passed to --mcp-config when non-empty.
+	MCPConfig string
+	Logger    *slog.Logger
 }
 
 var (
@@ -51,6 +53,7 @@ type Client struct {
 	allowedTools    []string
 	disallowedTools []string
 	pricing         map[string]ModelPricing
+	mcpConfig       string
 	log             *slog.Logger
 
 	events     chan agent.Event
@@ -117,6 +120,7 @@ func New(cfg Config) *Client {
 		allowedTools:    append([]string(nil), cfg.AllowedTools...),
 		disallowedTools: append([]string(nil), cfg.DisallowedTools...),
 		pricing:         normalizePricing(cfg.ModelPricing),
+		mcpConfig:       strings.TrimSpace(cfg.MCPConfig),
 		log:             log,
 		events:          make(chan agent.Event, 256),
 		prompts:         make(map[string]*runningPrompt),
@@ -462,6 +466,9 @@ func (c *Client) promptArgs(sessionID string) []string {
 	// open for control_response frames and exposes AskUserQuestion and
 	// can_use_tool permission prompts to this adapter.
 	args = append(args, "--input-format", "stream-json", "--permission-prompt-tool=stdio")
+	if c.mcpConfig != "" {
+		args = append(args, "--mcp-config", c.mcpConfig)
+	}
 	if sessionFile(sessionID) != "" {
 		args = append(args, "--resume", sessionID)
 	} else {

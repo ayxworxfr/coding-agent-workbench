@@ -1184,3 +1184,28 @@ func TestSteerRequiresActiveTurn(t *testing.T) {
 		t.Fatalf("steer error = %v, want ErrNoActiveTurn", err)
 	}
 }
+
+func TestPromptInjectsMCPConfig(t *testing.T) {
+	argsFile := filepath.Join(t.TempDir(), "args")
+	t.Setenv("FAKE_CLAUDE_ARGS_FILE", argsFile)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	mcpConfig := `{"mcpServers":{"workbench":{"command":"/usr/local/bin/workbench","args":["mcp-serve","--addr","127.0.0.1:8090"],"env":{"WORKBENCH_MCP_TOKEN":"tok"}}}}`
+	c, ctx, _ := newFakeClient(t, "text", Config{MCPConfig: mcpConfig})
+	events := c.Stream(ctx)
+	sess, err := c.CreateSession(ctx, "hello", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Prompt(ctx, sess, "hi"); err != nil {
+		t.Fatal(err)
+	}
+	collectUntil(t, events, agent.EventIdle)
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(string(raw), "\n")
+	if !containsPair(args, "--mcp-config", mcpConfig) {
+		t.Fatalf("args missing mcp config: %v", args)
+	}
+}

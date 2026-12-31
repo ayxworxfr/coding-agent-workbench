@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -281,5 +283,37 @@ func TestGenerateToken(t *testing.T) {
 	}
 	if len(a) != 64 || len(b) != 64 || a == b {
 		t.Fatalf("tokens = %q %q", a, b)
+	}
+}
+
+func TestWorkspaceOpenCodeConfigHasMCP(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "workspace", "opencode.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		MCP struct {
+			Servers map[string]struct {
+				Type        string            `json:"type"`
+				Command     []string          `json:"command"`
+				Environment map[string]string `json:"environment"`
+			} `json:"servers"`
+		} `json:"mcp"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("invalid workspace/opencode.json: %v", err)
+	}
+	srv, ok := parsed.MCP.Servers["workbench"]
+	if !ok {
+		t.Fatalf("workbench MCP server missing: %s", raw)
+	}
+	if srv.Type != "local" {
+		t.Fatalf("type = %q", srv.Type)
+	}
+	if len(srv.Command) < 2 || !strings.Contains(strings.Join(srv.Command, " "), "mcp-serve") {
+		t.Fatalf("command = %v", srv.Command)
+	}
+	if srv.Environment["WORKBENCH_MCP_TOKEN"] != "{env:WORKBENCH_MCP_TOKEN}" {
+		t.Fatalf("environment = %v", srv.Environment)
 	}
 }
