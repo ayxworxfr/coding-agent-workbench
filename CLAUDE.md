@@ -326,6 +326,11 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
     `control_response` lines on stdout are ignored by the parser.
   - Timeouts/aborts and process exit drop the process with its pending
     controls; `Abort`/shutdown still kills the process group.
+- Context/auto-compact: the child inherits `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
+  (window assumed for unknown models) and `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
+  (when Claude Code auto-compacts; at least 100k tokens; unset means the model
+  max, which is too late for long sessions). Workbench does not trigger
+  auto-compaction itself; only `/compact` uses the separate headless process.
 - Compact: launches the same CLI asynchronously with `--resume <uuid>` and
   `/compact` on stdin, in the session's workdir (remembered in memory or read
   from the transcript's `cwd` after restart). Stream signals: `system/status`

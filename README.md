@@ -155,6 +155,8 @@ workbench 通过 MCP 暴露任务控制面，任意会话里的内核都能调�
 | `CLAUDE_PERMISSION_MODE` | `acceptEdits`（默认，编辑自动放行、其他工具需审批）、`bypassPermissions`、`auto`、`manual`（`default` 同义，交互审批）、`dontAsk`、`plan` |
 | `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS` | 传给 `--allowedTools` / `--disallowedTools`，逗号分隔，如 `Bash(git *),Read,Edit` |
 | `CLAUDE_MODEL_PRICING` | 可选 JSON，按每百万 token 的美元单价覆盖 Claude Code 对未知模型的成本估算，如 `{"deepseek-flash":{"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0.15}}` |
+| `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | 可选，Claude Code 对未知模型假设的上下文窗口（token）；模型实际支持更大窗口时设为真实值 |
+| `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 可选，Claude Code 自动压缩窗口（token，至少 `100000`）；不设置时按模型最大上下文才触发，建议明显小于 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`，如 `300000` |
 
 `HTTPS_PROXY`、`HTTP_PROXY`、`NO_PROXY` 等由进程继承。白名单为空时会拒绝所有人并回复对方 ID，方便首次接入；生产环境不要留空运行。
 
@@ -201,7 +203,7 @@ workbench 自带 cron 调度器，读取 `WORKBENCH_SCHEDULES` 指向的 JSON �
 限制：
 
 - 默认 `CLAUDE_PERMISSION_MODE=acceptEdits`：文件编辑自动放行，其他需要确认的工具调用会弹出审批；要全部自动放行需显式设置 `CLAUDE_PERMISSION_MODE=bypassPermissions`（启动时会打印警告），也可以用 `manual`（或 `default`）让所有工具都走审批。`dontAsk` 会直接拒绝需要审批的调用，`plan` 保持只读计划模式。
-- `/compact` 通过 `claude --print ... --resume <uuid>` 执行无头 `/compact` 命令完成；上下文过短时会提示不需要压缩。Claude Code 自身也会在长上下文时自动压缩。
+- `/compact` 通过 `claude --print ... --resume <uuid>` 执行无头 `/compact` 命令完成；上下文过短时会提示不需要压缩。Claude Code 自身也会在长上下文时自动压缩；触发时机取决于 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`（不设置时按模型最大上下文才触发，长会话往往太晚，建议显式设成小于 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 的值）。
 - 每轮都会启动一个新的 `claude` 子进程，首次启动比 OpenCode 略慢；默认镜像只带 OpenCode，Claude Code 模式需要自行提供 `claude` 和凭据。
 
 ```dotenv
