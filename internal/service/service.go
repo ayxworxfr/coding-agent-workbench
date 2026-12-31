@@ -38,6 +38,27 @@ type Service struct {
 
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
+
+	ctxMu  sync.RWMutex
+	runCtx context.Context
+}
+
+func (s *Service) setRunContext(ctx context.Context) {
+	s.ctxMu.Lock()
+	s.runCtx = ctx
+	s.ctxMu.Unlock()
+}
+
+// serviceContext returns the service lifecycle context. Unit tests construct a
+// Service without Start, so fall back to a background context.
+func (s *Service) serviceContext() context.Context {
+	s.ctxMu.RLock()
+	ctx := s.runCtx
+	s.ctxMu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 const (
@@ -49,10 +70,12 @@ const (
 )
 
 type sessionState struct {
-	mu       sync.Mutex
-	row      store.Session
-	run      *runState
-	starting bool
+	mu          sync.Mutex
+	row         store.Session
+	run         *runState
+	starting    bool
+	stopPending bool
+	queue       promptQueue
 
 	// Manual compaction state, guarded by mu. The kernel runs compaction as
 	// its own execution; prompts are held until that execution's idle event.
@@ -190,6 +213,7 @@ func New(cfg config.Config, log *slog.Logger, st *store.Store, ag agent.Agent, c
 		byKernel:  make(map[string]*sessionState),
 		approvals: make(map[string]*pendingApproval),
 		forms:     make(map[string]*pendingForm),
+		runCtx:    context.Background(),
 	}
 	for _, ch := range channels {
 		s.channels[ch.Name()] = ch
@@ -237,6 +261,7 @@ func (s *Service) Start(ctx context.Context) error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
+	s.setRunContext(runCtx)
 	s.wg.Add(1)
 	go s.eventLoop(runCtx)
 

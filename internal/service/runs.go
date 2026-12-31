@@ -7,8 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-
 	"github.com/ayxworxfr/coding-agent-workbench/internal/agent"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/domain"
 	"github.com/ayxworxfr/coding-agent-workbench/internal/render"
@@ -80,153 +78,49 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 	}
 
 	sess.mu.Lock()
-	if sess.run != nil || sess.starting {
-		busySession := sess.row.ID
-		sess.mu.Unlock()
-		switch origin {
-		case promptFromScheduler:
-			return ErrSessionBusy
-		case promptFromSendFileRetry:
-			s.log.Info("send-file retry skipped: session busy", "session", busySession)
-		default:
-			s.send(ctx, in, "上一轮还在执行。先发送 /stop，或等待完成。")
-		}
-		return nil
-	}
-	if sess.isCompacting() {
-		busySession := sess.row.ID
-		sess.mu.Unlock()
-		switch origin {
-		case promptFromScheduler:
-			return ErrSessionBusy
-		case promptFromSendFileRetry:
-			s.log.Info("send-file retry skipped: session compacting", "session", busySession)
-		default:
-			s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
-		}
-		return nil
-	}
-	sess.starting = true
+	compacting := sess.isCompacting()
 	sessionID := sess.row.ID
-	kernelID := sess.row.KernelSessionID
-	workdir := sess.row.Workdir
 	sess.mu.Unlock()
-	defer func() {
-		sess.mu.Lock()
-		sess.starting = false
-		sess.mu.Unlock()
-	}()
+	if compacting {
+		return s.compactingPrompt(ctx, in, origin, sessionID)
+	}
 
-	savedFiles, err := s.saveInboundFiles(ctx, workdir, in.Files)
+	job, err := s.preparePrompt(ctx, sess, in, text, origin)
 	if err != nil {
 		return s.promptFailed(ctx, in, origin, "接收文件失败: "+err.Error(), err)
 	}
-	promptText := buildPromptText(workdir, text, savedFiles)
-	titleText := text
-	if origin == promptFromSendFileRetry {
-		titleText = "文件发送重试"
-	}
-	if strings.TrimSpace(titleText) == "" && len(savedFiles) > 0 {
-		titleText = "查看文件 " + savedFiles[0].Name
-	}
-
-	if kernelID == "" {
-		created, err := s.agent.CreateSession(ctx, titleFor(in, titleText), workdir)
-		if err != nil {
-			return s.promptFailed(ctx, in, origin, "创建内核会话失败: "+err.Error(), err)
-		}
-		kernelID = created.ID
-		if err := s.setKernel(ctx, sess, kernelID); err != nil {
-			return s.promptFailed(ctx, in, origin, "保存内核会话失败: "+err.Error(), err)
-		}
-	}
-	s.clearOrphanForms(ctx, kernelID)
-	s.loadModels(ctx)
-
-	run := &runState{
-		id:        uuid.NewString(),
-		sessionID: sessionID,
-		session:   sess,
-		status:    "running",
-		started:   time.Now(),
-		dirty:     true,
-		done:      make(chan struct{}),
-		autoRetry: origin == promptFromSendFileRetry,
-	}
-	if err := s.store.CreateRun(ctx, store.Run{
-		ID:        run.id,
-		SessionID: sessionID,
-		Status:    "running",
-		StartedAt: run.started,
-	}); err != nil {
-		return s.promptFailed(ctx, in, origin, "记录任务失败: "+err.Error(), err)
-	}
 
 	sess.mu.Lock()
-	sess.run = run
-	initialTitle, initialTone := buildTitle("running", usageStatsFor(sess, nil))
-	sess.mu.Unlock()
-
-	ch, err := s.channel(in.Platform)
-	if err != nil {
-		s.finishRun(ctx, sess, run, "error", err.Error())
-		return err
-	}
-	progressText := "已收到，正在处理…"
-	if origin == promptFromSendFileRetry {
-		progressText = "文件路径有误，正在自动修正…"
-	}
-	ref, err := ch.Send(ctx, domain.ChatRef{Platform: in.Platform, ChatID: in.ChatID, ThreadID: in.ThreadID},
-		domain.Outbound{Title: initialTitle, Tone: initialTone, Text: progressText, Markdown: true})
-	if err != nil {
-		s.finishRun(ctx, sess, run, "error", "发送消息失败: "+err.Error())
-		return err
-	}
-	sess.mu.Lock()
-	run.message = ref
-	run.hasMsg = true
-	run.dirty = false
-	sess.mu.Unlock()
-	s.logRun(run, "run.started", "platform", in.Platform)
-
-	// Capture the cumulative session cost before this prompt. The run cost is
-	// the difference between the latest total and this baseline. The kernel
-	// reports usage for calls made before the prompt (session title, earlier
-	// turns), so this must happen before Prompt. The session model also comes
-	// from here; a null model is left for the first step to fill in.
-	baseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	usage, usageErr := s.agent.SessionInfo(baseCtx, kernelID)
-	cancel()
-	if usageErr != nil {
-		s.log.Debug("session usage baseline unavailable", "kernel_session", kernelID, "error", usageErr)
-	} else {
-		info := s.lookupModel(usage.Model)
-		sess.mu.Lock()
-		run.costBase = usage.Cost
-		run.costBaseKnown = true
-		sess.usage = usage
-		sess.usageKnown = true
-		if !usage.Model.Empty() {
-			sess.modelRef = usage.Model
-			sess.modelName = info.name
-			sess.contextMax = info.contextLimit
-			sess.free = info.free
-		}
-		run.dirty = true
+	if sess.isCompacting() {
 		sess.mu.Unlock()
+		return s.compactingPrompt(ctx, in, origin, sessionID)
 	}
-
-	go s.flushLoop(ctx, run)
-	go s.runTimeout(ctx, run)
-
-	if err := s.agent.Prompt(ctx, agent.Session{ID: kernelID, Directory: workdir}, promptText); err != nil {
-		msg := "提交任务失败: " + err.Error()
-		s.finishRun(ctx, sess, run, "error", msg)
-		if origin == promptFromScheduler {
-			return errors.New(msg)
-		}
+	if sess.run == nil && !sess.starting && !sess.stopPending && sess.queue.len() == 0 {
+		sess.starting = true
+		sess.mu.Unlock()
+		return s.launchPrompt(ctx, sess, job)
+	}
+	if origin == promptFromScheduler {
+		sess.mu.Unlock()
+		return ErrSessionBusy
+	}
+	if origin == promptFromSendFileRetry {
+		sess.mu.Unlock()
+		s.log.Info("send-file retry skipped: session busy", "session", sessionID)
 		return nil
 	}
+	if sess.queue.len() >= maxQueuedPrompts {
+		sess.mu.Unlock()
+		s.send(ctx, in, queueFullNotice())
+		return nil
+	}
+	job.queuedAt = time.Now()
+	sess.queue.push(job)
+	position := sess.queue.len()
+	sess.mu.Unlock()
+
+	s.send(ctx, in, queueAck(position))
+	s.pumpQueue(s.serviceContext(), sess)
 	return nil
 }
 
@@ -357,6 +251,7 @@ func (s *Service) finishRun(ctx context.Context, sess *sessionState, run *runSta
 	if len(paths) > 0 && status == "done" {
 		go s.sendRunFiles(context.WithoutCancel(ctx), row, paths, !run.autoRetry)
 	}
+	s.pumpQueue(s.serviceContext(), sess)
 }
 
 // sendFinalFallback delivers a final outbound after the original message could
