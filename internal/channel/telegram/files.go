@@ -2,11 +2,13 @@ package telegram
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,7 +150,7 @@ func telegramOpener(api *tgbotapi.BotAPI, token, fileID string) func(context.Con
 	}
 }
 
-func (b *Bot) sendFile(api *tgbotapi.BotAPI, chat domain.ChatRef, chatID int64, file domain.FileAttachment) (domain.MessageRef, error) {
+func (b *Bot) sendFile(ctx context.Context, api *tgbotapi.BotAPI, chat domain.ChatRef, chatID int64, threadID int, file domain.FileAttachment) (domain.MessageRef, error) {
 	if len(file.Data) == 0 {
 		return domain.MessageRef{}, errors.New("telegram: empty file")
 	}
@@ -157,6 +159,9 @@ func (b *Bot) sendFile(api *tgbotapi.BotAPI, chat domain.ChatRef, chatID int64, 
 		name = "file"
 	}
 	payload := tgbotapi.FileBytes{Name: name, Bytes: file.Data}
+	if threadID > 0 {
+		return b.sendFileThread(ctx, api, chat, chatID, threadID, file, payload)
+	}
 	if isTelegramPhoto(file) {
 		sent, err := api.Send(tgbotapi.NewPhoto(chatID, payload))
 		if err == nil {
@@ -169,6 +174,37 @@ func (b *Bot) sendFile(api *tgbotapi.BotAPI, chat domain.ChatRef, chatID int64, 
 		return domain.MessageRef{}, b.wrapError(err)
 	}
 	return domain.MessageRef{ChatRef: chat, MessageID: fmt.Sprintf("%d", sent.MessageID)}, nil
+}
+
+func (b *Bot) sendFileThread(ctx context.Context, api *tgbotapi.BotAPI, chat domain.ChatRef, chatID int64, threadID int, file domain.FileAttachment, payload tgbotapi.FileBytes) (domain.MessageRef, error) {
+	params := tgbotapi.Params{
+		"chat_id":           strconv.FormatInt(chatID, 10),
+		"message_thread_id": strconv.Itoa(threadID),
+	}
+	messageRef := func(resp *tgbotapi.APIResponse) (domain.MessageRef, error) {
+		var out struct {
+			MessageID int `json:"message_id"`
+		}
+		if err := json.Unmarshal(resp.Result, &out); err != nil {
+			return domain.MessageRef{}, fmt.Errorf("decode telegram file result: %w", err)
+		}
+		if out.MessageID == 0 {
+			return domain.MessageRef{}, errors.New("telegram returned no message_id")
+		}
+		return domain.MessageRef{ChatRef: chat, MessageID: fmt.Sprintf("%d", out.MessageID)}, nil
+	}
+	if isTelegramPhoto(file) {
+		resp, err := b.rawRequestWithRetry(ctx, api, "sendPhoto", params, []tgbotapi.RequestFile{{Name: "photo", Data: payload}})
+		if err == nil {
+			return messageRef(resp)
+		}
+		b.log.Warn("telegram photo send failed; falling back to document", "error", b.wrapError(err))
+	}
+	resp, err := b.rawRequestWithRetry(ctx, api, "sendDocument", params, []tgbotapi.RequestFile{{Name: "document", Data: payload}})
+	if err != nil {
+		return domain.MessageRef{}, b.wrapError(err)
+	}
+	return messageRef(resp)
 }
 
 func isTelegramPhoto(file domain.FileAttachment) bool {

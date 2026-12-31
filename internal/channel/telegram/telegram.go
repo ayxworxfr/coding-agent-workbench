@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -102,24 +103,81 @@ func (b *Bot) connect() (*tgbotapi.BotAPI, error) {
 }
 
 func (b *Bot) poll(ctx context.Context, handler domain.Handler, api *tgbotapi.BotAPI) error {
-	u := tgbotapi.NewUpdate(0)
-	u.Timeout = 10
-	updates := api.GetUpdatesChan(u)
-	defer api.StopReceivingUpdates()
-
+	offset := 0
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case update, ok := <-updates:
-			if !ok {
-				return errors.New("telegram update stream closed")
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		resp, err := api.MakeRequest("getUpdates", tgbotapi.Params{
+			"offset":  strconv.Itoa(offset),
+			"timeout": "10",
+		})
+		if err != nil {
+			return err
+		}
+		var rawUpdates []rawUpdate
+		if err := json.Unmarshal(resp.Result, &rawUpdates); err != nil {
+			return fmt.Errorf("decode telegram updates: %w", err)
+		}
+		for _, raw := range rawUpdates {
+			if raw.UpdateID >= offset {
+				offset = raw.UpdateID + 1
 			}
-			if err := b.dispatch(ctx, handler, api, update); err != nil {
+			update, threadID, err := decodeRawUpdate(raw)
+			if err != nil {
+				b.log.Warn("telegram update decode failed", "error", b.wrapError(err))
+				continue
+			}
+			if err := b.dispatchThread(ctx, handler, api, update, threadID); err != nil {
 				b.log.Warn("telegram event failed", "error", err)
 			}
 		}
 	}
+}
+
+// rawUpdate keeps message/callback raw so message_thread_id survives the
+// pinned tgbotapi version, whose structs predate forum topics.
+type rawUpdate struct {
+	UpdateID      int             `json:"update_id"`
+	Message       json.RawMessage `json:"message,omitempty"`
+	CallbackQuery json.RawMessage `json:"callback_query,omitempty"`
+}
+
+func parseMessageThreadID(raw json.RawMessage) int {
+	var v struct {
+		MessageThreadID int `json:"message_thread_id"`
+	}
+	_ = json.Unmarshal(raw, &v)
+	return v.MessageThreadID
+}
+
+func decodeRawUpdate(raw rawUpdate) (tgbotapi.Update, string, error) {
+	update := tgbotapi.Update{UpdateID: raw.UpdateID}
+	if len(raw.Message) > 0 {
+		if err := json.Unmarshal(raw.Message, &update.Message); err != nil {
+			return update, "", err
+		}
+		if id := parseMessageThreadID(raw.Message); id > 0 {
+			return update, strconv.Itoa(id), nil
+		}
+		return update, "", nil
+	}
+	if len(raw.CallbackQuery) > 0 {
+		if err := json.Unmarshal(raw.CallbackQuery, &update.CallbackQuery); err != nil {
+			return update, "", err
+		}
+		var cb struct {
+			Message *struct {
+				MessageThreadID int `json:"message_thread_id"`
+			} `json:"message"`
+		}
+		_ = json.Unmarshal(raw.CallbackQuery, &cb)
+		if cb.Message != nil && cb.Message.MessageThreadID > 0 {
+			return update, strconv.Itoa(cb.Message.MessageThreadID), nil
+		}
+		return update, "", nil
+	}
+	return update, "", nil
 }
 
 func (b *Bot) setAPI(api *tgbotapi.BotAPI) {
@@ -149,6 +207,10 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 }
 
 func (b *Bot) dispatch(ctx context.Context, handler domain.Handler, api *tgbotapi.BotAPI, update tgbotapi.Update) error {
+	return b.dispatchThread(ctx, handler, api, update, "")
+}
+
+func (b *Bot) dispatchThread(ctx context.Context, handler domain.Handler, api *tgbotapi.BotAPI, update tgbotapi.Update, threadID string) error {
 	if update.CallbackQuery != nil {
 		cb := update.CallbackQuery
 		chatID, messageID := "", ""
@@ -161,6 +223,7 @@ func (b *Bot) dispatch(ctx context.Context, handler domain.Handler, api *tgbotap
 			EventID:   "cb:" + cb.ID,
 			UserID:    strconv.FormatInt(cb.From.ID, 10),
 			ChatID:    chatID,
+			ThreadID:  threadID,
 			MessageID: messageID,
 		}
 		toastText := "已收到"
@@ -208,6 +271,7 @@ func (b *Bot) dispatch(ctx context.Context, handler domain.Handler, api *tgbotap
 		EventID:   fmt.Sprintf("msg:%d", update.UpdateID),
 		UserID:    strconv.FormatInt(msg.From.ID, 10),
 		ChatID:    strconv.FormatInt(msg.Chat.ID, 10),
+		ThreadID:  threadID,
 		MessageID: strconv.Itoa(msg.MessageID),
 		Text:      text,
 		Files:     files,
@@ -268,39 +332,65 @@ func (b *Bot) Send(ctx context.Context, chat domain.ChatRef, msg domain.Outbound
 	if err != nil {
 		return domain.MessageRef{}, fmt.Errorf("invalid telegram chat id %q: %w", chat.ChatID, err)
 	}
+	threadID, err := b.threadIDFor(chat)
+	if err != nil {
+		return domain.MessageRef{}, err
+	}
 	var ref domain.MessageRef
 	if len(msg.Files) == 0 || msg.HasTextContent() {
 		chunks := formatChunks(msg)
-		out := tgbotapi.NewMessage(chatID, chunks[0])
-		out.ParseMode = tgbotapi.ModeHTML
-		out.DisableWebPagePreview = true
-		if msg.Approval != nil {
-			out.ReplyMarkup = approvalKeyboard(msg.Approval.ID)
-		}
-		if msg.Form != nil {
-			out.ReplyMarkup = formKeyboard(*msg.Form)
-		}
-		sent, err := b.sendWithRetry(ctx, api, out)
-		if err != nil {
-			return domain.MessageRef{}, b.wrapError(err)
-		}
-		ref = domain.MessageRef{
-			ChatRef:   chat,
-			MessageID: strconv.Itoa(sent.MessageID),
-		}
-		// A one-shot notice can be longer than one Telegram message; deliver the
-		// rest as follow-up messages. Run updates are chunked by Update instead.
-		for _, chunk := range chunks[1:] {
-			extra := tgbotapi.NewMessage(chatID, chunk)
-			extra.ParseMode = tgbotapi.ModeHTML
-			extra.DisableWebPagePreview = true
-			if _, err := b.sendWithRetry(ctx, api, extra); err != nil {
-				b.log.Warn("telegram overflow chunk failed", "error", b.wrapError(err))
+		if threadID > 0 {
+			var markup any
+			if msg.Approval != nil {
+				markup = approvalKeyboard(msg.Approval.ID)
+			} else if msg.Form != nil {
+				markup = formKeyboard(*msg.Form)
+			}
+			messageID, err := b.sendMessageThread(ctx, api, chatID, threadID, chunks[0], markup)
+			if err != nil {
+				return domain.MessageRef{}, b.wrapError(err)
+			}
+			ref = domain.MessageRef{
+				ChatRef:   chat,
+				MessageID: strconv.Itoa(messageID),
+			}
+			for _, chunk := range chunks[1:] {
+				if _, err := b.sendMessageThread(ctx, api, chatID, threadID, chunk, nil); err != nil {
+					b.log.Warn("telegram overflow chunk failed", "error", b.wrapError(err))
+				}
+			}
+		} else {
+			out := tgbotapi.NewMessage(chatID, chunks[0])
+			out.ParseMode = tgbotapi.ModeHTML
+			out.DisableWebPagePreview = true
+			if msg.Approval != nil {
+				out.ReplyMarkup = approvalKeyboard(msg.Approval.ID)
+			}
+			if msg.Form != nil {
+				out.ReplyMarkup = formKeyboard(*msg.Form)
+			}
+			sent, err := b.sendWithRetry(ctx, api, out)
+			if err != nil {
+				return domain.MessageRef{}, b.wrapError(err)
+			}
+			ref = domain.MessageRef{
+				ChatRef:   chat,
+				MessageID: strconv.Itoa(sent.MessageID),
+			}
+			// A one-shot notice can be longer than one Telegram message; deliver the
+			// rest as follow-up messages. Run updates are chunked by Update instead.
+			for _, chunk := range chunks[1:] {
+				extra := tgbotapi.NewMessage(chatID, chunk)
+				extra.ParseMode = tgbotapi.ModeHTML
+				extra.DisableWebPagePreview = true
+				if _, err := b.sendWithRetry(ctx, api, extra); err != nil {
+					b.log.Warn("telegram overflow chunk failed", "error", b.wrapError(err))
+				}
 			}
 		}
 	}
 	for _, file := range msg.Files {
-		created, err := b.sendFile(api, chat, chatID, file)
+		created, err := b.sendFile(ctx, api, chat, chatID, threadID, file)
 		if err != nil {
 			return ref, err
 		}
@@ -354,7 +444,14 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 		}
 	}
 	if msg.Final {
+		threadID, _ := b.threadIDFor(ref.ChatRef)
 		for _, chunk := range chunks[1:] {
+			if threadID > 0 {
+				if _, err := b.sendMessageThread(ctx, api, chatID, threadID, chunk, nil); err != nil {
+					b.log.Warn("telegram overflow chunk failed", "error", b.wrapError(err))
+				}
+				continue
+			}
 			extra := tgbotapi.NewMessage(chatID, chunk)
 			extra.ParseMode = tgbotapi.ModeHTML
 			extra.DisableWebPagePreview = true
@@ -364,6 +461,80 @@ func (b *Bot) Update(ctx context.Context, ref domain.MessageRef, msg domain.Outb
 		}
 	}
 	return nil
+}
+
+func (b *Bot) threadIDFor(chat domain.ChatRef) (int, error) {
+	raw := strings.TrimSpace(chat.ThreadID)
+	if raw == "" {
+		return 0, nil
+	}
+	id, err := strconv.Atoi(raw)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("invalid telegram thread id %q", chat.ThreadID)
+	}
+	return id, nil
+}
+
+func (b *Bot) sendMessageThread(ctx context.Context, api *tgbotapi.BotAPI, chatID int64, threadID int, text string, markup any) (int, error) {
+	params := tgbotapi.Params{
+		"chat_id":                  strconv.FormatInt(chatID, 10),
+		"message_thread_id":        strconv.Itoa(threadID),
+		"text":                     text,
+		"parse_mode":               tgbotapi.ModeHTML,
+		"disable_web_page_preview": "true",
+	}
+	if markup != nil {
+		raw, err := json.Marshal(markup)
+		if err != nil {
+			return 0, err
+		}
+		params["reply_markup"] = string(raw)
+	}
+	resp, err := b.rawRequestWithRetry(ctx, api, "sendMessage", params, nil)
+	if err != nil {
+		return 0, err
+	}
+	var out struct {
+		MessageID int `json:"message_id"`
+	}
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		return 0, fmt.Errorf("decode sendMessage result: %w", err)
+	}
+	if out.MessageID == 0 {
+		return 0, errors.New("telegram returned no message_id")
+	}
+	return out.MessageID, nil
+}
+
+func (b *Bot) rawRequestWithRetry(ctx context.Context, api *tgbotapi.BotAPI, endpoint string, params tgbotapi.Params, files []tgbotapi.RequestFile) (*tgbotapi.APIResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		var (
+			resp *tgbotapi.APIResponse
+			err  error
+		)
+		if len(files) > 0 {
+			resp, err = api.UploadFiles(endpoint, params, files)
+		} else {
+			resp, err = api.MakeRequest(endpoint, params)
+		}
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		wait, ok := telegramRetryAfter(err)
+		if !ok || attempt == 2 {
+			return resp, err
+		}
+		b.log.Warn("telegram rate limited; retrying", "wait", wait)
+		if !sleepContext(ctx, wait) {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
 }
 
 // sendWithRetry retries Telegram API calls that hit flood control (429),
