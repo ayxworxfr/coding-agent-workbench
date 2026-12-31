@@ -153,5 +153,5 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, query url.Valu
 		}
 		return nil, &RemoteError{Status: resp.StatusCode, Code: payload.Code, Message: msg}
 	}
-	return json.RawMessage(data), nil
+	return json.RawMessage(bytes.TrimSpace(data)), nil
 }

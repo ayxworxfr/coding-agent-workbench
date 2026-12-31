@@ -159,7 +159,10 @@ func (s *Service) ArchiveTask(ctx context.Context, taskID string) (ArchiveResult
 	sess := s.sessionByID(id)
 	if sess != nil {
 		sess.mu.Lock()
-		busy := sess.run != nil || sess.starting || sess.preparing > 0 || sess.queue.len() > 0 || sess.isCompacting()
+		busy := sess.run != nil || sess.starting || sess.preparing > 0 || sess.queue.len() > 0 || sess.isCompacting() || sess.archiving
+		if !busy {
+			sess.archiving = true
+		}
 		sess.mu.Unlock()
 		if busy {
 			return ArchiveResult{}, ErrTaskBusy
@@ -167,11 +170,17 @@ func (s *Service) ArchiveTask(ctx context.Context, taskID string) (ArchiveResult
 	}
 	at := time.Now()
 	if err := s.store.ArchiveSession(ctx, id, at); err != nil {
+		if sess != nil {
+			sess.mu.Lock()
+			sess.archiving = false
+			sess.mu.Unlock()
+		}
 		return ArchiveResult{}, err
 	}
 	if sess != nil {
 		sess.mu.Lock()
 		sess.row.ArchivedAt = &at
+		sess.archiving = false
 		sess.mu.Unlock()
 	}
 	return ArchiveResult{TaskID: taskIDFor(id), Archived: true}, nil
@@ -213,8 +222,9 @@ func (s *Service) SendToTask(ctx context.Context, taskID, text string) (SendResu
 		return SendResult{}, fmt.Errorf("%w: %v", ErrTaskUnreachable, err)
 	}
 	if err := s.startPrompt(ctx, in, text, promptFromAgent); err != nil {
-		if errors.Is(err, ErrTaskUnreachable) {
+		if errors.Is(err, ErrTaskUnreachable) || isPermanentUnreachable(err) {
 			s.markUnreachable(id)
+			return SendResult{}, fmt.Errorf("%w: %v", ErrTaskUnreachable, err)
 		}
 		return SendResult{}, err
 	}
@@ -295,6 +305,45 @@ func (s *Service) isUnreachable(id int64) bool {
 	return ok
 }
 
+func (s *Service) clearUnreachable(id int64) {
+	s.mu.Lock()
+	delete(s.unreachable, id)
+	s.mu.Unlock()
+}
+
+// isPermanentUnreachable classifies channel errors that mean the target chat
+// itself is gone. Transient network/disconnect/rate-limit errors must not hide
+// a task for the lifetime of the process.
+func isPermanentUnreachable(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"chat not found",
+		"bot was blocked",
+		"bot was kicked",
+		"kicked from the group",
+		"not enough rights",
+		"have no rights",
+		"user is deactivated",
+		"group chat was deactivated",
+		"topic deleted",
+		"topic closed",
+		"thread not found",
+		"message thread not found",
+		"chat_admin_required",
+		"peer_id_invalid",
+		"bot is not a member",
+		"not a member of the chat",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // notePromptAccepted updates the task title and activity timestamp for an
 // accepted prompt. The title is the last prompt's one-line summary, capped at
 // 60 runes and persisted for list_tasks.
@@ -303,16 +352,13 @@ func (s *Service) notePromptAccepted(ctx context.Context, sess *sessionState, ti
 	now := time.Now()
 	sess.mu.Lock()
 	sess.lastActivityAt = now
-	old := sess.row.Title
 	if title != "" {
 		sess.row.Title = title
 	}
 	id := sess.row.ID
+	titleToSave := sess.row.Title
 	sess.mu.Unlock()
-	if title == "" || title == old {
-		return
-	}
-	if err := s.store.SetSessionTitle(ctx, id, title); err != nil {
+	if err := s.store.SetSessionTitle(ctx, id, titleToSave); err != nil {
 		s.log.Warn("save task title failed", "session", id, "error", err)
 	}
 }

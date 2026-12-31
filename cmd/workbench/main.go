@@ -71,7 +71,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	mcpConfig, err := mcpserver.ClaudeMCPConfig(exe, cfg.Workbench.Listen, cfg.Workbench.MCPToken)
+	mcpConfig, err := mcpserver.ClaudeMCPConfig(exe, mcpserver.ControlAddr(cfg.Workbench.Listen), cfg.Workbench.MCPToken)
 	if err != nil {
 		return err
 	}

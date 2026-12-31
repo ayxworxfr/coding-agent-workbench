@@ -38,3 +38,17 @@ func TestClaudeMCPConfig(t *testing.T) {
 		t.Fatalf("token leaked outside env: %s", raw)
 	}
 }
+
+func TestControlAddr(t *testing.T) {
+	cases := map[string]string{
+		"":               "127.0.0.1:8090",
+		"127.0.0.1:8090": "127.0.0.1:8090",
+		"0.0.0.0:8090":   "127.0.0.1:8090",
+		"[::]:8090":      "127.0.0.1:8090",
+	}
+	for in, want := range cases {
+		if got := ControlAddr(in); got != want {
+			t.Fatalf("ControlAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

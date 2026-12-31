@@ -179,9 +179,6 @@ func (s *Service) launchPrompt(ctx context.Context, sess *sessionState, job prom
 		domain.Outbound{Title: initialTitle, Tone: initialTone, Text: progressText, Markdown: true})
 	if err != nil {
 		s.finishRun(ctx, sess, run, "error", "发送消息失败: "+err.Error())
-		if job.origin == promptFromAgent {
-			return fmt.Errorf("%w: %v", ErrTaskUnreachable, err)
-		}
 		return err
 	}
 	sess.mu.Lock()
@@ -268,7 +265,7 @@ func (s *Service) compactingPrompt(ctx context.Context, in domain.Inbound, origi
 		s.log.Info("send-file retry skipped: session compacting", "session", sessionID)
 		return nil
 	case promptFromAgent:
-		s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
+		s.send(ctx, in, agentSourceMarker+" 正在压缩上下文，请稍候再发送。")
 		return ErrTaskCompacting
 	default:
 		s.send(ctx, in, "正在压缩上下文，请稍候再发送。")

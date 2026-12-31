@@ -93,3 +93,18 @@ func TestHTTPClientArchiveAndStop(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPClientTrimsTrailingNewline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("{\"tasks\":[]}\n"))
+	}))
+	defer srv.Close()
+	c := NewHTTPClient(srv.URL, "tok", srv.Client())
+	raw, err := c.ListTasks(context.Background(), ListArgs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `{"tasks":[]}` {
+		t.Fatalf("raw = %q", raw)
+	}
+}

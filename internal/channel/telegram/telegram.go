@@ -21,6 +21,8 @@ type Bot struct {
 	token string
 	log   *slog.Logger
 
+	pollRetryDelay time.Duration
+
 	mu  sync.RWMutex
 	api *tgbotapi.BotAPI
 }
@@ -36,7 +38,7 @@ func New(token string, log *slog.Logger) (*Bot, error) {
 	// The SDK embeds the token in request URLs, so its default error logger can
 	// leak it. Route both SDK logs and returned errors through redaction.
 	_ = tgbotapi.SetLogger(sdkLogger{log: log, secret: token})
-	return &Bot{token: token, log: log}, nil
+	return &Bot{token: token, log: log, pollRetryDelay: 3 * time.Second}, nil
 }
 
 type sdkLogger struct {
@@ -104,20 +106,28 @@ func (b *Bot) connect() (*tgbotapi.BotAPI, error) {
 
 func (b *Bot) poll(ctx context.Context, handler domain.Handler, api *tgbotapi.BotAPI) error {
 	offset := 0
+	retryDelay := b.pollRetryDelay
+	if retryDelay <= 0 {
+		retryDelay = 3 * time.Second
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		resp, err := api.MakeRequest("getUpdates", tgbotapi.Params{
-			"offset":  strconv.Itoa(offset),
-			"timeout": "10",
-		})
+		resp, err := b.getUpdates(ctx, api, offset)
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			b.log.Warn("telegram poll failed; retrying", "error", b.wrapError(err))
+			if !sleepContext(ctx, retryDelay) {
+				return ctx.Err()
+			}
+			continue
 		}
 		var rawUpdates []rawUpdate
 		if err := json.Unmarshal(resp.Result, &rawUpdates); err != nil {
-			return fmt.Errorf("decode telegram updates: %w", err)
+			return b.wrapError(fmt.Errorf("decode telegram updates: %w", err))
 		}
 		for _, raw := range rawUpdates {
 			if raw.UpdateID >= offset {
@@ -132,6 +142,30 @@ func (b *Bot) poll(ctx context.Context, handler domain.Handler, api *tgbotapi.Bo
 				b.log.Warn("telegram event failed", "error", err)
 			}
 		}
+	}
+}
+
+// getUpdates runs the blocking long poll in a goroutine so context
+// cancellation can interrupt shutdown even though MakeRequest has no context
+// parameter.
+func (b *Bot) getUpdates(ctx context.Context, api *tgbotapi.BotAPI, offset int) (*tgbotapi.APIResponse, error) {
+	type result struct {
+		resp *tgbotapi.APIResponse
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		resp, err := api.MakeRequest("getUpdates", tgbotapi.Params{
+			"offset":  strconv.Itoa(offset),
+			"timeout": "10",
+		})
+		ch <- result{resp: resp, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-ch:
+		return r.resp, r.err
 	}
 }
 

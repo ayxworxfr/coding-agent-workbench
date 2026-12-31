@@ -3,12 +3,14 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,5 +107,75 @@ func TestSendUsesMessageThreadID(t *testing.T) {
 	}
 	if gotThread != "42" {
 		t.Fatalf("message_thread_id = %q", gotThread)
+	}
+}
+
+func TestPollRetriesTransientErrorAndRedactsToken(t *testing.T) {
+	token := "123:secret-token"
+	var (
+		mu          sync.Mutex
+		updatesDone int
+		got         domain.Inbound
+		logBuf      strings.Builder
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			_, _ = io.WriteString(w, `{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"t","username":"bot"}}`)
+		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
+			mu.Lock()
+			updatesDone++
+			call := updatesDone
+			mu.Unlock()
+			if call == 1 {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("server does not support hijacking")
+					return
+				}
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			_, _ = io.WriteString(w, `{"ok":true,"result":[{"update_id":5,"message":{"message_id":1,"message_thread_id":42,"from":{"id":123},"chat":{"id":-1001},"text":"hi","date":0}}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	api, err := tgbotapi.NewBotAPIWithClient(token, server.URL+"/bot%s/%s", &http.Client{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := New(token, slog.New(slog.NewTextHandler(&logBuf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot.pollRetryDelay = 10 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handler := telegramTestHandler(func(_ context.Context, in domain.Inbound) error {
+		mu.Lock()
+		got = in
+		mu.Unlock()
+		cancel()
+		return nil
+	})
+	err = bot.poll(ctx, handler, api)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("poll err = %v, want context.Canceled", err)
+	}
+	if strings.Contains(logBuf.String(), token) {
+		t.Fatalf("poll log leaked token: %s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "telegram poll failed") {
+		t.Fatalf("poll did not log retry: %s", logBuf.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got.ThreadID != "42" || got.ChatID != "-1001" {
+		t.Fatalf("inbound after retry = %+v", got)
 	}
 }

@@ -57,7 +57,7 @@ func TestSendToTaskQueuesWhenBusy(t *testing.T) {
 }
 
 func TestSendToTaskQueueFull(t *testing.T) {
-	svc, fa, _, ctx := newTestService(t)
+	svc, fa, fc, ctx := newTestService(t)
 	if err := svc.Handle(ctx, inbound("first")); err != nil {
 		t.Fatal(err)
 	}
@@ -76,10 +76,13 @@ func TestSendToTaskQueueFull(t *testing.T) {
 	if prompts := fakePrompts(fa); len(prompts) != 1 {
 		t.Fatalf("prompts = %v", prompts)
 	}
+	if !hasTextContaining(fakeSentTexts(fc), agentSourceMarker) {
+		t.Fatalf("queue-full notice not tagged: %v", fakeSentTexts(fc))
+	}
 }
 
 func TestSendToTaskCompacting(t *testing.T) {
-	svc, fa, _, ctx := newTestService(t)
+	svc, fa, fc, ctx := newTestService(t)
 	target := testTask(t, svc, ctx, "chat_ai_compacting")
 	target.mu.Lock()
 	target.compacting = true
@@ -87,6 +90,9 @@ func TestSendToTaskCompacting(t *testing.T) {
 	target.mu.Unlock()
 	if _, err := svc.SendToTask(ctx, taskIDFor(target.row.ID), "hi"); !errors.Is(err, ErrTaskCompacting) {
 		t.Fatalf("err = %v, want ErrTaskCompacting", err)
+	}
+	if !hasTextContaining(fakeSentTexts(fc), agentSourceMarker) {
+		t.Fatalf("compacting notice not tagged: %v", fakeSentTexts(fc))
 	}
 	if queueLen(target) != 0 || len(fakePrompts(fa)) != 0 {
 		t.Fatalf("compacting task changed: queue=%d prompts=%v", queueLen(target), fakePrompts(fa))
@@ -299,5 +305,44 @@ func TestArchiveTaskRejectsBusyAndHidesList(t *testing.T) {
 	queued.mu.Unlock()
 	if _, err := svc.ArchiveTask(ctx, taskIDFor(queued.row.ID)); !errors.Is(err, ErrTaskBusy) {
 		t.Fatalf("archive queued err = %v", err)
+	}
+}
+
+func TestSendToTaskTransientSendFailureNotUnreachable(t *testing.T) {
+	svc, _, fc, ctx := newTestService(t)
+	target := testTask(t, svc, ctx, "chat_ai_transient")
+	fc.sendErr = errors.New("telegram is not connected yet")
+	if _, err := svc.SendToTask(ctx, taskIDFor(target.row.ID), "hi"); err == nil || errors.Is(err, ErrTaskUnreachable) {
+		t.Fatalf("transient err = %v", err)
+	}
+	list, err := svc.ListTasks(ctx, TaskFilter{State: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, task := range list.Tasks {
+		if task.TaskID == taskIDFor(target.row.ID) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("transient failure hid task: %+v", list.Tasks)
+	}
+	fc.mu.Lock()
+	fc.sendErr = nil
+	fc.mu.Unlock()
+	if _, err := svc.SendToTask(ctx, taskIDFor(target.row.ID), "hi again"); err != nil {
+		t.Fatalf("retry after transient failure: %v", err)
+	}
+}
+
+func TestSendToTaskRejectsWhileArchiving(t *testing.T) {
+	svc, _, _, ctx := newTestService(t)
+	target := testTask(t, svc, ctx, "chat_ai_archiving")
+	target.mu.Lock()
+	target.archiving = true
+	target.mu.Unlock()
+	if _, err := svc.SendToTask(ctx, taskIDFor(target.row.ID), "hi"); !errors.Is(err, ErrTaskArchived) {
+		t.Fatalf("err = %v, want ErrTaskArchived", err)
 	}
 }

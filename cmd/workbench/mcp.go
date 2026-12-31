@@ -15,17 +15,7 @@ import (
 )
 
 func defaultMCPAddr() string {
-	addr := strings.TrimSpace(os.Getenv("WORKBENCH_LISTEN"))
-	if addr == "" {
-		return "127.0.0.1:8090"
-	}
-	if strings.HasPrefix(addr, "0.0.0.0:") {
-		return "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
-	}
-	if strings.HasPrefix(addr, "[::]:") {
-		return "127.0.0.1:" + strings.TrimPrefix(addr, "[::]:")
-	}
-	return addr
+	return mcpserver.ControlAddr(os.Getenv("WORKBENCH_LISTEN"))
 }
 
 func isMCPCommand(args []string) bool {

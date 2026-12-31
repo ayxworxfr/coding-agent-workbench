@@ -292,3 +292,20 @@ func TestTaskIDStableAcrossClear(t *testing.T) {
 		t.Fatalf("detail after clear = %+v", detail)
 	}
 }
+
+func TestSamePromptTitleTouchesSession(t *testing.T) {
+	svc, _, _, ctx, raw := newTaskTestServiceWithDB(t)
+	sess := testTask(t, svc, ctx, "chat_same_title")
+	if _, err := raw.Exec(`UPDATE sessions SET updated_at = ? WHERE id = ?`, time.Now().Add(-48*time.Hour).Unix(), sess.row.ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.notePromptAccepted(ctx, sess, "same prompt")
+	svc.notePromptAccepted(ctx, sess, "same prompt")
+	var updated int64
+	if err := raw.QueryRow(`SELECT updated_at FROM sessions WHERE id = ?`, sess.row.ID).Scan(&updated); err != nil {
+		t.Fatal(err)
+	}
+	if time.Unix(updated, 0).Before(time.Now().Add(-time.Minute)) {
+		t.Fatalf("updated_at not refreshed: %v", time.Unix(updated, 0))
+	}
+}

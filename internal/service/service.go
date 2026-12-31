@@ -78,6 +78,7 @@ type sessionState struct {
 	run         *runState
 	starting    bool
 	stopPending bool
+	archiving   bool
 	// preparing counts prompts downloading files/building jobs before they
 	// either start or enter the queue. Exclusive commands and scheduled
 	// prompts treat it as busy so the workdir cannot change under a job.

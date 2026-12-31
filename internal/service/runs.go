@@ -72,7 +72,11 @@ func (s *Service) promptFailed(ctx context.Context, in domain.Inbound, origin pr
 		}
 		return errors.New(msg)
 	}
-	s.send(ctx, in, msg)
+	notice := msg
+	if origin == promptFromAgent {
+		notice = agentSourceMarker + " " + msg
+	}
+	s.send(ctx, in, notice)
 	if origin == promptFromAgent {
 		if cause != nil {
 			return fmt.Errorf("%s: %w", msg, cause)
@@ -87,8 +91,21 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 	if err != nil {
 		return s.promptFailed(ctx, in, origin, "创建会话失败: "+err.Error(), err)
 	}
+	s.clearUnreachable(sess.row.ID)
 
 	sess.mu.Lock()
+	if sess.archiving {
+		sess.mu.Unlock()
+		if origin == promptFromAgent {
+			return ErrTaskArchived
+		}
+		s.send(ctx, in, "任务正在归档，请稍后再试。")
+		return nil
+	}
+	if origin == promptFromAgent && sess.row.ArchivedAt != nil {
+		sess.mu.Unlock()
+		return ErrTaskArchived
+	}
 	if sess.isCompacting() {
 		sessionID := sess.row.ID
 		sess.mu.Unlock()
@@ -138,7 +155,11 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 	if sess.queue.len() >= maxQueuedPrompts {
 		sess.mu.Unlock()
 		s.pumpQueue(s.serviceContext(), sess)
-		s.send(ctx, in, queueFullNotice())
+		notice := queueFullNotice()
+		if origin == promptFromAgent {
+			notice = agentSourceMarker + " " + notice
+		}
+		s.send(ctx, in, notice)
 		if origin == promptFromAgent {
 			return ErrTaskQueueFull
 		}
