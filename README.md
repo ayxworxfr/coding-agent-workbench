@@ -68,6 +68,17 @@ curl -s http://127.0.0.1:8090/readyz
 
 回复标题显示模型、上下文占用和会话累计花费；页脚显示上下文 token、缓存命中率、本轮花费和用时。未知指标自动省略，免费模型显示“免费”。例如标题 `✅ DeepSeek Flash · 2% · 会话 $0.024`，页脚 `上下文 19K/1M · 缓存 88% · 本轮 $0.001 · 用时 1m23s`。上下文占用取最近一次模型 API 调用的 token 数；Claude Code 接入不认识的模型时，成本默认按 Claude Code 的估算单价显示，可配置 `CLAUDE_MODEL_PRICING` 按真实单价重算。
 
+### 跨会话任务调度
+
+workbench 通过 MCP 暴露任务控制面，任意会话里的内核都能调用 `list_tasks`、`task_detail`、`send_to_task`、`stop_task`、`archive_task`：
+
+- 任务粒度沿用现有会话：`platform + user + chat + thread`；Telegram forum topic 会作为独立任务并回复到同一 topic。`task_id` 是稳定的会话 ID，`/clear` 不改变任务身份。
+- `list_tasks` 默认只返回活跃或 24 小时内有活动的任务；支持 `state=active|all`、`query`（标题子串）、`limit`（最大 50）、`include_archived`；运行中且 5 分钟无活动标记 `stalled`。列表按“等审批/表单 > 失败 > stalled > 运行中 > 静默”排序，返回体积上限 4 KB。
+- 任何工具返回都不含助手正文；`task_detail` 只返回最近 3 条工具调用（名称、单行输入、状态）和最新一条工具输出的尾部 300 字。
+- `send_to_task` 复用普通消息的提交路径：忙则入队（上限 20 条），没有 steer/插队；队列满、压缩中、已归档、聊天不可达返回明确错误。目标聊天中的进度、排队回执和最终结果会带 `【AI 转达】` 来源标记。
+- `stop_task` 复用现有停止路径，内核未确认中止即失败；`archive_task` 拒绝有活动任务或队列的任务，归档任务不出现在默认列表（不删除数据）。
+- 控制面只监听 loopback 的 `/api/v1/tasks*`，需要 `Authorization: Bearer <WORKBENCH_MCP_TOKEN>`。`workbench mcp-serve` 是同一二进制的 stdio MCP 子命令，只做协议转换，日志写 stderr。Claude Code 自动通过 `--mcp-config` 注入；OpenCode 使用 `workspace/opencode.json` 中的 MCP 配置（修改后重启 opencode）。
+
 ### 文件收发
 
 - **飞书**：支持文件、图片、音频、视频。可以私聊直接发文件，也可以把文件和文字一起发送，或者先发文件再引用（回复）该文件并 @ 机器人。
@@ -124,6 +135,7 @@ curl -s http://127.0.0.1:8090/readyz
 | `WORKBENCH_MAX_FILE_BYTES` | 单个上传/发送文件上限（字节），默认 `20971520`（20 MiB） |
 | `WORKBENCH_RETENTION_DAYS` | 旧任务、审批和事件去重记录保留天数，默认 `30`；`0` 关闭清理 |
 | `WORKBENCH_SCHEDULES` | 可选，内置定时任务 JSON 文件路径；不依赖 OpenCode |
+| `WORKBENCH_MCP_TOKEN` | 可选，跨会话任务控制面 Bearer token；未设置时 workbench 生成本次进程临时 token（OpenCode 需显式配置） |
 | `WORKBENCH_AGENT` | 执行内核：`claudecode`（默认）或 `opencode` |
 | `AGENT_STARTUP_TIMEOUT` | 等待内核就绪超时，默认 `60s`；未设置时回退 `OPENCODE_STARTUP_TIMEOUT` |
 | `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书企业自建应用 |

@@ -58,7 +58,8 @@ flowchart LR
 ```
 
 - `cmd/workbench/main.go` — config, logging, store, agent factory, channels,
-  HTTP server, signal handling.
+  HTTP server, signal handling; `mcp-serve` subcommand (`mcp.go`) runs the
+  stdio MCP front-end without loading config or database.
 - `internal/domain` — `Inbound` (with lazy `InboundFile`), structured `Outbound`
   (`Title`/`Tone`/`Text`/`Tools`/`Footer`/`Approval`/`Form`/`Files`), `Channel`,
   `Handler`. Channels depend on this, not on each other.
@@ -74,11 +75,19 @@ flowchart LR
   polling, Markdown→HTML (`format.go`), table rendering (`table.go`), inline
   approval/form keyboards, `editMessageText`. SDK logs/errors are redacted.
   `files.go` extracts attachments (including `ReplyToMessage`) with lazy
-  `getFile` downloads and sends photos/documents.
+  `getFile` downloads and sends photos/documents. Forum topics: raw
+  `getUpdates` decoding preserves `message_thread_id` (inbound messages and
+  callbacks), and outbound messages/files use raw `sendMessage`/`sendPhoto`/
+  `sendDocument` requests with `message_thread_id` because the pinned SDK
+  predates topics.
 - `internal/service` — sessions, one active run per session, in-memory prompt
   queue and steer state, event normalization, throttled updates,
-  approvals/forms, commands, files. Imports only `internal/agent`, never a
-  concrete adapter.
+  approvals/forms, commands, files, and cross-task control (`tasks.go`).
+  Imports only `internal/agent`, never a concrete adapter.
+- `internal/mcpserver` — stdio JSON-RPC MCP front-end (`Run`, `NewHTTPClient`,
+  `ClaudeMCPConfig`): five tools, 4 KB response budget, bearer-authenticated
+  HTTP calls to the control plane; logs go to stderr and never contain message
+  text or tokens.
 - `internal/scheduler` — built-in cron scheduler configured by
   `WORKBENCH_SCHEDULES`; independent of the agent backend. Supports shell
   actions and prompt actions routed through `Service.RunScheduledPrompt` (the
@@ -106,7 +115,8 @@ flowchart LR
 - `internal/store` — pure-Go SQLite (`modernc.org/sqlite`), embedded schema;
   `sessions.backend` records which adapter owns `kernel_session_id`.
 - `internal/httpapi` — `/healthz`, `/readyz` (includes `backend`),
-  `/api/v1/sessions`, `/api/v1/providers`; spec in `api/openapi.yaml`.
+  `/api/v1/sessions`, `/api/v1/providers`, and token-protected
+  `/api/v1/tasks` control endpoints; spec in `api/openapi.yaml`.
 
 ## Agent port and backend selection
 
@@ -215,6 +225,10 @@ Pinned kernel: `v2.4.4`. Startup probes generation (`GET /api/info`, then
   `{type:"api",key}`.
 - Forms are 2.x-only: `ReplyForm` returns `ErrFormUnsupported`; service cancels
   instead of blocking.
+- MCP: project-level `workspace/opencode.json` registers the local
+  `workbench mcp-serve` server under `mcp.servers.workbench`, with
+  `WORKBENCH_MCP_TOKEN` passed through the shared environment file. Restart
+  `opencode serve` after changing that config.
 
 If the OpenCode shape changes, update `normalize.go`, `client.go`, adapter tests
 and this contract together. Never retry prompt 4xx; surface the error. Never
@@ -232,7 +246,8 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
 - Prompt: `claude --print --input-format stream-json --output-format
   stream-json --verbose --include-partial-messages
   --permission-prompt-tool=stdio [--model M] [--permission-mode P]
-  [--allowedTools a,b] [--disallowedTools c,d]`. The task is one stream-json
+  [--allowedTools a,b] [--disallowedTools c,d] [--mcp-config JSON]`. The task
+  is one stream-json
   user line on stdin (`{"type":"user","message":{"role":"user","content":
   [{"type":"text","text":...}]},"parent_tool_use_id":null}`); stdin stays open
   for `control_response` frames and additional steered user frames (each with
@@ -385,7 +400,37 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   clears the gate after a short grace following the result event or a hard
   timeout. `/clear` aliases `/new`.
 - Sessions are unique on `(platform,user_id,chat_id,thread_id)`; `thread_id` is
-  `''` not NULL. Telegram topics are not wired.
+  `''` not NULL. Telegram forum topics set `ThreadID` from `message_thread_id`
+  and reply in the same topic; a chat/topic is one task.
+- Cross-task scheduling: `sessions.title` is the latest accepted prompt's
+  one-line summary (60 runes); `sessions.archived_at` hides a task without
+  deleting it. `task_id` is the decimal `sessions.id` and survives `/clear`
+  (kernel reset). `list_tasks` returns only active tasks or tasks active within
+  24h by default; filters `state=active|all`, `query` (title substring),
+  `limit` (default 20, max 50), `include_archived`; order is waiting approval/
+  form > error/timeout > stalled > running > silent; `stalled` is a running task
+  with no activity for 5 minutes. `last_activity_at` is in-memory only (nil
+  after restart); `waiting_approval` includes pending approvals and forms.
+  `unreachable` is an in-memory set populated by failed `send_to_task` chat
+  sends; unreachable/archived tasks are hidden from default lists and rejected
+  by `send_to_task`. No tool response may contain assistant prose; `task_detail`
+  exposes at most the last 3 tool calls (name + one-line input + status) and the
+  latest tool output tail (300 runes); all task tool JSON is capped at 4 KB.
+- `send_to_task` reuses `startPrompt` with `promptFromAgent`: busy tasks enqueue
+  through the existing FIFO (cap 20), never steer; queue-full (`409 queue_full`),
+  compacting (`503 compacting`), archived, and unreachable tasks return errors.
+  AI-originated progress/queue/final messages carry `【AI 转达】`. `stop_task`
+  reuses `stopSessionResult`; an unconfirmed kernel abort is
+  `ErrTaskStopUnconfirmed` and leaves run/queue intact. `archive_task` rejects
+  active/starting/preparing/compacting/queued tasks and is idempotent.
+- MCP tools are `list_tasks`, `task_detail`, `send_to_task`, `stop_task`,
+  `archive_task` over `workbench mcp-serve` (stdio JSON-RPC only; no database or
+  config load; logs on stderr). Control endpoints require
+  `Authorization: Bearer <WORKBENCH_MCP_TOKEN>`; token values never appear in
+  logs/config files. Claude Code receives `--mcp-config` generated from
+  `ClaudeMCPConfig`; OpenCode uses the `mcp.servers.workbench` entry in
+  `workspace/opencode.json` with `{env:WORKBENCH_MCP_TOKEN}`. Normal tests never
+  require network, real kernels, or bot tokens.
 - `store.Prune` deletes runs/approvals/processed_events older than
   `WORKBENCH_RETENTION_DAYS` (default 30, `0` disables), then runs
   `PRAGMA wal_checkpoint(TRUNCATE)`. `main` prunes at startup and hourly.
@@ -526,8 +571,12 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   only after confirmed abort, commands rejected with queue, scheduler busy,
   steer injection, unsupported/no-active fallback, idle steer, idle-vs-steer
   race deferral, grace timeout, compacting rejection, and stop overriding an
-  in-flight steer. `integration_test.go`: opt-in `OPENCODE_E2E=1` /
-  `CLAUDE_E2E=1` real-model tests (two turns, resume, usage, Write tool).
+  in-flight steer. `tasks_test.go`/`task_control_test.go`: task list filtering/
+  ordering, stalled/approval/form state, task detail without assistant prose,
+  4 KB budget, `send_to_task` queue reuse/provenance/unreachable, `stop_task`
+  confirmation semantics, archive rules. `integration_test.go`: opt-in
+  `OPENCODE_E2E=1` / `CLAUDE_E2E=1` real-model tests (two turns, resume, usage,
+  Write tool).
 - `internal/agent/opencode` (`httptest`): positive/legacy permission events,
   text/tool/idle, per-block text identity, usage/step/message.updated,
   compaction lifecycle, compact path and required `{}` body, steer
@@ -544,18 +593,24 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   needed. Service tests cover tool-row reuse for approvals and CallID forms.
 - `internal/config`: `WORKBENCH_AGENT`, Claude settings, permission
   normalization, `CLAUDE_MODEL_PRICING` parsing/validation, startup timeout
-  fallback. `internal/store`: pruning, backend-scoped `ResetRunningRuns`.
-  `internal/render`: labels, icons, JSON argument summaries.
+  fallback, `WORKBENCH_MCP_TOKEN`/`GenerateToken`, workspace OpenCode config.
+  `internal/store`: pruning, backend-scoped `ResetRunningRuns`, title/archive/
+  latest-run queries. `internal/render`: labels, icons, JSON argument summaries.
   `internal/scheduler`: cron parsing/timezone matching, task validation,
   shell/prompt execution, busy retry/skipped state, catch-up and state
   persistence.
+- `internal/httpapi`: bearer auth, task list/detail/prompt/stop/archive
+  endpoint status codes, config token. `internal/mcpserver`: JSON-RPC
+  initialize/tools list/call, argument validation, 4 KB budget, stderr-only
+  logging without message text, HTTP client auth/error mapping, Claude MCP
+  config generation.
 - `internal/channel/feishu`: cards, `adaptMarkdown`, approval/form layout and
   callbacks (including callback card response), file/image/post extraction,
   lazy resource download, quoted-file resolution, upload/send via `httptest`.
 - `internal/channel/telegram`: callback data, keyboards, Markdown→HTML
   (headings/rules/fences/links/tables), UTF-16 chunking with balanced tags,
   streaming tail, token redaction, attachment extraction/captions (including
-  `ReplyToMessage`), fake Bot API upload.
+  `ReplyToMessage`), fake Bot API upload, message_thread_id inbound/outbound.
 - Run `go test -race ./...` after concurrency changes. Normal tests must not
   need network, bot token, OpenCode or real Claude. If OpenCode endpoints/events
   change, update adapter code, tests and contract together; same for Claude Code
@@ -610,6 +665,12 @@ changes. Claude Code reads `.claude/skills` and user-level `~/.claude/skills`, o
   with `WORKBENCH_AGENT=opencode`. OpenCode service needs
   `OPENCODE_SERVER_PASSWORD`; workbench reads `OPENCODE_PASSWORD` or
   `OPENCODE_SERVER_PASSWORD`.
+- Cross-task control needs `WORKBENCH_MCP_TOKEN` in the shared env file for
+  OpenCode (`workspace/opencode.json` uses `{env:WORKBENCH_MCP_TOKEN}`); restart
+  both workbench and opencode after rotating it. Claude Code gets its
+  `--mcp-config` generated at startup, so an unset token still works for Claude
+  with an ephemeral per-process token. `workbench mcp-serve` must keep stdout
+  clean for JSON-RPC (logs on stderr).
 - Feishu card updates require interactive card messages; every reply is Card
   2.0 so `PATCH` works.
 - Feishu permissions: receiving events needs `im:message.p2p_msg` (single) or
