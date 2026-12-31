@@ -120,6 +120,9 @@ type runState struct {
 	final       bool
 	finalSent   bool
 	sawActivity bool
+	// autoRetry marks the follow-up turn started after a send_file path
+	// failure; it must not trigger another retry if it fails again.
+	autoRetry bool
 
 	// Cost baseline captured when the run starts; the run cost is the session
 	// total minus this baseline.

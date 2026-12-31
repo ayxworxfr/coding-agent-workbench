@@ -54,6 +54,7 @@ func TestPromptSavesInboundFiles(t *testing.T) {
 	for _, want := range []string{
 		"看看这个", "[用户上传的文件]", "报告 final.txt",
 		filepath.Join(workdir, ".workbench", "uploads"), "[[send_file:",
+		"当前工作目录：" + workdir,
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q: %s", want, prompt)
@@ -261,6 +262,64 @@ func TestAgentCannotSendFileOutsideWorkdir(t *testing.T) {
 			t.Fatalf("file outside workdir was sent: %+v", msg.Files)
 		}
 	}
+}
+
+func TestSendFileFailureTellsAgentAndRetriesOnce(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	workdir := svc.cfg.Workbench.Workdir
+	if err := svc.Handle(ctx, inbound("发文件")); err != nil {
+		t.Fatal(err)
+	}
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: agent.EventTextDelta, SessionID: "ses_1",
+		Delta: "报告好了\n[[send_file:wrong/report.txt]]",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
+
+	// The first delivery failure starts one follow-up turn that explains the
+	// failure to the agent and includes the real workdir.
+	waitUntil(t, func() bool {
+		fa.mu.Lock()
+		defer fa.mu.Unlock()
+		return len(fa.prompts) >= 2
+	})
+	fa.mu.Lock()
+	retryPrompt := fa.prompts[1]
+	fa.mu.Unlock()
+	for _, want := range []string{
+		"文件发送失败", "wrong/report.txt", "文件不存在",
+		"当前工作目录：" + workdir, "[[send_file:",
+	} {
+		if !strings.Contains(retryPrompt, want) {
+			t.Fatalf("retry prompt missing %q: %s", want, retryPrompt)
+		}
+	}
+
+	// A second bad path from the retry turn is reported to the user but does
+	// not start another automatic retry.
+	svc.handleAgentEvent(ctx, agent.Event{
+		Type: agent.EventTextDelta, SessionID: "ses_1",
+		Delta: "[[send_file:still/wrong.txt]]",
+	})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
+	waitUntil(t, func() bool {
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		notices := 0
+		for _, msg := range fc.sent {
+			if strings.Contains(msg.Text, "无法发送文件") {
+				notices++
+			}
+		}
+		return notices >= 2
+	})
+	time.Sleep(100 * time.Millisecond)
+	fa.mu.Lock()
+	if len(fa.prompts) != 2 {
+		fa.mu.Unlock()
+		t.Fatalf("retry chain did not stop: %d prompts", len(fa.prompts))
+	}
+	fa.mu.Unlock()
 }
 
 func TestResolveOutgoingFileRejectsSymlinkEscape(t *testing.T) {

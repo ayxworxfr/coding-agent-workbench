@@ -448,7 +448,11 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   final successful text, strip directives from display text, max 10 files/run,
   resolve relative paths against session workdir, reject symlink escapes outside
   workdir and empty/oversized files, report failures as warning message.
-  File-only outbounds skip text/card message.
+  Prompts include the current workdir with the send_file hint. After a
+  path-resolution failure, the service starts one follow-up agent turn with the
+  error, attempted path and workdir so the agent can correct the directive; the
+  retry turn never retries again, and channel/upload errors are user-notified
+  only. File-only outbounds skip text/card message.
 - Feishu sends images via `im/v1/images` when ≤10 MiB (fallback file upload);
   others via `im/v1/files`. Telegram sends jpg/png/webp ≤10 MiB as photos
   (fallback document); others as documents.

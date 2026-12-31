@@ -38,6 +38,10 @@ func (s *Service) RunScheduledPrompt(ctx context.Context, platform, userID, chat
 }
 
 func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text string) error {
+	return s.startPrompt(ctx, in, text, false)
+}
+
+func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text string, autoRetry bool) error {
 	sess, err := s.sessionFor(ctx, in)
 	if err != nil {
 		s.send(ctx, in, "创建会话失败: "+err.Error())
@@ -46,13 +50,23 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 
 	sess.mu.Lock()
 	if sess.run != nil || sess.starting {
+		busySession := sess.row.ID
 		sess.mu.Unlock()
-		s.send(ctx, in, "上一轮还在执行。先发送 /stop，或等待完成。")
+		if !autoRetry {
+			s.send(ctx, in, "上一轮还在执行。先发送 /stop，或等待完成。")
+		} else {
+			s.log.Info("send-file retry skipped: session busy", "session", busySession)
+		}
 		return nil
 	}
 	if sess.isCompacting() {
+		busySession := sess.row.ID
 		sess.mu.Unlock()
-		s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
+		if !autoRetry {
+			s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
+		} else {
+			s.log.Info("send-file retry skipped: session compacting", "session", busySession)
+		}
 		return nil
 	}
 	sess.starting = true
@@ -71,8 +85,11 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 		s.send(ctx, in, "接收文件失败: "+err.Error())
 		return nil
 	}
-	promptText := buildPromptText(text, savedFiles)
+	promptText := buildPromptText(workdir, text, savedFiles)
 	titleText := text
+	if autoRetry {
+		titleText = "文件发送重试"
+	}
 	if strings.TrimSpace(titleText) == "" && len(savedFiles) > 0 {
 		titleText = "查看文件 " + savedFiles[0].Name
 	}
@@ -100,6 +117,7 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 		started:   time.Now(),
 		dirty:     true,
 		done:      make(chan struct{}),
+		autoRetry: autoRetry,
 	}
 	if err := s.store.CreateRun(ctx, store.Run{
 		ID:        run.id,
@@ -121,8 +139,12 @@ func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text stri
 		s.finishRun(ctx, sess, run, "error", err.Error())
 		return err
 	}
+	progressText := "已收到，正在处理…"
+	if autoRetry {
+		progressText = "文件路径有误，正在自动修正…"
+	}
 	ref, err := ch.Send(ctx, domain.ChatRef{Platform: in.Platform, ChatID: in.ChatID, ThreadID: in.ThreadID},
-		domain.Outbound{Title: initialTitle, Tone: initialTone, Text: "已收到，正在处理…", Markdown: true})
+		domain.Outbound{Title: initialTitle, Tone: initialTone, Text: progressText, Markdown: true})
 	if err != nil {
 		s.finishRun(ctx, sess, run, "error", "发送消息失败: "+err.Error())
 		return err
@@ -290,7 +312,7 @@ func (s *Service) finishRun(ctx context.Context, sess *sessionState, run *runSta
 	s.cleanupForms(run)
 	s.logRun(run, "run.finished", "status", status)
 	if len(paths) > 0 && status == "done" {
-		go s.sendRunFiles(context.WithoutCancel(ctx), row, paths)
+		go s.sendRunFiles(context.WithoutCancel(ctx), row, paths, !run.autoRetry)
 	}
 }
 

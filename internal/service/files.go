@@ -26,7 +26,7 @@ const (
 	maxInboundFiles     = 10
 	maxOutgoingFiles    = 10
 	uploadSubdir        = ".workbench/uploads"
-	sendFileHint        = "如需把工作目录内的文件发送给用户，请单独一行输出 [[send_file:文件路径]]（每行一个文件，路径可相对于工作目录或为绝对路径，不要放在代码块中）。"
+	sendFileHint        = "如需把工作目录内的文件发送给用户，请单独一行输出 [[send_file:文件路径]]（每行一个文件，路径可相对于工作目录或为绝对路径，不要放在代码块中）。发送前请确认路径真实存在且在工作目录内。"
 )
 
 var sendFileDirectiveRe = regexp.MustCompile(`\[\[\s*send_file\s*:\s*([^\]\r\n]+)\]\]`)
@@ -47,7 +47,7 @@ func (s *Service) maxFileBytes() int64 {
 // buildPromptText combines the user's text with the paths of uploaded files
 // and the file-send instruction. The instruction is repeated on every prompt
 // because Claude Code and OpenCode both need it in their per-turn context.
-func buildPromptText(text string, files []savedFile) string {
+func buildPromptText(workdir, text string, files []savedFile) string {
 	text = strings.TrimSpace(text)
 	if text == "" && len(files) > 0 {
 		text = "请查看我上传的文件。"
@@ -62,6 +62,9 @@ func buildPromptText(text string, files []savedFile) string {
 	}
 	b.WriteString("\n\n[文件发送]\n")
 	b.WriteString(sendFileHint)
+	if wd := strings.TrimSpace(workdir); wd != "" {
+		b.WriteString("\n当前工作目录：" + wd)
+	}
 	return strings.TrimSpace(b.String())
 }
 
@@ -336,10 +339,18 @@ func (s *Service) resolveOutgoingFile(workdir, raw string) (domain.FileAttachmen
 	}, nil
 }
 
+type sendFileFailure struct {
+	Path string
+	Err  string
+}
+
 // sendRunFiles delivers files requested by the agent through the same channel
 // as the run. Files outside the workdir, oversized files, and unreadable paths
 // are reported back to the user instead of failing the run silently.
-func (s *Service) sendRunFiles(ctx context.Context, row store.Session, paths []string) {
+// allowRetry lets the agent see path-resolution failures and correct them with
+// one follow-up turn; upload/channel errors are not retried because the path is
+// not the problem.
+func (s *Service) sendRunFiles(ctx context.Context, row store.Session, paths []string, allowRetry bool) {
 	ch := s.channels[domain.Platform(row.Platform)]
 	if ch == nil {
 		return
@@ -353,6 +364,7 @@ func (s *Service) sendRunFiles(ctx context.Context, row store.Session, paths []s
 		s.sendFileNotice(ctx, ch, chat, fmt.Sprintf("一次最多发送 %d 个文件，多余文件已忽略。", maxOutgoingFiles))
 		paths = paths[:maxOutgoingFiles]
 	}
+	var failures []sendFileFailure
 	for _, raw := range paths {
 		if ctx.Err() != nil {
 			return
@@ -360,6 +372,7 @@ func (s *Service) sendRunFiles(ctx context.Context, row store.Session, paths []s
 		file, err := s.resolveOutgoingFile(row.Workdir, raw)
 		if err != nil {
 			s.log.Warn("outgoing file rejected", "session", row.ID, "error", err)
+			failures = append(failures, sendFileFailure{Path: raw, Err: err.Error()})
 			s.sendFileNotice(ctx, ch, chat, fmt.Sprintf("无法发送文件 %s：%s", oneLine(raw, 120), err.Error()))
 			continue
 		}
@@ -372,6 +385,37 @@ func (s *Service) sendRunFiles(ctx context.Context, row store.Session, paths []s
 			continue
 		}
 		s.log.Info("file sent", "session", row.ID, "size", len(file.Data))
+	}
+	if allowRetry && len(failures) > 0 {
+		s.retrySendFiles(ctx, row, failures)
+	}
+}
+
+func buildSendFileFailurePrompt(workdir string, failures []sendFileFailure) string {
+	var b strings.Builder
+	b.WriteString("[文件发送失败]\n你上一轮回复里要求发送的文件没有发出去：\n")
+	for _, f := range failures {
+		fmt.Fprintf(&b, "- %s：%s\n", oneLine(f.Path, 200), oneLine(f.Err, 160))
+	}
+	fmt.Fprintf(&b, "当前工作目录：%s\n", workdir)
+	b.WriteString("请检查文件的实际路径（可以先用工具确认文件是否存在），然后重新在回复中单独一行输出 [[send_file:正确路径]]；已经发送成功的文件不要重复发送。如果文件确实不存在，请简短告诉用户。")
+	return b.String()
+}
+
+// retrySendFiles starts one follow-up turn so the agent knows its send_file
+// paths were rejected and can correct them. It is skipped silently when the
+// session is busy or compacting; the user still receives the failure notice.
+func (s *Service) retrySendFiles(ctx context.Context, row store.Session, failures []sendFileFailure) {
+	prompt := buildSendFileFailurePrompt(row.Workdir, failures)
+	in := domain.Inbound{
+		Kind:     domain.InboundMessage,
+		Platform: domain.Platform(row.Platform),
+		UserID:   row.UserID,
+		ChatID:   row.ChatID,
+		ThreadID: row.ThreadID,
+	}
+	if err := s.startPrompt(ctx, in, prompt, true); err != nil {
+		s.log.Warn("send-file retry failed", "session", row.ID, "error", err)
 	}
 }
 
