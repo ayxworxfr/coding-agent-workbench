@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -148,46 +147,65 @@ func TestResetRunningRunsOnlyMatchesBackend(t *testing.T) {
 	}
 }
 
-func TestOpenMigratesBackendColumn(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.db")
-	db, err := sql.Open("sqlite", path)
+func TestPruneRemovesOldRowsAndCheckpointsWAL(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	sess, err := st.GetOrCreateSession(ctx, "feishu", "ou_1", "chat_1", "", "/work")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(`
-		CREATE TABLE sessions (
-			id                INTEGER PRIMARY KEY AUTOINCREMENT,
-			platform          TEXT    NOT NULL,
-			user_id           TEXT    NOT NULL,
-			chat_id           TEXT    NOT NULL,
-			thread_id         TEXT    NOT NULL DEFAULT '',
-			kernel_session_id TEXT    NOT NULL DEFAULT '',
-			workdir           TEXT    NOT NULL DEFAULT '',
-			created_at        INTEGER NOT NULL,
-			updated_at        INTEGER NOT NULL,
-			UNIQUE (platform, user_id, chat_id, thread_id)
-		);
-		INSERT INTO sessions (platform, user_id, chat_id, thread_id, kernel_session_id, workdir, created_at, updated_at)
-		VALUES ('feishu', 'ou_1', 'chat_1', '', 'ses_old', '/work', 1, 1);
-	`)
-	if err != nil {
-		t.Fatal(err)
+	old := time.Now().AddDate(0, 0, -40)
+	recent := time.Now()
+	for _, run := range []Run{
+		{ID: "old-run", SessionID: sess.ID, Status: "done", StartedAt: old},
+		{ID: "new-run", SessionID: sess.ID, Status: "done", StartedAt: recent},
+	} {
+		if err := st.CreateRun(ctx, run); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := db.Close(); err != nil {
+	for _, approval := range []Approval{
+		{ID: "old-ap", RunID: "old-run", PermissionID: "p1", Tool: "bash", Status: "approved", CreatedAt: old},
+		{ID: "new-ap", RunID: "new-run", PermissionID: "p2", Tool: "bash", Status: "approved", CreatedAt: recent},
+	} {
+		if err := st.CreateApproval(ctx, approval); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO processed_events (platform, event_id, created_at) VALUES (?, ?, ?), (?, ?, ?)`,
+		"feishu", "old-event", old.Unix(), "feishu", "new-event", recent.Unix()); err != nil {
 		t.Fatal(err)
 	}
 
-	st, err := Open(path)
-	if err != nil {
-		t.Fatalf("open old database: %v", err)
+	if err := st.Prune(ctx, time.Now().AddDate(0, 0, -30)); err != nil {
+		t.Fatalf("prune: %v", err)
 	}
-	defer st.Close()
-	row, err := st.GetOrCreateSession(context.Background(), "feishu", "ou_1", "chat_1", "", "/work")
-	if err != nil {
-		t.Fatal(err)
+	count := func(query string, args ...any) int {
+		t.Helper()
+		var n int
+		if err := st.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	if row.Backend != "opencode" || row.KernelSessionID != "ses_old" {
-		t.Fatalf("migrated row = %+v", row)
+	if got := count(`SELECT COUNT(*) FROM runs WHERE id = 'old-run'`); got != 0 {
+		t.Fatalf("old run survived prune")
+	}
+	if got := count(`SELECT COUNT(*) FROM runs WHERE id = 'new-run'`); got != 1 {
+		t.Fatalf("recent run was pruned")
+	}
+	if got := count(`SELECT COUNT(*) FROM approvals WHERE id = 'old-ap'`); got != 0 {
+		t.Fatalf("old approval survived prune")
+	}
+	if got := count(`SELECT COUNT(*) FROM approvals WHERE id = 'new-ap'`); got != 1 {
+		t.Fatalf("recent approval was pruned")
+	}
+	if got := count(`SELECT COUNT(*) FROM processed_events WHERE event_id = 'old-event'`); got != 0 {
+		t.Fatalf("old processed event survived prune")
+	}
+	if got := count(`SELECT COUNT(*) FROM processed_events WHERE event_id = 'new-event'`); got != 1 {
+		t.Fatalf("recent processed event was pruned")
 	}
 }
 

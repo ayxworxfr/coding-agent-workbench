@@ -84,51 +84,7 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
-	if err := migrate(db); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrate schema: %w", err)
-	}
 	return &Store{db: db}, nil
-}
-
-// migrate adds columns introduced after the initial schema. CREATE TABLE IF
-// NOT EXISTS does not alter an existing table, so upgrades need explicit
-// ALTERs. Existing rows predate the backend column and are OpenCode sessions.
-func migrate(db *sql.DB) error {
-	has, err := hasColumn(db, "sessions", "backend")
-	if err != nil {
-		return err
-	}
-	if has {
-		return nil
-	}
-	_, err = db.Exec(`ALTER TABLE sessions ADD COLUMN backend TEXT NOT NULL DEFAULT 'opencode'`)
-	return err
-}
-
-func hasColumn(db *sql.DB, table, column string) (bool, error) {
-	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var (
-			cid     int
-			name    string
-			typ     string
-			notNull int
-			dflt    sql.NullString
-			pk      int
-		)
-		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
-			return false, err
-		}
-		if name == column {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -197,10 +153,6 @@ func (s *Store) SetSessionBackend(ctx context.Context, id int64, backend string)
 		`UPDATE sessions SET backend = ?, updated_at = ? WHERE id = ?`,
 		backend, time.Now().Unix(), id)
 	return err
-}
-
-func (s *Store) ClearKernelSession(ctx context.Context, id int64) error {
-	return s.SetKernelSession(ctx, id, "")
 }
 
 func (s *Store) SetWorkdir(ctx context.Context, id int64, workdir string) error {
@@ -379,6 +331,40 @@ func (s *Store) SaveScheduledTaskState(ctx context.Context, state ScheduledTaskS
 		state.TaskID, state.LastRunAt.Unix(), state.LastStatus, now)
 	if err != nil {
 		return fmt.Errorf("save scheduled task state: %w", err)
+	}
+	return nil
+}
+
+// Prune deletes old run history, approvals, and processed-event dedupe rows.
+// Approvals have no foreign key to runs, so they are removed by their own
+// timestamp or by belonging to an old run. The WAL is checkpointed afterwards
+// so the database file can actually shrink instead of keeping every page ever
+// written.
+func (s *Store) Prune(ctx context.Context, before time.Time) error {
+	cutoff := before.Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin prune: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM approvals WHERE created_at < ? OR run_id IN (SELECT id FROM runs WHERE started_at < ?)`,
+		cutoff, cutoff); err != nil {
+		return fmt.Errorf("prune approvals: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM runs WHERE started_at < ?`, cutoff); err != nil {
+		return fmt.Errorf("prune runs: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM processed_events WHERE created_at < ?`, cutoff); err != nil {
+		return fmt.Errorf("prune processed events: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit prune: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return fmt.Errorf("checkpoint after prune: %w", err)
 	}
 	return nil
 }

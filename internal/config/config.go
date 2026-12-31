@@ -29,6 +29,7 @@ type Workbench struct {
 	ApprovalTimeout time.Duration
 	RunTimeout      time.Duration
 	MaxFileBytes    int64
+	RetentionDays   int
 	Schedules       string
 }
 
@@ -97,6 +98,10 @@ type ClaudeCode struct {
 // /healthz, which is useful while bringing a host up.
 func Load() (Config, error) {
 	loadDotEnv()
+	retentionDays, err := parseRetentionDays(env("WORKBENCH_RETENTION_DAYS", ""))
+	if err != nil {
+		return Config{}, err
+	}
 	cfg := Config{
 		Workbench: Workbench{
 			Listen:          env("WORKBENCH_LISTEN", "127.0.0.1:8090"),
@@ -108,6 +113,7 @@ func Load() (Config, error) {
 			ApprovalTimeout: envDuration("WORKBENCH_APPROVAL_TIMEOUT", 10*time.Minute),
 			RunTimeout:      envDuration("WORKBENCH_RUN_TIMEOUT", 2*time.Hour),
 			MaxFileBytes:    envInt64("WORKBENCH_MAX_FILE_BYTES", 20<<20),
+			RetentionDays:   retentionDays,
 			Schedules:       env("WORKBENCH_SCHEDULES", ""),
 		},
 		Feishu: Feishu{
@@ -221,14 +227,26 @@ func parseModelPricing(raw string) (map[string]ModelPricing, error) {
 	return pricing, nil
 }
 
+func parseRetentionDays(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 30, nil
+	}
+	days, err := strconv.Atoi(raw)
+	if err != nil || days < 0 {
+		return 0, fmt.Errorf("WORKBENCH_RETENTION_DAYS must be a non-negative integer")
+	}
+	return days, nil
+}
+
 // parseClaudePermissionMode accepts the option names from `claude --help` in
 // any letter case and returns the spelling the CLI expects.
 func parseClaudePermissionMode(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "bypasspermissions":
-		return "bypassPermissions", nil
-	case "acceptedits":
+	case "", "acceptedits":
 		return "acceptEdits", nil
+	case "bypasspermissions":
+		return "bypassPermissions", nil
 	case "auto":
 		return "auto", nil
 	case "manual", "default":

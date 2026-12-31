@@ -15,6 +15,18 @@ import (
 	"github.com/ayxworxfr/coding-agent-workbench/internal/store"
 )
 
+// ErrSessionBusy means the target session already has an active turn (or is
+// compacting); scheduled prompts use it to retry instead of reporting success.
+var ErrSessionBusy = errors.New("session busy")
+
+type promptOrigin int
+
+const (
+	promptFromUser promptOrigin = iota
+	promptFromSendFileRetry
+	promptFromScheduler
+)
+
 // RunScheduledPrompt starts a scheduled prompt in the target chat through the
 // active agent backend. The scheduler calls this directly instead of going
 // through a channel callback, so no event ID or user whitelist check applies.
@@ -34,38 +46,57 @@ func (s *Service) RunScheduledPrompt(ctx context.Context, platform, userID, chat
 		ChatID:   chatID,
 		ThreadID: threadID,
 	}
-	return s.handlePrompt(ctx, in, text)
+	return s.startPrompt(ctx, in, text, promptFromScheduler)
 }
 
 func (s *Service) handlePrompt(ctx context.Context, in domain.Inbound, text string) error {
-	return s.startPrompt(ctx, in, text, false)
+	return s.startPrompt(ctx, in, text, promptFromUser)
 }
 
-func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text string, autoRetry bool) error {
+// promptFailed reports a startup failure to the user for interactive prompts
+// and returns it to callers for scheduled prompts, so the scheduler records
+// failed instead of silently marking a task ok.
+func (s *Service) promptFailed(ctx context.Context, in domain.Inbound, origin promptOrigin, msg string, cause error) error {
+	if origin == promptFromScheduler {
+		if cause != nil {
+			return fmt.Errorf("%s: %w", msg, cause)
+		}
+		return errors.New(msg)
+	}
+	s.send(ctx, in, msg)
+	return nil
+}
+
+func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text string, origin promptOrigin) error {
 	sess, err := s.sessionFor(ctx, in)
 	if err != nil {
-		s.send(ctx, in, "创建会话失败: "+err.Error())
-		return nil
+		return s.promptFailed(ctx, in, origin, "创建会话失败: "+err.Error(), err)
 	}
 
 	sess.mu.Lock()
 	if sess.run != nil || sess.starting {
 		busySession := sess.row.ID
 		sess.mu.Unlock()
-		if !autoRetry {
-			s.send(ctx, in, "上一轮还在执行。先发送 /stop，或等待完成。")
-		} else {
+		switch origin {
+		case promptFromScheduler:
+			return ErrSessionBusy
+		case promptFromSendFileRetry:
 			s.log.Info("send-file retry skipped: session busy", "session", busySession)
+		default:
+			s.send(ctx, in, "上一轮还在执行。先发送 /stop，或等待完成。")
 		}
 		return nil
 	}
 	if sess.isCompacting() {
 		busySession := sess.row.ID
 		sess.mu.Unlock()
-		if !autoRetry {
-			s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
-		} else {
+		switch origin {
+		case promptFromScheduler:
+			return ErrSessionBusy
+		case promptFromSendFileRetry:
 			s.log.Info("send-file retry skipped: session compacting", "session", busySession)
+		default:
+			s.send(ctx, in, "正在压缩上下文，请稍候再发送。")
 		}
 		return nil
 	}
@@ -82,12 +113,11 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 
 	savedFiles, err := s.saveInboundFiles(ctx, workdir, in.Files)
 	if err != nil {
-		s.send(ctx, in, "接收文件失败: "+err.Error())
-		return nil
+		return s.promptFailed(ctx, in, origin, "接收文件失败: "+err.Error(), err)
 	}
 	promptText := buildPromptText(workdir, text, savedFiles)
 	titleText := text
-	if autoRetry {
+	if origin == promptFromSendFileRetry {
 		titleText = "文件发送重试"
 	}
 	if strings.TrimSpace(titleText) == "" && len(savedFiles) > 0 {
@@ -97,13 +127,11 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 	if kernelID == "" {
 		created, err := s.agent.CreateSession(ctx, titleFor(in, titleText), workdir)
 		if err != nil {
-			s.send(ctx, in, "创建内核会话失败: "+err.Error())
-			return nil
+			return s.promptFailed(ctx, in, origin, "创建内核会话失败: "+err.Error(), err)
 		}
 		kernelID = created.ID
 		if err := s.setKernel(ctx, sess, kernelID); err != nil {
-			s.send(ctx, in, "保存内核会话失败: "+err.Error())
-			return nil
+			return s.promptFailed(ctx, in, origin, "保存内核会话失败: "+err.Error(), err)
 		}
 	}
 	s.clearOrphanForms(ctx, kernelID)
@@ -117,7 +145,7 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 		started:   time.Now(),
 		dirty:     true,
 		done:      make(chan struct{}),
-		autoRetry: autoRetry,
+		autoRetry: origin == promptFromSendFileRetry,
 	}
 	if err := s.store.CreateRun(ctx, store.Run{
 		ID:        run.id,
@@ -125,8 +153,7 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 		Status:    "running",
 		StartedAt: run.started,
 	}); err != nil {
-		s.send(ctx, in, "记录任务失败: "+err.Error())
-		return nil
+		return s.promptFailed(ctx, in, origin, "记录任务失败: "+err.Error(), err)
 	}
 
 	sess.mu.Lock()
@@ -140,7 +167,7 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 		return err
 	}
 	progressText := "已收到，正在处理…"
-	if autoRetry {
+	if origin == promptFromSendFileRetry {
 		progressText = "文件路径有误，正在自动修正…"
 	}
 	ref, err := ch.Send(ctx, domain.ChatRef{Platform: in.Platform, ChatID: in.ChatID, ThreadID: in.ThreadID},
@@ -187,7 +214,11 @@ func (s *Service) startPrompt(ctx context.Context, in domain.Inbound, text strin
 	go s.runTimeout(ctx, run)
 
 	if err := s.agent.Prompt(ctx, agent.Session{ID: kernelID, Directory: workdir}, promptText); err != nil {
-		s.finishRun(ctx, sess, run, "error", "提交任务失败: "+err.Error())
+		msg := "提交任务失败: " + err.Error()
+		s.finishRun(ctx, sess, run, "error", msg)
+		if origin == promptFromScheduler {
+			return errors.New(msg)
+		}
 		return nil
 	}
 	return nil

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -289,6 +290,41 @@ func inbound(text string) domain.Inbound {
 		MessageID: "msg_1",
 		Text:      text,
 	}
+}
+
+func TestRunScheduledPromptBusyReturnsErrorWithoutChatNotice(t *testing.T) {
+	svc, fa, fc, ctx := newTestService(t)
+	if err := svc.Handle(ctx, inbound("占用会话")); err != nil {
+		t.Fatal(err)
+	}
+	fc.mu.Lock()
+	sentBefore := len(fc.sent)
+	fc.mu.Unlock()
+
+	err := svc.RunScheduledPrompt(ctx, "feishu", "ou_1", "chat_1", "", "定时任务")
+	if !errors.Is(err, ErrSessionBusy) {
+		t.Fatalf("RunScheduledPrompt while busy = %v, want ErrSessionBusy", err)
+	}
+	fc.mu.Lock()
+	if len(fc.sent) != sentBefore {
+		fc.mu.Unlock()
+		t.Fatalf("scheduled busy sent chat messages: %+v", fc.sent[sentBefore:])
+	}
+	fc.mu.Unlock()
+
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventTextDelta, SessionID: "ses_1", Delta: "好"})
+	svc.handleAgentEvent(ctx, agent.Event{Type: agent.EventIdle, SessionID: "ses_1"})
+	if err := svc.RunScheduledPrompt(ctx, "feishu", "ou_1", "chat_1", "", "定时任务"); err != nil {
+		t.Fatalf("RunScheduledPrompt when idle: %v", err)
+	}
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	for _, prompt := range fa.prompts {
+		if strings.Contains(prompt, "定时任务") {
+			return
+		}
+	}
+	t.Fatalf("scheduled prompt did not reach agent: %v", fa.prompts)
 }
 
 func TestStartAbortsStaleKernelSessions(t *testing.T) {

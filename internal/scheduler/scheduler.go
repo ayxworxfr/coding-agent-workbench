@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -23,6 +24,11 @@ const (
 	catchUpGrace  = 30 * time.Minute
 	maxOutputSize = 64 << 10
 )
+
+// ErrSessionBusy is returned by PromptRunner when the target session already
+// has an active turn. The scheduler retries for a short window before marking
+// the run skipped instead of reporting success or failure.
+var ErrSessionBusy = errors.New("session busy")
 
 type Task struct {
 	ID     string `json:"id"`
@@ -55,6 +61,9 @@ type Scheduler struct {
 	workdir string
 	prompt  PromptRunner
 	now     func() time.Time
+
+	busyRetryFor   time.Duration
+	busyRetryEvery time.Duration
 
 	mu    sync.Mutex
 	tasks []*runtimeTask
@@ -143,12 +152,14 @@ func New(tasks []Task, st *store.Store, workdir string, log *slog.Logger, prompt
 		compiled = append(compiled, &runtimeTask{def: task, spec: spec})
 	}
 	return &Scheduler{
-		st:      st,
-		log:     log,
-		workdir: workdir,
-		prompt:  prompt,
-		now:     time.Now,
-		tasks:   compiled,
+		st:             st,
+		log:            log,
+		workdir:        workdir,
+		prompt:         prompt,
+		now:            time.Now,
+		busyRetryFor:   15 * time.Minute,
+		busyRetryEvery: 2 * time.Minute,
+		tasks:          compiled,
 	}, nil
 }
 
@@ -268,16 +279,42 @@ func (s *Scheduler) execute(ctx context.Context, task *runtimeTask, start time.T
 	case "shell":
 		err = s.runShell(ctx, task.def)
 	case "prompt":
-		err = s.prompt(ctx, task.def.Action)
+		err = s.runPrompt(ctx, task)
 	}
 	status := "ok"
-	if err != nil {
+	switch {
+	case err == nil:
+		s.log.Info("scheduled task finished", "task", task.def.ID, "type", task.def.Action.Type)
+	case errors.Is(err, ErrSessionBusy):
+		status = "skipped"
+		s.log.Warn("scheduled task skipped: session busy", "task", task.def.ID, "type", task.def.Action.Type)
+	default:
 		status = "failed"
 		s.log.Warn("scheduled task failed", "task", task.def.ID, "type", task.def.Action.Type, "error", err)
-	} else {
-		s.log.Info("scheduled task finished", "task", task.def.ID, "type", task.def.Action.Type)
 	}
 	s.saveState(ctx, task.def.ID, start, status)
+}
+
+func (s *Scheduler) runPrompt(ctx context.Context, task *runtimeTask) error {
+	deadline := s.now().Add(s.busyRetryFor)
+	for {
+		err := s.prompt(ctx, task.def.Action)
+		if err == nil || !errors.Is(err, ErrSessionBusy) {
+			return err
+		}
+		if s.now().Add(s.busyRetryEvery).After(deadline) {
+			return err
+		}
+		s.log.Info("scheduled prompt waiting for busy session",
+			"task", task.def.ID, "retry_in", s.busyRetryEvery)
+		timer := time.NewTimer(s.busyRetryEvery)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func (s *Scheduler) runShell(ctx context.Context, task Task) error {

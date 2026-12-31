@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -79,7 +81,11 @@ func run() error {
 			return err
 		}
 		sched, err = scheduler.New(tasks, st, cfg.Workbench.Workdir, log, func(ctx context.Context, action scheduler.Action) error {
-			return svc.RunScheduledPrompt(ctx, action.Platform, action.UserID, action.ChatID, action.ThreadID, action.Prompt)
+			err := svc.RunScheduledPrompt(ctx, action.Platform, action.UserID, action.ChatID, action.ThreadID, action.Prompt)
+			if errors.Is(err, service.ErrSessionBusy) {
+				return scheduler.ErrSessionBusy
+			}
+			return err
 		})
 		if err != nil {
 			return err
@@ -87,6 +93,11 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if cfg.Workbench.RetentionDays > 0 {
+		pruneOldData(ctx, st, log, cfg.Workbench.RetentionDays)
+		go retentionLoop(ctx, st, log, cfg.Workbench.RetentionDays)
+	}
 
 	if err := svc.Start(ctx); err != nil {
 		return err
@@ -126,4 +137,25 @@ func run() error {
 		log.Warn("shutdown timed out")
 	}
 	return nil
+}
+
+func pruneOldData(ctx context.Context, st *store.Store, log *slog.Logger, days int) {
+	pruneCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := st.Prune(pruneCtx, time.Now().AddDate(0, 0, -days)); err != nil {
+		log.Warn("prune old data failed", "error", err)
+	}
+}
+
+func retentionLoop(ctx context.Context, st *store.Store, log *slog.Logger, days int) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pruneOldData(ctx, st, log, days)
+		}
+	}
 }

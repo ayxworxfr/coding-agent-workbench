@@ -81,9 +81,12 @@ flowchart LR
 - `internal/scheduler` — built-in cron scheduler configured by
   `WORKBENCH_SCHEDULES`; independent of the agent backend. Supports shell
   actions and prompt actions routed through `Service.RunScheduledPrompt` (the
-  configured `claudecode`/`opencode` backend). Per-task state is stored in
-  `scheduled_task_state`; scheduler examples live in
-  `deploy/schedules.example.json`.
+  configured `claudecode`/`opencode` backend). A busy session returns
+  `service.ErrSessionBusy` (mapped to `scheduler.ErrSessionBusy`), which the
+  scheduler retries for up to 15 minutes every 2 minutes and then records as
+  `skipped`; scheduled prompts never post the interactive "still running"
+  notice. Per-task state is stored in `scheduled_task_state`; scheduler
+  examples live in `deploy/schedules.example.json`.
 - `internal/agent` — `Agent` port, event constants (`events.go`), sentinels
   (`ErrNotFound`, `ErrFormUnsupported`, `ErrUsageUnsupported`,
   `ErrCompactUnsupported`) and optional `Bootstrapper`.
@@ -128,8 +131,7 @@ Selection and switching:
 - `WORKBENCH_AGENT` is `claudecode` (default) or `opencode`; `factory.New`
   builds the adapter (empty means `claudecode`). Config is
   `config.Agent{Backend, StartupTimeout, OpenCode, ClaudeCode}`.
-- Schema default for `sessions.backend` is `claudecode`; `migrate` adds the
-  column to old DBs with default `opencode` (pre-column rows were OpenCode).
+- Schema default for `sessions.backend` is `claudecode`.
 - On first session use, `Service.syncBackend` compares `row.Backend` with
   `agent.Name()`; on mismatch it clears `kernel_session_id` and updates the row.
   Chat mapping and workdir survive; agent context does not.
@@ -314,10 +316,10 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   observed per-session models with their context windows. Discovery failure
   falls back to configured/observed models.
 - Unsupported: `Messages` (empty; transcript resync is unused). Permissions
-  follow `CLAUDE_PERMISSION_MODE` (default `bypassPermissions`, startup
-  warning; `manual`/`default` prompts through `can_use_tool`;
-  `acceptEdits`/`auto` prompt only for what they cannot approve), plus
-  `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS`.
+  follow `CLAUDE_PERMISSION_MODE` (default `acceptEdits`; `bypassPermissions`
+  is opt-in and warns at startup; `manual`/`default` prompts through
+  `can_use_tool`; `acceptEdits`/`auto` prompt only for what they cannot
+  approve), plus `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS`.
 - No persistent stream: never emits `EventConnected`; `Stream` closes after
   `ctx` ends and prompt goroutines finish.
 
@@ -344,6 +346,9 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   timeout. `/clear` aliases `/new`.
 - Sessions are unique on `(platform,user_id,chat_id,thread_id)`; `thread_id` is
   `''` not NULL. Telegram topics are not wired.
+- `store.Prune` deletes runs/approvals/processed_events older than
+  `WORKBENCH_RETENTION_DAYS` (default 30, `0` disables), then runs
+  `PRAGMA wal_checkpoint(TRUNCATE)`. `main` prunes at startup and hourly.
 - A CLI adapter must release its running-session entry before emitting terminal
   `EventIdle`/`EventRunError`; terminal events wait for stdout EOF, `cmd.Wait`,
   map removal, and usage/model metadata flush.
@@ -469,7 +474,7 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   `usage_test.go`: formatting, percentages, fallback titles, failure wording,
   free models. `files_test.go`: upload saving/sanitization, file-only defaults,
   declared/streamed limits, unauthorized download prevention, `[[send_file]]`,
-  escape rejection, directive parsing.
+  escape rejection, directive parsing, send_file failure retry.
   `integration_test.go`: opt-in `OPENCODE_E2E=1` / `CLAUDE_E2E=1` real-model tests
   (two turns, resume, usage, Write tool).
 - `internal/agent/opencode` (`httptest`): positive/legacy permission events,
@@ -485,10 +490,11 @@ v2.1.346). Requirements: `claude` on `PATH` or `CLAUDE_BIN`; authenticated via
   needed. Service tests cover tool-row reuse for approvals and CallID forms.
 - `internal/config`: `WORKBENCH_AGENT`, Claude settings, permission
   normalization, `CLAUDE_MODEL_PRICING` parsing/validation, startup timeout
-  fallback. `internal/store`: backend migration and backend-scoped
-  `ResetRunningRuns`. `internal/render`: labels, icons, JSON argument
-  summaries. `internal/scheduler`: cron parsing/timezone matching, task
-  validation, shell/prompt execution, catch-up and state persistence.
+  fallback. `internal/store`: pruning, backend-scoped `ResetRunningRuns`.
+  `internal/render`: labels, icons, JSON argument summaries.
+  `internal/scheduler`: cron parsing/timezone matching, task validation,
+  shell/prompt execution, busy retry/skipped state, catch-up and state
+  persistence.
 - `internal/channel/feishu`: cards, `adaptMarkdown`, approval/form layout and
   callbacks (including callback card response), file/image/post extraction,
   lazy resource download, quoted-file resolution, upload/send via `httptest`.
@@ -564,8 +570,8 @@ changes. Claude Code reads `.claude/skills` and user-level `~/.claude/skills`, o
 - Pinned OpenCode is `v2.4.4`; `scripts/fetch-opencode.sh` verifies
   `SHA256SUMS`. Never use unverified downloads.
 - Claude Code backend needs `claude` and auth for the workbench user; no
-  `opencode.service`. Default `bypassPermissions` warns at startup; prefer
-  `acceptEdits`/`dontAsk`/`plan` plus tool allow/deny on shared hosts.
+  `opencode.service`. Default `acceptEdits` prompts for non-edit tools;
+  `bypassPermissions` is opt-in and warns at startup.
 - Stock image ships only OpenCode: set `WORKBENCH_AGENT=opencode` unchanged, or
   provide `claude`/credentials via custom image/mount. `entrypoint.sh` skips
   `opencode serve` (and no longer requires `OPENCODE_SERVER_PASSWORD`) when

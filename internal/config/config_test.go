@@ -7,6 +7,33 @@ import (
 	"time"
 )
 
+// TestMain clears workbench variables inherited from the developer's shell so
+// defaults and dotenv behaviour are tested in isolation.
+func TestMain(m *testing.M) {
+	for _, key := range []string{
+		"WORKBENCH_LISTEN", "WORKBENCH_DB", "WORKBENCH_WORKDIR",
+		"WORKBENCH_LOG_LEVEL", "WORKBENCH_LOG_FORMAT",
+		"WORKBENCH_STREAM_INTERVAL", "WORKBENCH_APPROVAL_TIMEOUT",
+		"WORKBENCH_RUN_TIMEOUT", "WORKBENCH_MAX_FILE_BYTES",
+		"WORKBENCH_RETENTION_DAYS", "WORKBENCH_SCHEDULES",
+		"WORKBENCH_ENV_FILE", "WORKBENCH_AGENT",
+		"FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_ALLOWED_OPEN_IDS",
+		"FEISHU_REQUIRE_MENTION",
+		"TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS",
+		"AGENT_STARTUP_TIMEOUT", "OPENCODE_STARTUP_TIMEOUT",
+		"OPENCODE_BASE_URL", "OPENCODE_USERNAME", "OPENCODE_SERVER_USERNAME",
+		"OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PROVIDER",
+		"OPENCODE_MODEL", "OPENCODE_AUTH_PROVIDER", "OPENCODE_API_KEY",
+		"DEEPSEEK_API_KEY", "OPENCODE_REQUEST_TIMEOUT",
+		"CLAUDE_BIN", "CLAUDE_MODEL", "CLAUDE_ALLOWED_TOOLS",
+		"CLAUDE_DISALLOWED_TOOLS", "CLAUDE_PERMISSION_MODE",
+		"CLAUDE_MODEL_PRICING",
+	} {
+		_ = os.Unsetenv(key)
+	}
+	os.Exit(m.Run())
+}
+
 func TestLoadDefaults(t *testing.T) {
 	t.Setenv("WORKBENCH_WORKDIR", t.TempDir())
 	t.Setenv("WORKBENCH_ENV_FILE", filepath.Join(t.TempDir(), "missing"))
@@ -25,6 +52,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.Workbench.RunTimeout != 2*time.Hour {
 		t.Fatalf("run timeout = %s", cfg.Workbench.RunTimeout)
+	}
+	if cfg.Workbench.RetentionDays != 30 {
+		t.Fatalf("retention days = %d", cfg.Workbench.RetentionDays)
 	}
 	if cfg.Workbench.Schedules != "" {
 		t.Fatalf("schedules default = %q", cfg.Workbench.Schedules)
@@ -51,7 +81,7 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Agent.OpenCode.BaseURL != "http://127.0.0.1:4096" {
 		t.Fatalf("agent base = %q", cfg.Agent.OpenCode.BaseURL)
 	}
-	if cfg.Agent.ClaudeCode.Binary != "claude" || cfg.Agent.ClaudeCode.PermissionMode != "bypassPermissions" {
+	if cfg.Agent.ClaudeCode.Binary != "claude" || cfg.Agent.ClaudeCode.PermissionMode != "acceptEdits" {
 		t.Fatalf("claude defaults = %+v", cfg.Agent.ClaudeCode)
 	}
 	if !cfg.Feishu.RequireMention {
@@ -101,6 +131,31 @@ func TestLoadDefaultPermissionModeAlias(t *testing.T) {
 	}
 	if cfg.Agent.ClaudeCode.PermissionMode != "manual" {
 		t.Fatalf("permission mode = %q", cfg.Agent.ClaudeCode.PermissionMode)
+	}
+	t.Setenv("CLAUDE_PERMISSION_MODE", "bypassPermissions")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.ClaudeCode.PermissionMode != "bypassPermissions" {
+		t.Fatalf("permission mode = %q", cfg.Agent.ClaudeCode.PermissionMode)
+	}
+}
+
+func TestLoadRetentionDays(t *testing.T) {
+	t.Setenv("WORKBENCH_WORKDIR", t.TempDir())
+	t.Setenv("WORKBENCH_ENV_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("WORKBENCH_RETENTION_DAYS", "0")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Workbench.RetentionDays != 0 {
+		t.Fatalf("retention days = %d", cfg.Workbench.RetentionDays)
+	}
+	t.Setenv("WORKBENCH_RETENTION_DAYS", "-1")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an error for negative retention days")
 	}
 }
 

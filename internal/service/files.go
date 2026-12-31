@@ -414,7 +414,7 @@ func (s *Service) retrySendFiles(ctx context.Context, row store.Session, failure
 		ChatID:   row.ChatID,
 		ThreadID: row.ThreadID,
 	}
-	if err := s.startPrompt(ctx, in, prompt, true); err != nil {
+	if err := s.startPrompt(ctx, in, prompt, promptFromSendFileRetry); err != nil {
 		s.log.Warn("send-file retry failed", "session", row.ID, "error", err)
 	}
 }

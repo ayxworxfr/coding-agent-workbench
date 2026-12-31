@@ -120,6 +120,7 @@ curl -s http://127.0.0.1:8090/readyz
 | `WORKBENCH_APPROVAL_TIMEOUT` | 审批超时，默认 `10m` |
 | `WORKBENCH_RUN_TIMEOUT` | 单轮超时，默认 `2h` |
 | `WORKBENCH_MAX_FILE_BYTES` | 单个上传/发送文件上限（字节），默认 `20971520`（20 MiB） |
+| `WORKBENCH_RETENTION_DAYS` | 旧任务、审批和事件去重记录保留天数，默认 `30`；`0` 关闭清理 |
 | `WORKBENCH_SCHEDULES` | 可选，内置定时任务 JSON 文件路径；不依赖 OpenCode |
 | `WORKBENCH_AGENT` | 执行内核：`claudecode`（默认）或 `opencode` |
 | `AGENT_STARTUP_TIMEOUT` | 等待内核就绪超时，默认 `60s`；未设置时回退 `OPENCODE_STARTUP_TIMEOUT` |
@@ -137,7 +138,7 @@ curl -s http://127.0.0.1:8090/readyz
 | `OPENCODE_REQUEST_TIMEOUT` | OpenCode 请求超时，默认 `30s` |
 | `CLAUDE_BIN` | `claude` 可执行文件，默认从 `PATH` 查找 |
 | `CLAUDE_MODEL` | 传给 `claude --model`；留空使用 Claude Code 默认模型 |
-| `CLAUDE_PERMISSION_MODE` | `bypassPermissions`（默认）、`acceptEdits`、`auto`、`manual`（`default` 同义，交互审批）、`dontAsk`、`plan` |
+| `CLAUDE_PERMISSION_MODE` | `acceptEdits`（默认，编辑自动放行、其他工具需审批）、`bypassPermissions`、`auto`、`manual`（`default` 同义，交互审批）、`dontAsk`、`plan` |
 | `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS` | 传给 `--allowedTools` / `--disallowedTools`，逗号分隔，如 `Bash(git *),Read,Edit` |
 | `CLAUDE_MODEL_PRICING` | 可选 JSON，按每百万 token 的美元单价覆盖 Claude Code 对未知模型的成本估算，如 `{"deepseek-flash":{"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0.15}}` |
 
@@ -164,6 +165,7 @@ workbench 自带 cron 调度器，读取 `WORKBENCH_SCHEDULES` 指向的 JSON �
 - `action.type = "shell"`：直接执行 shell 命令，不经过模型；命令的工作目录是 `WORKBENCH_WORKDIR`，超时 10 分钟。
 - `action.type = "prompt"`：通过当前配置的 Agent 后端（`claudecode` 或 `opencode`）在指定会话执行 prompt，并需要 `platform`、`user_id`、`chat_id`（可选 `thread_id`）。执行结果照常发到对应聊天。
 - 每个任务的最近运行时间与状态保存在 workbench SQLite 的 `scheduled_task_state` 表；重启后最多补跑 30 分钟内错过的任务。修改任务文件后重启 workbench 生效。
+- 会话正在执行或压缩时，定时 prompt 任务最多等待 15 分钟（每 2 分钟重试），仍未空出则记为 `skipped`；不会往聊天里发“上一轮还在执行”的提示。
 
 ## 执行内核
 
@@ -184,7 +186,7 @@ workbench 自带 cron 调度器，读取 `WORKBENCH_SCHEDULES` 指向的 JSON �
 
 限制：
 
-- 默认 `CLAUDE_PERMISSION_MODE=bypassPermissions`，**所有工具调用自动放行**且不会弹审批，并打印启动警告；需要交互审批时改为 `manual`（或 `default`）、`acceptEdits` 或 `auto`。`dontAsk` 会直接拒绝需要审批的调用，`plan` 保持只读计划模式。
+- 默认 `CLAUDE_PERMISSION_MODE=acceptEdits`：文件编辑自动放行，其他需要确认的工具调用会弹出审批；要全部自动放行需显式设置 `CLAUDE_PERMISSION_MODE=bypassPermissions`（启动时会打印警告），也可以用 `manual`（或 `default`）让所有工具都走审批。`dontAsk` 会直接拒绝需要审批的调用，`plan` 保持只读计划模式。
 - `/compact` 通过 `claude --print ... --resume <uuid>` 执行无头 `/compact` 命令完成；上下文过短时会提示不需要压缩。Claude Code 自身也会在长上下文时自动压缩。
 - 每轮都会启动一个新的 `claude` 子进程，首次启动比 OpenCode 略慢；默认镜像只带 OpenCode，Claude Code 模式需要自行提供 `claude` 和凭据。
 
@@ -355,4 +357,8 @@ GET /api/v1/providers
 - 只监听 `127.0.0.1`；公网入口必须加隧道、反向代理或鉴权。
 - `.env`、`/etc/workbench/env` 权限保持 `600`，不要提交或打印内容。
 - Agent 以内核进程用户运行，能读写 `WORKBENCH_WORKDIR`；不要指向 `/` 或包含密钥的目录。上传文件保存在 `.workbench/uploads/` 下；AI 只能发回工作目录内（解析符号链接后）的文件，发送前仍需留意文件内容。
-- 审批超时默认拒绝。Claude Code 默认 `bypassPermissions` 会放行所有工具、不弹审批；需要人工确认时改为 `manual`（或 `default`）/ `acceptEdits` / `auto`，多人或高权限主机可同时用 `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS` 收窄工具范围。
+- 审批超时默认拒绝。Claude Code 默认 `acceptEdits` 会自动放行文件编辑，其他工具调用走审批；完全放行需显式配置 `bypassPermissions`，多人或高权限主机可同时用 `CLAUDE_ALLOWED_TOOLS` / `CLAUDE_DISALLOWED_TOOLS` 收窄工具范围。
+
+## License
+
+MIT，见 [`LICENSE`](LICENSE)。

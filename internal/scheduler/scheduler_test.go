@@ -216,6 +216,78 @@ func TestExecuteShellFailureAndPromptTask(t *testing.T) {
 	}
 }
 
+func TestExecutePromptBusyRetriesThenSkips(t *testing.T) {
+	st := testStore(t)
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	calls := 0
+	prompt := func(context.Context, Action) error {
+		calls++
+		return ErrSessionBusy
+	}
+	task := Task{
+		ID: "busy", Cron: "0 7 * * *",
+		Action: Action{
+			Type: "prompt", Prompt: "hi",
+			Platform: "feishu", UserID: "u1", ChatID: "c1",
+		},
+	}
+	s, err := New([]Task{task}, st, t.TempDir(), log, prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.busyRetryFor = 50 * time.Millisecond
+	s.busyRetryEvery = 10 * time.Millisecond
+	s.wg.Add(1)
+	s.execute(context.Background(), s.tasks[0], time.Now())
+	s.wg.Wait()
+	state, _, err := st.GetScheduledTaskState(context.Background(), "busy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.LastStatus != "skipped" {
+		t.Fatalf("state = %+v, want skipped", state)
+	}
+	if calls < 2 {
+		t.Fatalf("busy prompt was not retried: calls=%d", calls)
+	}
+}
+
+func TestExecutePromptBusyRetriesThenSucceeds(t *testing.T) {
+	st := testStore(t)
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	calls := 0
+	prompt := func(context.Context, Action) error {
+		calls++
+		if calls < 3 {
+			return ErrSessionBusy
+		}
+		return nil
+	}
+	task := Task{
+		ID: "eventually", Cron: "0 7 * * *",
+		Action: Action{
+			Type: "prompt", Prompt: "hi",
+			Platform: "feishu", UserID: "u1", ChatID: "c1",
+		},
+	}
+	s, err := New([]Task{task}, st, t.TempDir(), log, prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.busyRetryFor = time.Second
+	s.busyRetryEvery = time.Millisecond
+	s.wg.Add(1)
+	s.execute(context.Background(), s.tasks[0], time.Now())
+	s.wg.Wait()
+	state, _, err := st.GetScheduledTaskState(context.Background(), "eventually")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.LastStatus != "ok" || calls != 3 {
+		t.Fatalf("state = %+v calls=%d, want ok after 3 calls", state, calls)
+	}
+}
+
 func TestExecutePromptFailureIsRecorded(t *testing.T) {
 	st := testStore(t)
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
